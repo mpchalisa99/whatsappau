@@ -53,17 +53,75 @@ jobs:
           rm -rf android
           npx cap add android
 
-      - name: 7. Inject Android Permissions & Fullscreen Call Flags
+      - name: 7. Inject Android Permissions, Foreground Service & Lockscreen Flags
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
-          sed -i 's/<application/<uses-permission android:name="android.permission.CAMERA" \/>\n    <uses-permission android:name="android.permission.RECORD_AUDIO" \/>\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" \/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" \/>\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" \/>\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" \/>\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" \/>\n    <uses-permission android:name="android.permission.WAKE_LOCK" \/>\n    <uses-permission android:name="android.permission.VIBRATE" \/>\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" \/>\n    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" \/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" \/>\n    <uses-feature android:name="android.hardware.camera" android:required="false" \/>\n    <application/' "$MANIFEST"
+          sed -i 's/<application/<uses-permission android:name="android.permission.CAMERA" \/>\n    <uses-permission android:name="android.permission.RECORD_AUDIO" \/>\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" \/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" \/>\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" \/>\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" \/>\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" \/>\n    <uses-permission android:name="android.permission.WAKE_LOCK" \/>\n    <uses-permission android:name="android.permission.VIBRATE" \/>\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" \/>\n    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" \/>\n    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" \/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" \/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" \/>\n    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" \/>\n    <uses-feature android:name="android.hardware.camera" android:required="false" \/>\n    <application/' "$MANIFEST"
           sed -i 's/<application /<application android:usesCleartextTraffic="true" /' "$MANIFEST"
-          sed -i 's/android:name=".MainActivity"/android:name=".MainActivity" android:showWhenLocked="true" android:turnScreenOn="true"/' "$MANIFEST"
+          sed -i 's/android:name=".MainActivity"/android:name=".MainActivity" android:showWhenLocked="true" android:turnScreenOn="true" android:launchMode="singleTask"/' "$MANIFEST"
+          sed -i 's/<\/application>/    <service android:name=".KeepAliveService" android:enabled="true" android:exported="false" android:foregroundServiceType="phoneCall" \/>\n    <\/application>/' "$MANIFEST"
 
-      - name: 8. Configure MainActivity (WebRTC Permissions, Lockscreen Wake & File Download Bridge)
+      - name: 8. Configure KeepAliveService & MainActivity (Fit System Bars + Lockscreen Wake)
         run: |
-          MAIN_ACT=$(find android/app/src/main/java -name "MainActivity.java")
-          cat << 'EOF' > "$MAIN_ACT"
+          PKG_DIR=$(find android/app/src/main/java -name "MainActivity.java" | xargs dirname)
+          
+          cat << 'EOF' > "$PKG_DIR/KeepAliveService.java"
+          package id.mil.tniau.whatsappau;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.os.Build;
+          import android.os.IBinder;
+          import androidx.core.app.NotificationCompat;
+
+          public class KeepAliveService extends Service {
+              private static final String CHANNEL_ID = "whatsappau_bg_service";
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationChannel channel = new NotificationChannel(
+                          CHANNEL_ID,
+                          "Koneksi Siaga WhatsappAU",
+                          NotificationManager.IMPORTANCE_LOW
+                      );
+                      NotificationManager nm = getSystemService(NotificationManager.class);
+                      if (nm != null) nm.createNotificationChannel(channel);
+                  }
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  Intent notificationIntent = new Intent(this, MainActivity.class);
+                  PendingIntent pendingIntent = PendingIntent.getActivity(
+                      this, 0, notificationIntent, PendingIntent.FLAG_IMMUTABLE
+                  );
+
+                  Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setContentTitle("WhatsappAU Siaga")
+                      .setContentText("Jaringan P2P AES-256 aktif menerima pesan & panggilan")
+                      .setSmallIcon(android.R.drawable.stat_notify_sync)
+                      .setContentIntent(pendingIntent)
+                      .setOngoing(true)
+                      .build();
+
+                  startForeground(1001, notification);
+                  return START_STICKY;
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+          }
+          EOF
+
+          cat << 'EOF' > "$PKG_DIR/MainActivity.java"
           package id.mil.tniau.whatsappau;
 
           import android.Manifest;
@@ -74,13 +132,18 @@ jobs:
           import android.content.Context;
           import android.content.Intent;
           import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.media.AudioAttributes;
           import android.media.RingtoneManager;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
           import android.os.Environment;
           import android.os.PowerManager;
+          import android.provider.Settings;
           import android.util.Base64;
+          import android.view.View;
+          import android.view.Window;
           import android.view.WindowManager;
           import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
@@ -90,6 +153,10 @@ jobs:
           import androidx.core.app.ActivityCompat;
           import androidx.core.app.NotificationCompat;
           import androidx.core.content.ContextCompat;
+          import androidx.core.graphics.Insets;
+          import androidx.core.view.ViewCompat;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
           import com.getcapacitor.BridgeActivity;
           import java.io.File;
           import java.io.FileOutputStream;
@@ -97,14 +164,16 @@ jobs:
           import java.util.List;
 
           public class MainActivity extends BridgeActivity {
-              private static final String CHANNEL_ID = "whatsappau_incoming_calls";
+              private static final String CHANNEL_ID = "whatsappau_incoming_calls_v2";
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
+                  setupSystemBarsFit();
                   enableLockscreenDisplay();
                   createNotificationChannel();
                   requestRuntimePermissions();
+                  startBackgroundService();
 
                   WebView webView = getBridge().getWebView();
                   webView.addJavascriptInterface(new AndroidBridge(this), "AndroidBridge");
@@ -116,6 +185,34 @@ jobs:
                   });
               }
 
+              private void setupSystemBarsFit() {
+                  Window window = getWindow();
+                  WindowCompat.setDecorFitsSystemWindows(window, true);
+                  window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+                  window.setStatusBarColor(Color.parseColor("#111B21"));
+                  window.setNavigationBarColor(Color.parseColor("#111B21"));
+
+                  View rootView = findViewById(android.R.id.content);
+                  if (rootView != null) {
+                      ViewCompat.setOnApplyWindowInsetsListener(rootView, (v, windowInsets) -> {
+                          Insets insets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars());
+                          v.setPadding(insets.left, insets.top, insets.right, insets.bottom);
+                          return WindowInsetsCompat.CONSUMED;
+                      });
+                  }
+              }
+
+              private void startBackgroundService() {
+                  try {
+                      Intent serviceIntent = new Intent(this, KeepAliveService.class);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          startForegroundService(serviceIntent);
+                      } else {
+                          startService(serviceIntent);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
               private void enableLockscreenDisplay() {
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                       setShowWhenLocked(true);
@@ -124,13 +221,13 @@ jobs:
                       if (km != null) {
                           km.requestDismissKeyguard(this, null);
                       }
-                  } else {
-                      getWindow().addFlags(
-                          WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
-                          WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
-                          WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-                      );
                   }
+                  getWindow().addFlags(
+                      WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                      WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
+                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON |
+                      WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+                  );
               }
 
               private void requestRuntimePermissions() {
@@ -150,17 +247,36 @@ jobs:
                   if (!needed.isEmpty()) {
                       ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 101);
                   }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                      PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                      if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                          try {
+                              Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                              intent.setData(Uri.parse("package:" + getPackageName()));
+                              startActivity(intent);
+                          } catch (Exception ignored) {}
+                      }
+                  }
               }
 
               private void createNotificationChannel() {
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                      AudioAttributes audioAttr = new AudioAttributes.Builder()
+                          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                          .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                          .build();
+
                       NotificationChannel channel = new NotificationChannel(
                           CHANNEL_ID,
                           "Panggilan Masuk WhatsappAU",
                           NotificationManager.IMPORTANCE_HIGH
                       );
-                      channel.setDescription("Notifikasi layar penuh panggilan suara & video WhatsappAU");
+                      channel.setDescription("Notifikasi layar kunci panggilan suara & video WhatsappAU");
                       channel.enableVibration(true);
+                      channel.setSound(ringtoneUri, audioAttr);
+                      channel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
+
                       NotificationManager nm = getSystemService(NotificationManager.class);
                       if (nm != null) nm.createNotificationChannel(channel);
                   }
@@ -178,10 +294,12 @@ jobs:
                               PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
                               "WhatsappAU:IncomingCallWakeLock"
                           );
-                          wl.acquire(15000);
+                          wl.acquire(20000);
 
                           Intent intent = new Intent(mContext, MainActivity.class);
                           intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                          startActivity(intent);
+
                           PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(
                               mContext, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                           );
@@ -193,6 +311,7 @@ jobs:
                               .setContentText(callerName + " (NRP " + callerNrp + ")")
                               .setPriority(NotificationCompat.PRIORITY_MAX)
                               .setCategory(NotificationCompat.CATEGORY_CALL)
+                              .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                               .setSound(ringtoneUri)
                               .setFullScreenIntent(fullScreenPendingIntent, true)
                               .setAutoCancel(true);
