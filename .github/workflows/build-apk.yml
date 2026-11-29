@@ -269,7 +269,7 @@ jobs:
               }
 
               @Override
-              protected void onPause() {
+              public void onPause() {
                   super.onPause();
                   try {
                       if (getBridge() != null && getBridge().getWebView() != null) {
