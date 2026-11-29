@@ -231,9 +231,9 @@ export class P2PManager {
       console.error('PeerJS error:', err.type, err);
       this.onConnectionStatusCallback?.('disconnected');
 
-      // Anti-stuck: if ID is taken (e.g. after reload/restart), destroy and retry in 1500ms
+      // Anti-stuck: if ID is taken (e.g. after reload/restart), destroy and append a random suffix to guarantee uniqueness
       if (err.type === 'unavailable-id') {
-        console.warn('Peer ID is already registered on server. Destroying and retrying in 1500ms...');
+        console.warn('Peer ID is already registered on server. Appending random suffix and retrying in 1500ms...');
         if (!this.isDestroyingForRetry) {
           this.isDestroyingForRetry = true;
           try {
@@ -242,6 +242,10 @@ export class P2PManager {
           this.peer = null;
           setTimeout(() => {
             this.isDestroyingForRetry = false;
+            // Append random 4-char suffix to avoid collision on public server
+            if (this.myNrp && !this.myNrp.includes('-')) {
+              this.myNrp = this.myNrp + '-' + Math.random().toString(36).substring(2, 6);
+            }
             this.initPeerInstance();
           }, 1500);
         }

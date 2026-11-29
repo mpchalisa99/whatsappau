@@ -135,6 +135,13 @@ class SoundManager {
   }
 
   /**
+   * Immediately stop all ringtones, audio contexts, oscillators, tags, and vibrations
+   */
+  stopAllRingtones() {
+    this.stopRingtone();
+  }
+
+  /**
    * Immediately stop any ringing or calling sounds and vibrations
    */
   stopRingtone() {
@@ -152,6 +159,17 @@ class SoundManager {
     });
     this.activeOscillators = [];
 
+    // Stop all audio elements on page
+    if (typeof document !== 'undefined') {
+      const audioElements = document.querySelectorAll('audio');
+      audioElements.forEach((audio) => {
+        try {
+          audio.pause();
+          audio.currentTime = 0;
+        } catch (e) {}
+      });
+    }
+
     if (typeof navigator !== 'undefined' && navigator.vibrate) {
       try {
         navigator.vibrate(0);
@@ -167,3 +185,13 @@ class SoundManager {
 }
 
 export const soundManager = new SoundManager();
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('focus', () => {
+    // If user returns to app and we are not expecting an active call ring, ensure all sounds are quiet
+    if (!soundManager['isRinging']) {
+      soundManager.stopAllRingtones();
+    }
+  });
+}
+
