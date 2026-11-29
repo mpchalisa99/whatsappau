@@ -234,6 +234,19 @@ export class P2PManager {
             this.initPeerInstance();
           }, 1500);
         }
+      } else if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
+        console.warn('PeerJS network/server error encountered. Retrying initialization in 2000ms...');
+        if (!this.isDestroyingForRetry) {
+          this.isDestroyingForRetry = true;
+          try {
+            this.peer?.destroy();
+          } catch (e) {}
+          this.peer = null;
+          setTimeout(() => {
+            this.isDestroyingForRetry = false;
+            this.initPeerInstance();
+          }, 2000);
+        }
       }
     });
   }
