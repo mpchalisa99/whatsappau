@@ -261,8 +261,9 @@ export class P2PManager {
 
     conn.on('open', async () => {
       console.log('DataConnection open with:', peerNrp);
-      // Send Handshake with public ECDH key
+      // Send Handshake with public ECDH key and unique keyId session timestamp
       if (this.keyPair) {
+        const keyId = 'k-' + Date.now();
         conn.send({
           type: 'HANDSHAKE',
           nrp: this.myNrp,
@@ -271,6 +272,7 @@ export class P2PManager {
           rank: myProfile.rank,
           avatar: myProfile.avatar,
           publicKey: this.keyPair.exportedPublicKey,
+          keyId,
         });
       }
     });
@@ -278,13 +280,17 @@ export class P2PManager {
     conn.on('data', async (data: any) => {
       try {
         if (data.type === 'HANDSHAKE') {
-          console.log('Received HANDSHAKE from:', data.nrp);
+          console.log('Received HANDSHAKE from:', data.nrp, 'keyId:', data.keyId);
           const peerPubKey = await importPeerPublicKey(data.publicKey);
           this.peerPublicKeys.set(data.nrp, data.publicKey);
 
           if (this.keyPair) {
             const sharedKey = await deriveSharedAESKey(this.keyPair.privateKey, peerPubKey);
             this.sharedKeys.set(data.nrp, sharedKey);
+            if (data.keyId) {
+              // Store session keyId mapping if needed
+              sessionStorage.setItem(`wau_key_${data.nrp}`, data.keyId);
+            }
           }
 
           if (this.onContactDiscoveredCallback) {
@@ -298,6 +304,20 @@ export class P2PManager {
               isOnline: true,
             });
           }
+        } else if (data.type === 'REQUEST_KEY_SYNC') {
+          console.log('Received REQUEST_KEY_SYNC from:', peerNrp, 'Re-sending HANDSHAKE...');
+          if (this.keyPair && this.myProfile) {
+            conn.send({
+              type: 'HANDSHAKE',
+              nrp: this.myNrp,
+              name: this.myProfile.name,
+              unit: this.myProfile.unit,
+              rank: this.myProfile.rank,
+              avatar: this.myProfile.avatar,
+              publicKey: this.keyPair.exportedPublicKey,
+              keyId: 'k-' + Date.now(),
+            });
+          }
         } else if (data.type === 'CALL_SIGNAL') {
           console.log('Received CALL_SIGNAL:', data.action, 'from:', peerNrp);
           if (data.action === 'HANGUP') {
@@ -308,11 +328,21 @@ export class P2PManager {
           }
         } else if (data.type === 'ENCRYPTED_MESSAGE') {
           const sharedKey = this.sharedKeys.get(peerNrp);
-          let decryptedText = data.text || '';
+          let decryptedText = '';
+          let decryptionSuccess = false;
+
           if (sharedKey && data.ciphertext && data.iv) {
-            decryptedText = await decryptMessage(sharedKey, data.ciphertext, data.iv);
-          } else if (data.ciphertext) {
-            decryptedText = atob(data.ciphertext);
+            try {
+              decryptedText = await decryptMessage(sharedKey, data.ciphertext, data.iv);
+              decryptionSuccess = true;
+            } catch (err) {
+              console.warn('Decryption failed with current sharedKey, requesting key sync...');
+              conn.send({ type: 'REQUEST_KEY_SYNC' });
+            }
+          }
+
+          if (!decryptionSuccess) {
+            decryptedText = '🔒 Menunggu sinkronisasi kunci enkripsi...';
           }
 
           const msg: Message = {

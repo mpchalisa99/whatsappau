@@ -81,28 +81,46 @@ export async function encryptMessage(aesKey: CryptoKey, plaintext: string): Prom
     encoded
   );
 
-  // Convert to base64 for transmission
-  const ciphertextBase64 = btoa(String.fromCharCode(...new Uint8Array(encrypted)));
-  const ivBase64 = btoa(String.fromCharCode(...iv));
+  // Safe Base64 encoding for Uint8Array
+  const uint8Encrypted = new Uint8Array(encrypted);
+  let binary = '';
+  const len = uint8Encrypted.byteLength;
+  for (let i = 0; i < len; i++) {
+    binary += String.fromCharCode(uint8Encrypted[i]);
+  }
+  const ciphertextBase64 = btoa(binary);
+
+  const uint8Iv = new Uint8Array(iv);
+  let ivBinary = '';
+  const ivLen = uint8Iv.byteLength;
+  for (let i = 0; i < ivLen; i++) {
+    ivBinary += String.fromCharCode(uint8Iv[i]);
+  }
+  const ivBase64 = btoa(ivBinary);
 
   return { ciphertext: ciphertextBase64, iv: ivBase64 };
 }
 
 /**
- * Decrypt ciphertext string using AES-256-GCM
+ * Decrypt ciphertext string using AES-256-GCM with strict error checking
  */
 export async function decryptMessage(aesKey: CryptoKey, ciphertextBase64: string, ivBase64: string): Promise<string> {
-  const ivBytes = Uint8Array.from(atob(ivBase64), c => c.charCodeAt(0));
-  const cipherBytes = Uint8Array.from(atob(ciphertextBase64), c => c.charCodeAt(0));
+  try {
+    const ivBytes = Uint8Array.from(atob(ivBase64), c => c.charCodeAt(0));
+    const cipherBytes = Uint8Array.from(atob(ciphertextBase64), c => c.charCodeAt(0));
 
-  const decrypted = await window.crypto.subtle.decrypt(
-    {
-      name: 'AES-GCM',
-      iv: ivBytes,
-    },
-    aesKey,
-    cipherBytes
-  );
+    const decrypted = await window.crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: ivBytes,
+      },
+      aesKey,
+      cipherBytes
+    );
 
-  return new TextDecoder().decode(decrypted);
+    return new TextDecoder().decode(decrypted);
+  } catch (err) {
+    throw new Error('DECRYPTION_FAILED');
+  }
 }
+
