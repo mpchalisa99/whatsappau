@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build APK via Capacitor
+    name: Build APK via Capacitor (Native OkHttp Wake-Up)
     runs-on: ubuntu-latest
 
     steps:
@@ -55,7 +55,24 @@ jobs:
           rm -rf android
           npx cap add android
 
-      - name: 7. Inject Android Permissions, Foreground Service & Lockscreen Flags (XML Safe)
+      - name: 7. Inject OkHttp3 & Kotlin Constraints into Gradle
+        run: |
+          cat << 'EOF' >> android/app/build.gradle
+
+          dependencies {
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+              constraints {
+                  implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22") {
+                      because("kotlin-stdlib-jdk7 is now a part of kotlin-stdlib")
+                  }
+                  implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22") {
+                      because("kotlin-stdlib-jdk8 is now a part of kotlin-stdlib")
+                  }
+              }
+          }
+          EOF
+
+      - name: 8. Inject Android Permissions, Foreground Service & Lockscreen Flags (XML Safe)
         run: |
           python3 - << 'EOF'
           import xml.etree.ElementTree as ET
@@ -83,6 +100,8 @@ jobs:
               "android.permission.SYSTEM_ALERT_WINDOW",
               "android.permission.FOREGROUND_SERVICE",
               "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+              "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+              "android.permission.SCHEDULE_EXACT_ALARM",
               "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
           ]
 
@@ -109,18 +128,19 @@ jobs:
               service.set(ns + 'name', '.KeepAliveService')
               service.set(ns + 'enabled', 'true')
               service.set(ns + 'exported', 'false')
-              service.set(ns + 'foregroundServiceType', 'dataSync')
+              service.set(ns + 'foregroundServiceType', 'mediaPlayback|dataSync')
 
           tree.write(manifest_path, encoding='utf-8', xml_declaration=True)
           EOF
 
-      - name: 8. Configure KeepAliveService (CPU WakeLock) & MainActivity (Overlay + Fullscreen Call)
+      - name: 9. Write Native OkHttp KeepAliveService & MainActivity
         run: |
           PKG_DIR=$(find android/app/src/main/java -name "MainActivity.java" | xargs dirname)
           
           cat << 'EOF' > "$PKG_DIR/KeepAliveService.java"
           package id.mil.tniau.whatsappau;
 
+          import android.app.AlarmManager;
           import android.app.Notification;
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
@@ -128,46 +148,234 @@ jobs:
           import android.app.Service;
           import android.content.Context;
           import android.content.Intent;
+          import android.content.SharedPreferences;
           import android.content.pm.ServiceInfo;
+          import android.media.Ringtone;
+          import android.media.RingtoneManager;
+          import android.net.Uri;
           import android.net.wifi.WifiManager;
           import android.os.Build;
+          import android.os.Handler;
           import android.os.IBinder;
+          import android.os.Looper;
           import android.os.PowerManager;
+          import android.os.SystemClock;
           import androidx.core.app.NotificationCompat;
+          import java.util.UUID;
+          import java.util.concurrent.TimeUnit;
+          import okhttp3.OkHttpClient;
+          import okhttp3.Request;
+          import okhttp3.Response;
+          import okhttp3.WebSocket;
+          import okhttp3.WebSocketListener;
+          import org.json.JSONObject;
 
           public class KeepAliveService extends Service {
+              public static final String ACTION_APP_BACKGROUND = "id.mil.tniau.whatsappau.APP_BACKGROUND";
+              public static final String ACTION_APP_FOREGROUND = "id.mil.tniau.whatsappau.APP_FOREGROUND";
               private static final String CHANNEL_ID = "whatsappau_bg_service";
+              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_calls_silent_v4";
+
               private PowerManager.WakeLock cpuWakeLock;
               private WifiManager.WifiLock wifiLock;
+              private OkHttpClient okHttpClient;
+              private WebSocket nativeSocket;
+              private boolean isAppInForeground = true;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+
+              private final Runnable heartbeatRunnable = new Runnable() {
+                  @Override
+                  public void run() {
+                      if (!isAppInForeground) {
+                          if (nativeSocket != null) {
+                              try {
+                                  nativeSocket.send("{\"type\":\"HEARTBEAT\"}");
+                              } catch (Exception e) {
+                                  connectNativePeerSocket();
+                              }
+                          } else {
+                              connectNativePeerSocket();
+                          }
+                      }
+                      handler.postDelayed(this, 15000);
+                  }
+              };
 
               @Override
               public void onCreate() {
                   super.onCreate();
+                  createChannels();
+                  acquireLocks();
+                  okHttpClient = new OkHttpClient.Builder()
+                      .pingInterval(15, TimeUnit.SECONDS)
+                      .connectTimeout(10, TimeUnit.SECONDS)
+                      .readTimeout(0, TimeUnit.MILLISECONDS)
+                      .retryOnConnectionFailure(true)
+                      .build();
+                  handler.postDelayed(heartbeatRunnable, 15000);
+                  schedulePulseAlarm();
+              }
+
+              private void createChannels() {
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                      NotificationChannel channel = new NotificationChannel(
-                          CHANNEL_ID,
-                          "Koneksi Siaga WhatsappAU",
-                          NotificationManager.IMPORTANCE_LOW
-                      );
                       NotificationManager nm = getSystemService(NotificationManager.class);
-                      if (nm != null) nm.createNotificationChannel(channel);
+                      if (nm != null) {
+                          NotificationChannel bgChannel = new NotificationChannel(
+                              CHANNEL_ID,
+                              "Koneksi Siaga WhatsappAU",
+                              NotificationManager.IMPORTANCE_LOW
+                          );
+                          nm.createNotificationChannel(bgChannel);
+
+                          NotificationChannel callChannel = new NotificationChannel(
+                              CALL_CHANNEL_ID,
+                              "Panggilan Masuk WhatsappAU",
+                              NotificationManager.IMPORTANCE_HIGH
+                          );
+                          callChannel.enableVibration(true);
+                          callChannel.setSound(null, null);
+                          callChannel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
+                          nm.createNotificationChannel(callChannel);
+                      }
                   }
+              }
+
+              private void acquireLocks() {
                   try {
                       PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-                      if (pm != null) {
-                          cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WhatsappAU:BgCpuLock");
+                      if (pm != null && (cpuWakeLock == null || !cpuWakeLock.isHeld())) {
+                          cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WhatsappAU:NativeBgCpuLock");
                           cpuWakeLock.acquire();
                       }
                       WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-                      if (wm != null) {
-                          wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "WhatsappAU:BgWifiLock");
+                      if (wm != null && (wifiLock == null || !wifiLock.isHeld())) {
+                          wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "WhatsappAU:NativeBgWifiLock");
                           wifiLock.acquire();
                       }
                   } catch (Exception ignored) {}
               }
 
+              private void schedulePulseAlarm() {
+                  try {
+                      AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                      Intent pulseIntent = new Intent(this, KeepAliveService.class);
+                      PendingIntent pi = PendingIntent.getService(
+                          this, 2002, pulseIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                      );
+                      if (am != null) {
+                          long triggerAt = SystemClock.elapsedRealtime() + 20000;
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                              am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                          } else {
+                              am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                          }
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private synchronized void connectNativePeerSocket() {
+                  if (isAppInForeground) return;
+                  SharedPreferences prefs = getSharedPreferences("WhatsappAUPrefs", Context.MODE_PRIVATE);
+                  String peerId = prefs.getString("peer_id", "");
+                  if (peerId == null || peerId.isEmpty()) return;
+
+                  closeNativeSocket();
+                  String token = UUID.randomUUID().toString().replace("-", "").substring(0, 11);
+                  String wsUrl = "wss://0.peerjs.com/peerjs?key=peerjs&id=" + peerId + "&token=" + token;
+
+                  Request request = new Request.Builder().url(wsUrl).build();
+                  nativeSocket = okHttpClient.newWebSocket(request, new WebSocketListener() {
+                      @Override
+                      public void onMessage(WebSocket webSocket, String text) {
+                          try {
+                              JSONObject json = new JSONObject(text);
+                              String type = json.optString("type", "");
+                              String src = json.optString("src", "Rekan TNI AU");
+                              if ("OFFER".equals(type) || "OPEN".equals(type)) {
+                                  closeNativeSocket();
+                                  wakeUpDeviceForCall(src);
+                              }
+                          } catch (Exception ignored) {}
+                      }
+
+                      @Override
+                      public void onFailure(WebSocket webSocket, Throwable t, Response response) {
+                          nativeSocket = null;
+                          if (!isAppInForeground) {
+                              handler.postDelayed(() -> connectNativePeerSocket(), 4000);
+                          }
+                      }
+
+                      @Override
+                      public void onClosed(WebSocket webSocket, int code, String reason) {
+                          nativeSocket = null;
+                      }
+                  });
+              }
+
+              private synchronized void closeNativeSocket() {
+                  if (nativeSocket != null) {
+                      try {
+                          nativeSocket.close(1000, "Handoff to WebView");
+                      } catch (Exception ignored) {}
+                      nativeSocket = null;
+                  }
+              }
+
+              private void wakeUpDeviceForCall(String callerPeerId) {
+                  handler.post(() -> {
+                      try {
+                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                          if (pm != null) {
+                              PowerManager.WakeLock wl = pm.newWakeLock(
+                                  PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                                  "WhatsappAU:NativeIncomingCallWakeLock"
+                              );
+                              wl.acquire(30000);
+                          }
+
+                          String cleanNrp = callerPeerId.replace("wau-nrp-", "");
+                          Intent launchIntent = new Intent(this, MainActivity.class);
+                          launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                          launchIntent.putExtra("native_wake_call", true);
+                          launchIntent.putExtra("caller_nrp", cleanNrp);
+                          startActivity(launchIntent);
+
+                          PendingIntent fullScreenPi = PendingIntent.getActivity(
+                              this, 0, launchIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                          );
+
+                          NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CALL_CHANNEL_ID)
+                              .setSmallIcon(android.R.drawable.sym_call_incoming)
+                              .setContentTitle("Panggilan Masuk WhatsappAU")
+                              .setContentText("Sinyal masuk dari NRP " + cleanNrp)
+                              .setPriority(NotificationCompat.PRIORITY_MAX)
+                              .setCategory(NotificationCompat.CATEGORY_CALL)
+                              .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                              .setFullScreenIntent(fullScreenPi, true)
+                              .setAutoCancel(true);
+
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          if (nm != null) nm.notify(999, builder.build());
+                      } catch (Exception ignored) {}
+                  });
+              }
+
               @Override
               public int onStartCommand(Intent intent, int flags, int startId) {
+                  acquireLocks();
+                  schedulePulseAlarm();
+
+                  if (intent != null && intent.getAction() != null) {
+                      if (ACTION_APP_BACKGROUND.equals(intent.getAction())) {
+                          isAppInForeground = false;
+                          handler.postDelayed(this::connectNativePeerSocket, 1500);
+                      } else if (ACTION_APP_FOREGROUND.equals(intent.getAction())) {
+                          isAppInForeground = true;
+                          closeNativeSocket();
+                      }
+                  }
+
                   try {
                       Intent notificationIntent = new Intent(this, MainActivity.class);
                       PendingIntent pendingIntent = PendingIntent.getActivity(
@@ -175,7 +383,7 @@ jobs:
                       );
 
                       Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
-                          .setContentTitle("WhatsappAU Siaga")
+                          .setContentTitle("WhatsappAU Siaga (Native Socket)")
                           .setContentText("Jaringan P2P aktif menerima panggilan saat layar mati")
                           .setSmallIcon(android.R.drawable.stat_notify_sync)
                           .setContentIntent(pendingIntent)
@@ -183,7 +391,8 @@ jobs:
                           .build();
 
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                          startForeground(1001, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                          startForeground(1001, notification,
+                              ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK | ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
                       } else {
                           startForeground(1001, notification);
                       }
@@ -192,7 +401,17 @@ jobs:
               }
 
               @Override
+              public void onTaskRemoved(Intent rootIntent) {
+                  isAppInForeground = false;
+                  connectNativePeerSocket();
+                  schedulePulseAlarm();
+                  super.onTaskRemoved(rootIntent);
+              }
+
+              @Override
               public void onDestroy() {
+                  handler.removeCallbacks(heartbeatRunnable);
+                  closeNativeSocket();
                   try {
                       if (cpuWakeLock != null && cpuWakeLock.isHeld()) cpuWakeLock.release();
                       if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
@@ -217,15 +436,17 @@ jobs:
           import android.app.PendingIntent;
           import android.content.Context;
           import android.content.Intent;
+          import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
           import android.graphics.Color;
-          import android.media.AudioAttributes;
           import android.media.Ringtone;
           import android.media.RingtoneManager;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
           import android.os.Environment;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.os.PowerManager;
           import android.provider.Settings;
           import android.util.Base64;
@@ -250,8 +471,10 @@ jobs:
           import java.util.List;
 
           public class MainActivity extends BridgeActivity {
-              private static final String CHANNEL_ID = "whatsappau_incoming_calls_v3";
+              private static final String CHANNEL_ID = "whatsappau_incoming_calls_silent_v4";
               private Ringtone activeRingtone;
+              private final Handler ringtoneTimeoutHandler = new Handler(Looper.getMainLooper());
+              private final Runnable stopRingtoneRunnable = this::stopNativeRingtoneInternal;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
@@ -260,7 +483,7 @@ jobs:
                   enableLockscreenDisplay();
                   createNotificationChannel();
                   requestRuntimePermissions();
-                  startBackgroundServiceSafely();
+                  notifyServiceState(KeepAliveService.ACTION_APP_FOREGROUND);
 
                   try {
                       if (getBridge() != null && getBridge().getWebView() != null) {
@@ -272,16 +495,112 @@ jobs:
                           webView.addJavascriptInterface(new AndroidBridge(this), "AndroidBridge");
                       }
                   } catch (Exception ignored) {}
+
+                  handleWakeIntent(getIntent());
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  notifyServiceState(KeepAliveService.ACTION_APP_FOREGROUND);
+                  handleWakeIntent(intent);
+              }
+
+              private void handleWakeIntent(Intent intent) {
+                  if (intent != null && intent.getBooleanExtra("native_wake_call", false)) {
+                      intent.removeExtra("native_wake_call");
+                      startRingtoneLoop();
+                      new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                          try {
+                              if (getBridge() != null && getBridge().getWebView() != null) {
+                                  getBridge().getWebView().evaluateJavascript(
+                                      "window.dispatchEvent(new CustomEvent('native-wake-reconnect'));", null
+                                  );
+                              }
+                          } catch (Exception ignored) {}
+                      }, 800);
+                  }
+              }
+
+              @Override
+              public void onResume() {
+                  super.onResume();
+                  notifyServiceState(KeepAliveService.ACTION_APP_FOREGROUND);
+                  syncPeerIdFromWebStorage();
               }
 
               @Override
               public void onPause() {
                   super.onPause();
+                  syncPeerIdFromWebStorage();
+                  notifyServiceState(KeepAliveService.ACTION_APP_BACKGROUND);
+              }
+
+              @Override
+              public void onDestroy() {
+                  stopNativeRingtoneInternal();
+                  notifyServiceState(KeepAliveService.ACTION_APP_BACKGROUND);
+                  super.onDestroy();
+              }
+
+              private void syncPeerIdFromWebStorage() {
                   try {
                       if (getBridge() != null && getBridge().getWebView() != null) {
-                          getBridge().getWebView().onResume();
-                          getBridge().getWebView().resumeTimers();
+                          getBridge().getWebView().evaluateJavascript(
+                              "(function(){ try { for(var i=0;i<localStorage.length;i++){ var v=localStorage.getItem(localStorage.key(i)); if(v && v.indexOf('wau-nrp-')!==-1){ var m=v.match(/wau-nrp-[0-9]{6}/); if(m) return m[0]; } } } catch(e){} return ''; })()",
+                              value -> {
+                                  if (value != null) {
+                                      String clean = value.replace("\"", "").trim();
+                                      if (clean.startsWith("wau-nrp-")) {
+                                          SharedPreferences prefs = getSharedPreferences("WhatsappAUPrefs", Context.MODE_PRIVATE);
+                                          prefs.edit().putString("peer_id", clean).apply();
+                                      }
+                                  }
+                              }
+                          );
                       }
+                  } catch (Exception ignored) {}
+              }
+
+              private void notifyServiceState(String action) {
+                  try {
+                      Intent serviceIntent = new Intent(this, KeepAliveService.class);
+                      serviceIntent.setAction(action);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          startForegroundService(serviceIntent);
+                      } else {
+                          startService(serviceIntent);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void startRingtoneLoop() {
+                  try {
+                      stopNativeRingtoneInternal();
+                      Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                      activeRingtone = RingtoneManager.getRingtone(this, ringtoneUri);
+                      if (activeRingtone != null) {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                              activeRingtone.setLooping(true);
+                          }
+                          activeRingtone.play();
+                      }
+                      ringtoneTimeoutHandler.postDelayed(stopRingtoneRunnable, 35000);
+                  } catch (Exception ignored) {}
+              }
+
+              private void stopNativeRingtoneInternal() {
+                  try {
+                      ringtoneTimeoutHandler.removeCallbacks(stopRingtoneRunnable);
+                      if (activeRingtone != null) {
+                          if (activeRingtone.isPlaying()) {
+                              activeRingtone.stop();
+                          }
+                          activeRingtone = null;
+                      }
+                      NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm != null) nm.cancel(999);
                   } catch (Exception ignored) {}
               }
 
@@ -300,17 +619,6 @@ jobs:
                               v.setPadding(insets.left, insets.top, insets.right, insets.bottom);
                               return WindowInsetsCompat.CONSUMED;
                           });
-                      }
-                  } catch (Exception ignored) {}
-              }
-
-              private void startBackgroundServiceSafely() {
-                  try {
-                      Intent serviceIntent = new Intent(this, KeepAliveService.class);
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                          startForegroundService(serviceIntent);
-                      } else {
-                          startService(serviceIntent);
                       }
                   } catch (Exception ignored) {}
               }
@@ -362,12 +670,6 @@ jobs:
               private void createNotificationChannel() {
                   try {
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                          Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-                          AudioAttributes audioAttr = new AudioAttributes.Builder()
-                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                              .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                              .build();
-
                           NotificationChannel channel = new NotificationChannel(
                               CHANNEL_ID,
                               "Panggilan Masuk WhatsappAU",
@@ -375,7 +677,7 @@ jobs:
                           );
                           channel.setDescription("Notifikasi layar penuh panggilan suara & video WhatsappAU");
                           channel.enableVibration(true);
-                          channel.setSound(ringtoneUri, audioAttr);
+                          channel.setSound(null, null);
                           channel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
 
                           NotificationManager nm = getSystemService(NotificationManager.class);
@@ -389,6 +691,14 @@ jobs:
                   AndroidBridge(Context c) { mContext = c; }
 
                   @JavascriptInterface
+                  public void registerPeerId(String peerId) {
+                      if (peerId != null && !peerId.isEmpty()) {
+                          SharedPreferences prefs = getSharedPreferences("WhatsappAUPrefs", Context.MODE_PRIVATE);
+                          prefs.edit().putString("peer_id", peerId).apply();
+                      }
+                  }
+
+                  @JavascriptInterface
                   public void onIncomingCall(String callerName, String callerNrp) {
                       runOnUiThread(() -> {
                           try {
@@ -398,16 +708,10 @@ jobs:
                                       PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
                                       "WhatsappAU:IncomingCallWakeLock"
                                   );
-                                  wl.acquire(25000);
+                                  wl.acquire(30000);
                               }
 
-                              Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-                              if (activeRingtone == null) {
-                                  activeRingtone = RingtoneManager.getRingtone(mContext, ringtoneUri);
-                              }
-                              if (activeRingtone != null && !activeRingtone.isPlaying()) {
-                                  activeRingtone.play();
-                              }
+                              startRingtoneLoop();
 
                               Intent intent = new Intent(mContext, MainActivity.class);
                               intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
@@ -424,9 +728,7 @@ jobs:
                                   .setPriority(NotificationCompat.PRIORITY_MAX)
                                   .setCategory(NotificationCompat.CATEGORY_CALL)
                                   .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                                  .setSound(ringtoneUri)
                                   .setFullScreenIntent(fullScreenPendingIntent, true)
-                                  .setOngoing(true)
                                   .setAutoCancel(true);
 
                               NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
@@ -437,15 +739,7 @@ jobs:
 
                   @JavascriptInterface
                   public void stopRingtone() {
-                      runOnUiThread(() -> {
-                          try {
-                              if (activeRingtone != null && activeRingtone.isPlaying()) {
-                                  activeRingtone.stop();
-                              }
-                              NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                              if (nm != null) nm.cancel(999);
-                          } catch (Exception ignored) {}
-                      });
+                      runOnUiThread(MainActivity.this::stopNativeRingtoneInternal);
                   }
 
                   @JavascriptInterface
@@ -462,22 +756,6 @@ jobs:
                       } catch (Exception e) {
                           runOnUiThread(() -> Toast.makeText(mContext, "Gagal menyimpan file: " + e.getMessage(), Toast.LENGTH_SHORT).show());
                       }
-                  }
-              }
-          }
-          EOF
-
-      - name: 9. Fix Kotlin Duplicate Classes in Gradle
-        run: |
-          cat << 'EOF' >> android/app/build.gradle
-
-          dependencies {
-              constraints {
-                  implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22") {
-                      because("kotlin-stdlib-jdk7 is now a part of kotlin-stdlib")
-                  }
-                  implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22") {
-                      because("kotlin-stdlib-jdk8 is now a part of kotlin-stdlib")
                   }
               }
           }
@@ -526,5 +804,5 @@ jobs:
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: WhatsappAU Build #${{ github.run_number }}
-          body: "Build APK otomatis WhatsappAU P2P (AES-256-GCM)."
+          body: "Build APK otomatis WhatsappAU P2P dengan Native Java OkHttp WebSocket."
           files: WhatsappAU-v${{ github.run_number }}.apk
