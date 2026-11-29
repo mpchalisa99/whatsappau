@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build APK via Capacitor (Native OkHttp Wake-Up)
+    name: Build APK via Capacitor (Silent Background Native Socket)
     runs-on: ubuntu-latest
 
     steps:
@@ -153,7 +153,7 @@ jobs:
           tree.write(manifest_path, encoding='utf-8', xml_declaration=True)
           EOF
 
-      - name: 9. Write Native OkHttp KeepAliveService & MainActivity
+      - name: 9. Write Native OkHttp KeepAliveService & MainActivity (Silent Status + Real Call Ringtone Only)
         run: |
           PKG_DIR=$(find android/app/src/main/java -name "MainActivity.java" | xargs dirname)
           
@@ -190,14 +190,16 @@ jobs:
           public class KeepAliveService extends Service {
               public static final String ACTION_APP_BACKGROUND = "id.mil.tniau.whatsappau.APP_BACKGROUND";
               public static final String ACTION_APP_FOREGROUND = "id.mil.tniau.whatsappau.APP_FOREGROUND";
-              private static final String CHANNEL_ID = "whatsappau_bg_service";
-              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_calls_silent_v4";
+              private static final String CHANNEL_ID = "whatsappau_bg_silent_v3";
+              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_calls_silent_v5";
 
               private PowerManager.WakeLock cpuWakeLock;
               private WifiManager.WifiLock wifiLock;
               private OkHttpClient okHttpClient;
               private WebSocket nativeSocket;
               private boolean isAppInForeground = true;
+              private boolean isForegroundStarted = false;
+              private long lastWakeTimestamp = 0;
               private final Handler handler = new Handler(Looper.getMainLooper());
 
               private final Runnable heartbeatRunnable = new Runnable() {
@@ -239,9 +241,12 @@ jobs:
                       if (nm != null) {
                           NotificationChannel bgChannel = new NotificationChannel(
                               CHANNEL_ID,
-                              "Koneksi Siaga WhatsappAU",
-                              NotificationManager.IMPORTANCE_LOW
+                              "Status Latar Belakang WhatsappAU",
+                              NotificationManager.IMPORTANCE_MIN
                           );
+                          bgChannel.setShowBadge(false);
+                          bgChannel.setSound(null, null);
+                          bgChannel.enableVibration(false);
                           nm.createNotificationChannel(bgChannel);
 
                           NotificationChannel callChannel = new NotificationChannel(
@@ -280,7 +285,7 @@ jobs:
                           this, 2002, pulseIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                       );
                       if (am != null) {
-                          long triggerAt = SystemClock.elapsedRealtime() + 20000;
+                          long triggerAt = SystemClock.elapsedRealtime() + 25000;
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                               am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
                           } else {
@@ -307,10 +312,15 @@ jobs:
                           try {
                               JSONObject json = new JSONObject(text);
                               String type = json.optString("type", "");
-                              String src = json.optString("src", "Rekan TNI AU");
-                              if ("OFFER".equals(type) || "OPEN".equals(type)) {
-                                  closeNativeSocket();
-                                  wakeUpDeviceForCall(src);
+                              String src = json.optString("src", "");
+                              // Hanya tangkap sinyal OFFER dari rekan lain; abaikan OPEN/HEARTBEAT
+                              if ("OFFER".equals(type) && !src.isEmpty() && !src.equals(peerId)) {
+                                  long now = SystemClock.elapsedRealtime();
+                                  if (now - lastWakeTimestamp > 6000) {
+                                      lastWakeTimestamp = now;
+                                      closeNativeSocket();
+                                      wakeUpDeviceForCall(src);
+                                  }
                               }
                           } catch (Exception ignored) {}
                       }
@@ -319,7 +329,7 @@ jobs:
                       public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                           nativeSocket = null;
                           if (!isAppInForeground) {
-                              handler.postDelayed(() -> connectNativePeerSocket(), 4000);
+                              handler.postDelayed(() -> connectNativePeerSocket(), 5000);
                           }
                       }
 
@@ -393,27 +403,32 @@ jobs:
                       }
                   }
 
-                  try {
-                      Intent notificationIntent = new Intent(this, MainActivity.class);
-                      PendingIntent pendingIntent = PendingIntent.getActivity(
-                          this, 0, notificationIntent, PendingIntent.FLAG_IMMUTABLE
-                      );
+                  if (!isForegroundStarted) {
+                      try {
+                          Intent notificationIntent = new Intent(this, MainActivity.class);
+                          PendingIntent pendingIntent = PendingIntent.getActivity(
+                              this, 0, notificationIntent, PendingIntent.FLAG_IMMUTABLE
+                          );
 
-                      Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
-                          .setContentTitle("WhatsappAU Siaga (Native Socket)")
-                          .setContentText("Jaringan P2P aktif menerima panggilan saat layar mati")
-                          .setSmallIcon(android.R.drawable.stat_notify_sync)
-                          .setContentIntent(pendingIntent)
-                          .setOngoing(true)
-                          .build();
+                          Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+                              .setContentTitle("WhatsappAU")
+                              .setContentText("Layanan latar belakang aktif")
+                              .setSmallIcon(android.R.drawable.stat_notify_sync)
+                              .setContentIntent(pendingIntent)
+                              .setOnlyAlertOnce(true)
+                              .setSilent(true)
+                              .setOngoing(true)
+                              .build();
 
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                          startForeground(1001, notification,
-                              ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK | ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-                      } else {
-                          startForeground(1001, notification);
-                      }
-                  } catch (Exception ignored) {}
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                              startForeground(1001, notification,
+                                  ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK | ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                          } else {
+                              startForeground(1001, notification);
+                          }
+                          isForegroundStarted = true;
+                      } catch (Exception ignored) {}
+                  }
                   return START_STICKY;
               }
 
@@ -427,6 +442,7 @@ jobs:
 
               @Override
               public void onDestroy() {
+                  isForegroundStarted = false;
                   handler.removeCallbacks(heartbeatRunnable);
                   closeNativeSocket();
                   try {
@@ -488,7 +504,7 @@ jobs:
           import java.util.List;
 
           public class MainActivity extends BridgeActivity {
-              private static final String CHANNEL_ID = "whatsappau_incoming_calls_silent_v4";
+              private static final String CHANNEL_ID = "whatsappau_incoming_calls_silent_v5";
               private Ringtone activeRingtone;
               private final Handler ringtoneTimeoutHandler = new Handler(Looper.getMainLooper());
               private final Runnable stopRingtoneRunnable = this::stopNativeRingtoneInternal;
@@ -821,5 +837,5 @@ jobs:
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: WhatsappAU Build #${{ github.run_number }}
-          body: "Build APK otomatis WhatsappAU P2P dengan Native Java OkHttp WebSocket."
+          body: "Build APK otomatis WhatsappAU P2P (Silent Background + Anti-False Ringtone)."
           files: WhatsappAU-v${{ github.run_number }}.apk
