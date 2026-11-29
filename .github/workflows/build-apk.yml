@@ -110,7 +110,7 @@ jobs:
           tree.write(manifest_path, encoding='utf-8', xml_declaration=True)
           EOF
 
-      - name: 8. Configure KeepAliveService & MainActivity (Crash-Free + Fit System Bars)
+      - name: 8. Configure KeepAliveService (CPU WakeLock) & MainActivity (Overlay + Fullscreen Call)
         run: |
           PKG_DIR=$(find android/app/src/main/java -name "MainActivity.java" | xargs dirname)
           
@@ -122,14 +122,19 @@ jobs:
           import android.app.NotificationManager;
           import android.app.PendingIntent;
           import android.app.Service;
+          import android.content.Context;
           import android.content.Intent;
           import android.content.pm.ServiceInfo;
+          import android.net.wifi.WifiManager;
           import android.os.Build;
           import android.os.IBinder;
+          import android.os.PowerManager;
           import androidx.core.app.NotificationCompat;
 
           public class KeepAliveService extends Service {
               private static final String CHANNEL_ID = "whatsappau_bg_service";
+              private PowerManager.WakeLock cpuWakeLock;
+              private WifiManager.WifiLock wifiLock;
 
               @Override
               public void onCreate() {
@@ -143,6 +148,18 @@ jobs:
                       NotificationManager nm = getSystemService(NotificationManager.class);
                       if (nm != null) nm.createNotificationChannel(channel);
                   }
+                  try {
+                      PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                      if (pm != null) {
+                          cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WhatsappAU:BgCpuLock");
+                          cpuWakeLock.acquire();
+                      }
+                      WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                      if (wm != null) {
+                          wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "WhatsappAU:BgWifiLock");
+                          wifiLock.acquire();
+                      }
+                  } catch (Exception ignored) {}
               }
 
               @Override
@@ -155,7 +172,7 @@ jobs:
 
                       Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
                           .setContentTitle("WhatsappAU Siaga")
-                          .setContentText("Jaringan P2P AES-256 aktif menerima pesan & panggilan")
+                          .setContentText("Jaringan P2P aktif menerima panggilan saat layar mati")
                           .setSmallIcon(android.R.drawable.stat_notify_sync)
                           .setContentIntent(pendingIntent)
                           .setOngoing(true)
@@ -168,6 +185,15 @@ jobs:
                       }
                   } catch (Exception ignored) {}
                   return START_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  try {
+                      if (cpuWakeLock != null && cpuWakeLock.isHeld()) cpuWakeLock.release();
+                      if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+                  } catch (Exception ignored) {}
+                  super.onDestroy();
               }
 
               @Override
@@ -190,17 +216,20 @@ jobs:
           import android.content.pm.PackageManager;
           import android.graphics.Color;
           import android.media.AudioAttributes;
+          import android.media.Ringtone;
           import android.media.RingtoneManager;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
           import android.os.Environment;
           import android.os.PowerManager;
+          import android.provider.Settings;
           import android.util.Base64;
           import android.view.View;
           import android.view.Window;
           import android.view.WindowManager;
           import android.webkit.JavascriptInterface;
+          import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.widget.Toast;
           import androidx.core.app.ActivityCompat;
@@ -217,7 +246,8 @@ jobs:
           import java.util.List;
 
           public class MainActivity extends BridgeActivity {
-              private static final String CHANNEL_ID = "whatsappau_incoming_calls_v2";
+              private static final String CHANNEL_ID = "whatsappau_incoming_calls_v3";
+              private Ringtone activeRingtone;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
@@ -231,7 +261,20 @@ jobs:
                   try {
                       if (getBridge() != null && getBridge().getWebView() != null) {
                           WebView webView = getBridge().getWebView();
+                          WebSettings settings = webView.getSettings();
+                          settings.setMediaPlaybackRequiresUserGesture(false);
                           webView.addJavascriptInterface(new AndroidBridge(this), "AndroidBridge");
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  try {
+                      if (getBridge() != null && getBridge().getWebView() != null) {
+                          getBridge().getWebView().onResume();
+                          getBridge().getWebView().resumeTimers();
                       }
                   } catch (Exception ignored) {}
               }
@@ -302,6 +345,11 @@ jobs:
                       if (!needed.isEmpty()) {
                           ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 101);
                       }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "Aktifkan izin 'Tampilkan di atas aplikasi lain' untuk WhatsappAU", Toast.LENGTH_LONG).show();
+                          Intent overlayIntent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
+                          startActivity(overlayIntent);
+                      }
                   } catch (Exception ignored) {}
               }
 
@@ -319,7 +367,7 @@ jobs:
                               "Panggilan Masuk WhatsappAU",
                               NotificationManager.IMPORTANCE_HIGH
                           );
-                          channel.setDescription("Notifikasi layar kunci panggilan suara & video WhatsappAU");
+                          channel.setDescription("Notifikasi layar penuh panggilan suara & video WhatsappAU");
                           channel.enableVibration(true);
                           channel.setSound(ringtoneUri, audioAttr);
                           channel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
@@ -344,7 +392,15 @@ jobs:
                                       PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
                                       "WhatsappAU:IncomingCallWakeLock"
                                   );
-                                  wl.acquire(20000);
+                                  wl.acquire(25000);
+                              }
+
+                              Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                              if (activeRingtone == null) {
+                                  activeRingtone = RingtoneManager.getRingtone(mContext, ringtoneUri);
+                              }
+                              if (activeRingtone != null && !activeRingtone.isPlaying()) {
+                                  activeRingtone.play();
                               }
 
                               Intent intent = new Intent(mContext, MainActivity.class);
@@ -355,7 +411,6 @@ jobs:
                                   mContext, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                               );
 
-                              Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
                               NotificationCompat.Builder builder = new NotificationCompat.Builder(mContext, CHANNEL_ID)
                                   .setSmallIcon(android.R.drawable.sym_call_incoming)
                                   .setContentTitle("Panggilan Masuk WhatsappAU")
@@ -365,10 +420,24 @@ jobs:
                                   .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                                   .setSound(ringtoneUri)
                                   .setFullScreenIntent(fullScreenPendingIntent, true)
+                                  .setOngoing(true)
                                   .setAutoCancel(true);
 
                               NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                               if (nm != null) nm.notify(999, builder.build());
+                          } catch (Exception ignored) {}
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void stopRingtone() {
+                      runOnUiThread(() -> {
+                          try {
+                              if (activeRingtone != null && activeRingtone.isPlaying()) {
+                                  activeRingtone.stop();
+                              }
+                              NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                              if (nm != null) nm.cancel(999);
                           } catch (Exception ignored) {}
                       });
                   }
