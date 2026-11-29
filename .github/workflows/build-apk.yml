@@ -356,13 +356,22 @@ jobs:
           }
           EOF
 
-      - name: 10. Apply App Icon from public/logo.png (If Available)
+      - name: 10. Apply App Icon from logo.png (Override Adaptive Icon)
         run: |
+          LOGO_FILE=""
           if [ -f "public/logo.png" ]; then
+            LOGO_FILE="public/logo.png"
+          elif [ -f "logo.png" ]; then
+            LOGO_FILE="logo.png"
+          fi
+
+          if [ -n "$LOGO_FILE" ]; then
+            rm -rf android/app/src/main/res/mipmap-anydpi-v26
             for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
               mkdir -p "android/app/src/main/res/$dir"
-              cp public/logo.png "android/app/src/main/res/$dir/ic_launcher.png"
-              cp public/logo.png "android/app/src/main/res/$dir/ic_launcher_round.png"
+              cp "$LOGO_FILE" "android/app/src/main/res/$dir/ic_launcher.png"
+              cp "$LOGO_FILE" "android/app/src/main/res/$dir/ic_launcher_round.png"
+              cp "$LOGO_FILE" "android/app/src/main/res/$dir/ic_launcher_foreground.png"
             done
           fi
 
