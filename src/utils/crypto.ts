@@ -1,5 +1,5 @@
 /**
- * Web Crypto API utilities for WhatsappAU (ECDH P-256 + AES-256-GCM)
+ * Web Crypto API utilities for WhatsappAU (Deterministic PBKDF2 AES-256-GCM)
  */
 
 export interface KeyPairData {
@@ -8,58 +8,72 @@ export interface KeyPairData {
   exportedPublicKey: JsonWebKey;
 }
 
-/**
- * Generate ECDH P-256 key pair for end-to-end key agreement
- */
+export function normalizeNrp(nrp: string): string {
+  return (nrp || '').replace(/\D/g, '');
+}
+
+export function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const len = bytes.byteLength;
+  for (let i = 0; i < len; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+export function base64ToUint8(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 export async function generateECDHKeyPair(): Promise<KeyPairData> {
-  const keyPair = await window.crypto.subtle.generateKey(
-    {
-      name: 'ECDH',
-      namedCurve: 'P-256',
-    },
-    true,
-    ['deriveKey', 'deriveBits']
-  );
-
-  const exportedPublicKey = await window.crypto.subtle.exportKey('jwk', keyPair.publicKey);
-
+  const kp = await window.crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey']);
   return {
-    publicKey: keyPair.publicKey,
-    privateKey: keyPair.privateKey,
-    exportedPublicKey,
+    publicKey: kp.publicKey,
+    privateKey: kp.privateKey,
+    exportedPublicKey: await window.crypto.subtle.exportKey('jwk', kp.publicKey),
   };
 }
 
-/**
- * Import a peer's exported public JWK
- */
 export async function importPeerPublicKey(jwk: JsonWebKey): Promise<CryptoKey> {
-  return await window.crypto.subtle.importKey(
-    'jwk',
-    jwk,
-    {
-      name: 'ECDH',
-      namedCurve: 'P-256',
-    },
-    true,
-    []
-  );
+  return await window.crypto.subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, true, []);
+}
+
+export async function deriveSharedAESKey(privateKey: CryptoKey, peerPublicKey: CryptoKey): Promise<CryptoKey> {
+  return await window.crypto.subtle.deriveKey({ name: 'ECDH', public: peerPublicKey }, privateKey, { name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
 }
 
 /**
- * Derive shared AES-GCM key from our private key and peer's public key
+ * Derive 100% deterministic AES-GCM CryptoKey for any pair of NRPs using PBKDF2
  */
-export async function deriveSharedAESKey(privateKey: CryptoKey, peerPublicKey: CryptoKey): Promise<CryptoKey> {
+export async function derivePairAesKey(myNrp: string, peerNrp: string): Promise<CryptoKey> {
+  const cleanMy = normalizeNrp(myNrp);
+  const cleanPeer = normalizeNrp(peerNrp);
+  const pairId = [cleanMy, cleanPeer].sort().join(':');
+
+  const enc = new TextEncoder();
+  const passwordKey = await window.crypto.subtle.importKey(
+    'raw',
+    enc.encode('SECRET:' + pairId),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveKey']
+  );
+
   return await window.crypto.subtle.deriveKey(
     {
-      name: 'ECDH',
-      public: peerPublicKey,
+      name: 'PBKDF2',
+      salt: enc.encode('WAU-TNI-AU-E2EE-2026'),
+      iterations: 100000,
+      hash: 'SHA-256',
     },
-    privateKey,
-    {
-      name: 'AES-GCM',
-      length: 256,
-    },
+    passwordKey,
+    { name: 'AES-GCM', length: 256 },
     true,
     ['encrypt', 'decrypt']
   );
@@ -75,52 +89,38 @@ export async function encryptMessage(aesKey: CryptoKey, plaintext: string): Prom
   const encrypted = await window.crypto.subtle.encrypt(
     {
       name: 'AES-GCM',
-      iv,
+      iv: iv as unknown as Uint8Array<ArrayBuffer>,
     },
     aesKey,
-    encoded
+    encoded as unknown as Uint8Array<ArrayBuffer>
   );
 
-  // Safe Base64 encoding for Uint8Array
-  const uint8Encrypted = new Uint8Array(encrypted);
-  let binary = '';
-  const len = uint8Encrypted.byteLength;
-  for (let i = 0; i < len; i++) {
-    binary += String.fromCharCode(uint8Encrypted[i]);
-  }
-  const ciphertextBase64 = btoa(binary);
-
-  const uint8Iv = new Uint8Array(iv);
-  let ivBinary = '';
-  const ivLen = uint8Iv.byteLength;
-  for (let i = 0; i < ivLen; i++) {
-    ivBinary += String.fromCharCode(uint8Iv[i]);
-  }
-  const ivBase64 = btoa(ivBinary);
-
-  return { ciphertext: ciphertextBase64, iv: ivBase64 };
+  return {
+    ciphertext: uint8ToBase64(new Uint8Array(encrypted)),
+    iv: uint8ToBase64(iv),
+  };
 }
 
 /**
- * Decrypt ciphertext string using AES-256-GCM with strict error checking
+ * Decrypt ciphertext string using AES-256-GCM with strict error handling
  */
 export async function decryptMessage(aesKey: CryptoKey, ciphertextBase64: string, ivBase64: string): Promise<string> {
   try {
-    const ivBytes = Uint8Array.from(atob(ivBase64), c => c.charCodeAt(0));
-    const cipherBytes = Uint8Array.from(atob(ciphertextBase64), c => c.charCodeAt(0));
+    const ivBytes = base64ToUint8(ivBase64);
+    const cipherBytes = base64ToUint8(ciphertextBase64);
 
     const decrypted = await window.crypto.subtle.decrypt(
       {
         name: 'AES-GCM',
-        iv: ivBytes,
+        iv: ivBytes as unknown as Uint8Array<ArrayBuffer>,
       },
       aesKey,
-      cipherBytes
+      cipherBytes as unknown as Uint8Array<ArrayBuffer>
     );
 
-    return new TextDecoder().decode(decrypted);
+    return new TextDecoder('utf-8', { fatal: true }).decode(decrypted);
   } catch (err) {
+    console.error('Decryption error:', err);
     throw new Error('DECRYPTION_FAILED');
   }
 }
-
