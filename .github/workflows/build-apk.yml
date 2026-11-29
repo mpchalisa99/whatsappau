@@ -46,7 +46,9 @@ jobs:
             "appName": "WhatsappAU",
             "webDir": "dist",
             "server": {
-              "androidScheme": "https"
+              "androidScheme": "https",
+              "cleartext": true,
+              "allowNavigation": ["*"]
             }
           }
           EOF
@@ -65,11 +67,13 @@ jobs:
           ns = '{http://schemas.android.com/apk/res/android}'
 
           permissions = [
+              "android.permission.INTERNET",
               "android.permission.CAMERA",
               "android.permission.RECORD_AUDIO",
               "android.permission.MODIFY_AUDIO_SETTINGS",
               "android.permission.ACCESS_NETWORK_STATE",
               "android.permission.ACCESS_WIFI_STATE",
+              "android.permission.CHANGE_NETWORK_STATE",
               "android.permission.ACCESS_FINE_LOCATION",
               "android.permission.ACCESS_COARSE_LOCATION",
               "android.permission.WAKE_LOCK",
@@ -263,6 +267,8 @@ jobs:
                           WebView webView = getBridge().getWebView();
                           WebSettings settings = webView.getSettings();
                           settings.setMediaPlaybackRequiresUserGesture(false);
+                          settings.setDomStorageEnabled(true);
+                          settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
                           webView.addJavascriptInterface(new AndroidBridge(this), "AndroidBridge");
                       }
                   } catch (Exception ignored) {}
