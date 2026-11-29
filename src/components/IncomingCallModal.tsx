@@ -21,9 +21,15 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
   onReject,
 }) => {
   return (
-    <div className="fixed inset-0 z-[100] bg-[#0B141A] flex flex-col justify-between text-white p-6 select-none animate-fadeIn">
+    <div
+      style={{
+        paddingTop: 'max(env(safe-area-inset-top), 28px)',
+        paddingBottom: 'max(env(safe-area-inset-bottom), 24px)',
+      }}
+      className="fixed inset-0 z-[100] bg-[#0B141A] flex flex-col justify-between text-white px-6 select-none animate-fadeIn"
+    >
       {/* Top Header info */}
-      <div className="flex flex-col items-center pt-10">
+      <div className="flex flex-col items-center pt-4">
         <div className="flex items-center gap-1.5 text-xs text-[#00A884] font-semibold bg-[#00A884]/10 px-3.5 py-1.5 rounded-full mb-4 border border-[#00A884]/20">
           <Shield className="w-3.5 h-3.5" />
           <span>Panggilan Masuk Terenkripsi P2P (TNI AU)</span>

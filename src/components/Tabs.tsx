@@ -26,9 +26,12 @@ export const Tabs: React.FC<TabsProps> = ({
   ];
 
   return (
-    <nav className={`flex items-center justify-around border-t transition-colors ${
-      darkMode ? 'bg-[#111B21] border-[#222D34] text-gray-400' : 'bg-[#FFFFFF] border-gray-200 text-gray-600'
-    }`}>
+    <nav
+      style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 20px)' }}
+      className={`flex items-center justify-around border-t transition-colors ${
+        darkMode ? 'bg-[#111B21] border-[#222D34] text-gray-400' : 'bg-[#FFFFFF] border-gray-200 text-gray-600'
+      }`}
+    >
       {tabs.map((t) => {
         const Icon = t.icon;
         const isActive = activeTab === t.id;

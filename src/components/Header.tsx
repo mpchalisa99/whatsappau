@@ -1,6 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Camera, Search, MoreVertical, QrCode, Star, Settings as SettingsIcon, Users, Shield } from 'lucide-react';
-import { TniAuLogo } from './TniAuLogo';
 
 interface HeaderProps {
   darkMode: boolean;
@@ -43,21 +42,23 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   return (
-    <header className={`sticky top-0 z-30 flex items-center justify-between px-4 py-3 shadow-md transition-colors ${
-      darkMode ? 'bg-[#111B21] text-[#E9EDEF]' : 'bg-[#FFFFFF] text-[#111B21]'
-    }`}>
+    <header
+      style={{ paddingTop: 'max(env(safe-area-inset-top), 24px)' }}
+      className={`sticky top-0 z-30 flex items-center justify-between px-4 pb-3 shadow-md transition-colors ${
+        darkMode ? 'bg-[#111B21] text-[#E9EDEF]' : 'bg-[#FFFFFF] text-[#111B21]'
+      }`}
+    >
       <div className="flex items-center gap-2">
-        <div className="relative flex items-center gap-2">
-          <h1 className="text-xl font-bold tracking-tight text-[#008069] flex items-center gap-2">
+        <div className="relative flex items-center">
+          <h1 className="text-xl font-bold tracking-tight text-[#008069] flex items-center">
             WhatsappAU
-            <TniAuLogo className="w-7 h-7" size={28} />
           </h1>
           <span
-            className={`w-2.5 h-2.5 rounded-full ${getStatusColor()} absolute -top-1 -right-1 shadow`}
+            className={`w-2.5 h-2.5 rounded-full ${getStatusColor()} absolute -top-1 -right-2.5 shadow`}
             title={`Status P2P: ${connectionStatus}`}
           />
         </div>
-        <span className="text-[10px] bg-[#008069]/10 text-[#008069] font-semibold px-1.5 py-0.5 rounded border border-[#008069]/20 hidden sm:inline-block ml-1">
+        <span className="text-[10px] bg-[#008069]/10 text-[#008069] font-semibold px-1.5 py-0.5 rounded border border-[#008069]/20 hidden sm:inline-block ml-3">
           TNI AU E2EE
         </span>
       </div>

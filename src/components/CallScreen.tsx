@@ -97,12 +97,18 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-[90] bg-[#0B141A] flex flex-col justify-between text-white p-6 select-none animate-fadeIn">
+    <div
+      style={{
+        paddingTop: 'max(env(safe-area-inset-top), 24px)',
+        paddingBottom: 'max(env(safe-area-inset-bottom), 24px)',
+      }}
+      className="fixed inset-0 z-[90] bg-[#0B141A] flex flex-col justify-between text-white px-6 select-none animate-fadeIn"
+    >
       {/* Hidden audio element for remote WebRTC audio */}
       <audio ref={remoteAudioRef} autoPlay playsInline />
 
       {/* Top Header info */}
-      <div className="flex flex-col items-center pt-8 z-20">
+      <div className="flex flex-col items-center pt-2 z-20">
         <div className="flex items-center gap-1.5 text-xs text-[#00A884] font-semibold bg-[#00A884]/10 px-3.5 py-1 rounded-full mb-3 border border-[#00A884]/20 shadow-xs">
           <Shield className="w-3.5 h-3.5" />
           <span>Panggilan Terenkripsi AES-256-GCM</span>

@@ -318,7 +318,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
       {/* Chat Room Header */}
       <header
-        className={`flex items-center justify-between px-3 py-2.5 shadow-sm z-20 ${
+        style={{ paddingTop: 'max(env(safe-area-inset-top), 24px)' }}
+        className={`flex items-center justify-between px-3 pb-2.5 shadow-sm z-20 ${
           darkMode ? 'bg-[#111B21] text-white' : 'bg-[#FFFFFF] text-gray-900'
         }`}
       >
@@ -569,7 +570,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       {/* Real Voice Recording Waveform Overlay */}
       {isRecording && (
         <div
-          className={`px-4 py-3 flex items-center justify-between shadow-lg border-t ${
+          style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 20px)' }}
+          className={`px-4 pt-3 flex items-center justify-between shadow-lg border-t ${
             darkMode ? 'bg-[#111B21] border-[#222D34] text-white' : 'bg-white border-gray-200 text-gray-900'
           }`}
         >
@@ -599,7 +601,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       {/* Bottom Input Bar */}
       {!isRecording && (
         <div
-          className={`px-3 py-2 flex items-center gap-2 relative ${
+          style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 20px)' }}
+          className={`px-3 pt-2.5 flex items-center gap-2 relative ${
             darkMode ? 'bg-[#111B21]' : 'bg-[#F0F2F5]'
           }`}
         >

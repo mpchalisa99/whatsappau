@@ -170,16 +170,27 @@ export default function App() {
           avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
         };
 
-        // 1. Send RINGING back to caller
+        // 1. Immediately wake up Android lock screen & trigger full-screen native notification
+        try {
+          (window as any).AndroidBridge?.onIncomingCall?.(contact.name, callerNrp);
+        } catch (err) {
+          console.warn('AndroidBridge error:', err);
+        }
+
+        // 2. Request web screen wake lock if available
+        if (typeof navigator !== 'undefined' && 'wakeLock' in navigator) {
+          try {
+            (navigator as any).wakeLock.request('screen').catch(() => {});
+          } catch (e) {}
+        }
+
+        // 3. Send RINGING signal back to caller so their screen shows "Berdering..."
         p2pManager.sendCallSignal(callerNrp, 'RINGING');
 
-        // 2. Play Web Audio continuous incoming ringtone & vibrate
+        // 4. Play Web Audio continuous incoming ringtone & vibrate
         soundManager.startIncomingRingtone();
 
-        // 3. Android Bridge notification
-        (window as any).AndroidBridge?.onIncomingCall?.(contact.name, callerNrp);
-
-        // 4. Show IncomingCallModal
+        // 5. Show IncomingCallModal overlay
         setIncomingCall({
           callerNrp,
           callerName: contact.name,
@@ -446,7 +457,7 @@ export default function App() {
   const unreadChatsCount = chats.reduce((acc, c) => acc + c.unreadCount, 0);
 
   return (
-    <div className={`w-screen h-[100dvh] flex flex-col overflow-hidden select-none font-sans ${darkMode ? 'dark bg-[#111B21]' : 'bg-gray-100'}`}>
+    <div className={`h-[100dvh] w-full flex flex-col overflow-hidden select-none font-sans ${darkMode ? 'dark bg-[#111B21]' : 'bg-[#FFFFFF]'}`}>
       {/* Real Incoming Call Screen Overlay */}
       {incomingCall && (
         <IncomingCallModal
@@ -478,7 +489,7 @@ export default function App() {
       )}
 
       {/* Main Container Layout */}
-      <div className="flex-1 flex flex-col max-w-2xl w-full mx-auto shadow-2xl overflow-hidden relative border-x border-gray-300 dark:border-[#222D34]">
+      <div className="flex-1 flex flex-col w-full max-w-md md:max-w-2xl lg:max-w-3xl mx-auto shadow-2xl overflow-hidden relative border-x border-gray-200 dark:border-[#222D34] h-full">
         {activeChatId && activeChat ? (
           <ChatRoom
             chat={activeChat}

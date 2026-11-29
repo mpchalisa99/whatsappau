@@ -79,6 +79,14 @@ export class P2PManager {
       const callerNrp = callerPeerId.replace('wau-nrp-', '');
       this.activeCall = call;
       const isVideo = call.metadata?.type === 'video';
+      const callerName = call.metadata?.callerName || `Prajurit (${callerNrp})`;
+
+      // Trigger Android native layer immediately to wake up lock screen & display full-screen call UI
+      try {
+        (window as any).AndroidBridge?.onIncomingCall?.(callerName, callerNrp);
+      } catch (err) {
+        console.warn('AndroidBridge invocation error:', err);
+      }
 
       // Setup stream listener on incoming call
       call.on('stream', (remoteStream) => {
