@@ -59,7 +59,23 @@ jobs:
           sed -i 's/<application/<uses-permission android:name="android.permission.CAMERA" \/>\n    <uses-permission android:name="android.permission.RECORD_AUDIO" \/>\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" \/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" \/>\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" \/>\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" \/>\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" \/>\n    <uses-permission android:name="android.permission.WAKE_LOCK" \/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" \/>\n    <uses-feature android:name="android.hardware.camera" android:required="false" \/>\n    <application/' "$MANIFEST"
           sed -i 's/<application /<application android:usesCleartextTraffic="true" /' "$MANIFEST"
 
-      - name: 8. Apply App Icon from public/logo.png (If Available)
+      - name: 8. Fix Kotlin Duplicate Classes in Gradle
+        run: |
+          cat << 'EOF' >> android/app/build.gradle
+
+          dependencies {
+              constraints {
+                  implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22") {
+                      because("kotlin-stdlib-jdk7 is now a part of kotlin-stdlib")
+                  }
+                  implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22") {
+                      because("kotlin-stdlib-jdk8 is now a part of kotlin-stdlib")
+                  }
+              }
+          }
+          EOF
+
+      - name: 9. Apply App Icon from public/logo.png (If Available)
         run: |
           if [ -f "public/logo.png" ]; then
             for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
@@ -69,26 +85,26 @@ jobs:
             done
           fi
 
-      - name: 9. Sync Web Assets to Android
+      - name: 10. Sync Web Assets to Android
         run: npx cap sync android
 
-      - name: 10. Assemble Debug APK
+      - name: 11. Assemble Debug APK
         run: |
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug
 
-      - name: 11. Rename APK
+      - name: 12. Rename APK
         run: |
           cp android/app/build/outputs/apk/debug/app-debug.apk WhatsappAU-v${{ github.run_number }}.apk
 
-      - name: 12. Upload APK Artifact
+      - name: 13. Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: WhatsappAU-APK-build-${{ github.run_number }}
           path: WhatsappAU-v${{ github.run_number }}.apk
 
-      - name: 13. Publish Direct Download to GitHub Releases
+      - name: 14. Publish Direct Download to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
