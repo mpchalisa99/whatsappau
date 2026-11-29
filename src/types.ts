@@ -28,6 +28,7 @@ export interface Message {
   mediaUrl?: string;
   fileName?: string;
   fileSize?: string;
+  mimeType?: string;
   duration?: number; // for voice note in seconds
   location?: { lat: number; lng: number; address: string };
   contact?: { name: string; phone: string; unit: string };
@@ -40,6 +41,8 @@ export interface Message {
   reactions?: MessageReaction[];
   isStarred?: boolean;
 }
+
+export type CallAction = 'RINGING' | 'ANSWERED' | 'HANGUP';
 
 export interface Chat {
   id: string; // peerId or groupId

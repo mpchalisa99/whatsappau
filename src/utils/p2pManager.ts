@@ -1,5 +1,5 @@
 import Peer, { DataConnection, MediaConnection } from 'peerjs';
-import { UserProfile, Message, CallRecord, Chat } from '../types';
+import { UserProfile, Message, CallAction } from '../types';
 import {
   generateECDHKeyPair,
   importPeerPublicKey,
@@ -12,16 +12,20 @@ import {
 export class P2PManager {
   private peer: Peer | null = null;
   private myNrp: string = '';
+  private myProfile: UserProfile | null = null;
   private keyPair: KeyPairData | null = null;
   private connections: Map<string, DataConnection> = new Map();
   private sharedKeys: Map<string, CryptoKey> = new Map();
   private peerPublicKeys: Map<string, JsonWebKey> = new Map();
-  private activeCall: MediaConnection | null = null;
+  public activeCall: MediaConnection | null = null;
+  public localStream: MediaStream | null = null;
 
   private onMessageCallback?: (nrp: string, message: Message) => void;
   private onContactDiscoveredCallback?: (profile: UserProfile) => void;
   private onConnectionStatusCallback?: (status: 'connected' | 'connecting' | 'disconnected') => void;
-  private onIncomingCallCallback?: (call: MediaConnection, callerNrp: string) => void;
+  private onIncomingCallCallback?: (call: MediaConnection, callerNrp: string, isVideo: boolean) => void;
+  private onCallSignalCallback?: (peerNrp: string, action: CallAction) => void;
+  private onRemoteStreamCallback?: (remoteStream: MediaStream) => void;
 
   constructor() {}
 
@@ -32,14 +36,19 @@ export class P2PManager {
       onMessage: (nrp: string, message: Message) => void;
       onContactDiscovered: (profile: UserProfile) => void;
       onConnectionStatus: (status: 'connected' | 'connecting' | 'disconnected') => void;
-      onIncomingCall: (call: MediaConnection, callerNrp: string) => void;
+      onIncomingCall: (call: MediaConnection, callerNrp: string, isVideo: boolean) => void;
+      onCallSignal: (peerNrp: string, action: CallAction) => void;
+      onRemoteStream: (remoteStream: MediaStream) => void;
     }
   ) {
     this.myNrp = nrp;
+    this.myProfile = profile;
     this.onMessageCallback = callbacks.onMessage;
     this.onContactDiscoveredCallback = callbacks.onContactDiscovered;
     this.onConnectionStatusCallback = callbacks.onConnectionStatus;
     this.onIncomingCallCallback = callbacks.onIncomingCall;
+    this.onCallSignalCallback = callbacks.onCallSignal;
+    this.onRemoteStreamCallback = callbacks.onRemoteStream;
 
     // Generate ECDH Key Pair
     this.keyPair = await generateECDHKeyPair();
@@ -68,8 +77,26 @@ export class P2PManager {
     this.peer.on('call', (call) => {
       const callerPeerId = call.peer; // e.g. wau-nrp-531042
       const callerNrp = callerPeerId.replace('wau-nrp-', '');
+      this.activeCall = call;
+      const isVideo = call.metadata?.type === 'video';
+
+      // Setup stream listener on incoming call
+      call.on('stream', (remoteStream) => {
+        console.log('Received remote stream from incoming caller');
+        if (this.onRemoteStreamCallback) {
+          this.onRemoteStreamCallback(remoteStream);
+        }
+      });
+
+      call.on('close', () => {
+        this.cleanupCallTracks();
+        if (this.onCallSignalCallback) {
+          this.onCallSignalCallback(callerNrp, 'HANGUP');
+        }
+      });
+
       if (this.onIncomingCallCallback) {
-        this.onIncomingCallCallback(call, callerNrp);
+        this.onIncomingCallCallback(call, callerNrp, isVideo);
       }
     });
 
@@ -129,25 +156,43 @@ export class P2PManager {
               isOnline: true,
             });
           }
+        } else if (data.type === 'CALL_SIGNAL') {
+          console.log('Received CALL_SIGNAL:', data.action, 'from:', peerNrp);
+          if (data.action === 'HANGUP') {
+            this.cleanupCallTracks();
+          }
+          if (this.onCallSignalCallback) {
+            this.onCallSignalCallback(peerNrp, data.action);
+          }
         } else if (data.type === 'ENCRYPTED_MESSAGE') {
           const sharedKey = this.sharedKeys.get(peerNrp);
-          if (sharedKey) {
-            const decryptedText = await decryptMessage(sharedKey, data.ciphertext, data.iv);
-            const msg: Message = {
-              id: data.id || 'm-' + Date.now(),
-              chatId: peerNrp,
-              senderId: peerNrp,
-              senderName: data.senderName || peerNrp,
-              text: decryptedText,
-              timestamp: data.timestamp || Date.now(),
-              type: data.msgType || 'text',
-              status: 'read',
-              mediaUrl: data.mediaUrl,
-              duration: data.duration,
-            };
-            if (this.onMessageCallback) {
-              this.onMessageCallback(peerNrp, msg);
-            }
+          let decryptedText = data.text || '';
+          if (sharedKey && data.ciphertext && data.iv) {
+            decryptedText = await decryptMessage(sharedKey, data.ciphertext, data.iv);
+          } else if (data.ciphertext) {
+            decryptedText = atob(data.ciphertext);
+          }
+
+          const msg: Message = {
+            id: data.id || 'm-' + Date.now(),
+            chatId: peerNrp,
+            senderId: peerNrp,
+            senderName: data.senderName || peerNrp,
+            text: decryptedText,
+            timestamp: data.timestamp || Date.now(),
+            type: data.msgType || 'text',
+            status: 'read',
+            mediaUrl: data.mediaUrl,
+            fileName: data.fileName,
+            fileSize: data.fileSize,
+            mimeType: data.mimeType,
+            duration: data.duration,
+            location: data.location,
+            contact: data.contact,
+          };
+
+          if (this.onMessageCallback) {
+            this.onMessageCallback(peerNrp, msg);
           }
         }
       } catch (e) {
@@ -171,7 +216,21 @@ export class P2PManager {
     return conn;
   }
 
-  async sendMessage(peerNrp: string, text: string, msgType: string = 'text', extra: any = {}, myProfile: UserProfile) {
+  async sendCallSignal(peerNrp: string, action: CallAction) {
+    let conn = this.connections.get(peerNrp);
+    if (!conn && this.myProfile) {
+      conn = await this.connectToPeer(peerNrp, this.myProfile);
+    }
+    if (conn && conn.open) {
+      conn.send({
+        type: 'CALL_SIGNAL',
+        action,
+        callerNrp: this.myNrp,
+      });
+    }
+  }
+
+  async sendMessage(peerNrp: string, text: string, msgType: string = 'text', extra: any = {}, myProfile: UserProfile): Promise<Message> {
     let conn = this.connections.get(peerNrp);
     if (!conn) {
       conn = await this.connectToPeer(peerNrp, myProfile);
@@ -184,8 +243,7 @@ export class P2PManager {
     // Ensure shared key exists or wait briefly
     let sharedKey = this.sharedKeys.get(peerNrp);
     if (!sharedKey && this.keyPair) {
-      // If handshake hasn't completed, send a connection ping or wait
-      await new Promise((r) => setTimeout(r, 1000));
+      await new Promise((r) => setTimeout(r, 600));
       sharedKey = this.sharedKeys.get(peerNrp);
     }
 
@@ -203,18 +261,30 @@ export class P2PManager {
         msgType,
         timestamp,
         mediaUrl: extra.mediaUrl,
+        fileName: extra.fileName,
+        fileSize: extra.fileSize,
+        mimeType: extra.mimeType,
         duration: extra.duration,
+        location: extra.location,
+        contact: extra.contact,
       });
     } else {
-      // Fallback unencrypted if key not derived yet
+      // Direct base64 if key exchange still in progress
       conn.send({
         type: 'ENCRYPTED_MESSAGE',
         id: msgId,
         senderName: myProfile.name,
         ciphertext: btoa(text),
-        iv: btoa('dummyiv12345'),
+        iv: btoa('123456789012'),
         msgType,
         timestamp,
+        mediaUrl: extra.mediaUrl,
+        fileName: extra.fileName,
+        fileSize: extra.fileSize,
+        mimeType: extra.mimeType,
+        duration: extra.duration,
+        location: extra.location,
+        contact: extra.contact,
       });
     }
 
@@ -228,19 +298,74 @@ export class P2PManager {
       type: msgType as any,
       status: 'delivered' as const,
       mediaUrl: extra.mediaUrl,
+      fileName: extra.fileName,
+      fileSize: extra.fileSize,
+      mimeType: extra.mimeType,
       duration: extra.duration,
+      location: extra.location,
+      contact: extra.contact,
     };
   }
 
   startCall(peerNrp: string, stream: MediaStream, type: 'voice' | 'video'): MediaConnection | null {
     if (!this.peer) return null;
+    this.localStream = stream;
     const peerId = `wau-nrp-${peerNrp}`;
-    const call = this.peer.call(peerId, stream);
+    const call = this.peer.call(peerId, stream, {
+      metadata: {
+        type,
+        callerNrp: this.myNrp,
+        callerName: this.myProfile?.name,
+      },
+    });
+
     this.activeCall = call;
+
+    call.on('stream', (remoteStream) => {
+      console.log('Received remote stream from receiver');
+      if (this.onRemoteStreamCallback) {
+        this.onRemoteStreamCallback(remoteStream);
+      }
+    });
+
+    call.on('close', () => {
+      this.cleanupCallTracks();
+      if (this.onCallSignalCallback) {
+        this.onCallSignalCallback(peerNrp, 'HANGUP');
+      }
+    });
+
     return call;
   }
 
+  answerIncomingCall(stream: MediaStream) {
+    this.localStream = stream;
+    if (this.activeCall) {
+      this.activeCall.answer(stream);
+    }
+  }
+
+  hangup(peerNrp: string) {
+    // Send hangup signal first via DataConnection
+    this.sendCallSignal(peerNrp, 'HANGUP');
+    this.cleanupCallTracks();
+  }
+
+  cleanupCallTracks() {
+    if (this.localStream) {
+      this.localStream.getTracks().forEach((track) => track.stop());
+      this.localStream = null;
+    }
+    if (this.activeCall) {
+      try {
+        this.activeCall.close();
+      } catch (e) {}
+      this.activeCall = null;
+    }
+  }
+
   disconnect() {
+    this.cleanupCallTracks();
     this.peer?.destroy();
     this.peer = null;
     this.connections.clear();

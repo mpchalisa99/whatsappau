@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Camera, Search, MoreVertical, QrCode, Star, Settings as SettingsIcon, Users, Shield } from 'lucide-react';
+import { TniAuLogo } from './TniAuLogo';
 
 interface HeaderProps {
   darkMode: boolean;
@@ -49,11 +50,7 @@ export const Header: React.FC<HeaderProps> = ({
         <div className="relative flex items-center gap-2">
           <h1 className="text-xl font-bold tracking-tight text-[#008069] flex items-center gap-2">
             WhatsappAU
-            <img
-              src="/public/logo-tniau.png"
-              alt="Logo Swa Bhuwana Paksa"
-              className="w-7 h-7 rounded-full object-cover border border-[#008069]/30 shadow-xs"
-            />
+            <TniAuLogo className="w-7 h-7" size={28} />
           </h1>
           <span
             className={`w-2.5 h-2.5 rounded-full ${getStatusColor()} absolute -top-1 -right-1 shadow`}

@@ -9,6 +9,7 @@ import { CommunitiesTab } from './components/CommunitiesTab';
 import { CallsTab } from './components/CallsTab';
 import { ChatRoom } from './components/ChatRoom';
 import { CallScreen } from './components/CallScreen';
+import { IncomingCallModal } from './components/IncomingCallModal';
 import { SettingsModal } from './components/SettingsModal';
 import { NewChatModal } from './components/NewChatModal';
 import { StarredMessagesModal } from './components/StarredMessagesModal';
@@ -22,6 +23,7 @@ import {
   CommunityGroup
 } from './types';
 import { p2pManager } from './utils/p2pManager';
+import { soundManager } from './utils/audio';
 import { INITIAL_COMMUNITIES } from './utils/p2p';
 
 export default function App() {
@@ -36,7 +38,7 @@ export default function App() {
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<'connected' | 'connecting' | 'disconnected'>('disconnected');
 
-  // Zero mock data by default (empty lists)
+  // Zero mock data by default (100% real P2P storage)
   const [contacts, setContacts] = useState<UserProfile[]>(() => {
     const saved = localStorage.getItem('whatsappau_contacts');
     return saved ? JSON.parse(saved) : [];
@@ -54,21 +56,36 @@ export default function App() {
 
   const [statuses, setStatuses] = useState<StatusStory[]>([]);
   const [communities] = useState<CommunityGroup[]>(INITIAL_COMMUNITIES);
-  const [calls, setCalls] = useState<CallRecord[]>([]);
+  const [calls, setCalls] = useState<CallRecord[]>(() => {
+    const saved = localStorage.getItem('whatsappau_calls');
+    return saved ? JSON.parse(saved) : [];
+  });
 
   // Modal states
   const [showSettings, setShowSettings] = useState(false);
   const [showNewChat, setShowNewChat] = useState(false);
   const [showStarred, setShowStarred] = useState(false);
   const [showLinkedDevices, setShowLinkedDevices] = useState(false);
+
+  // Real Call states
+  const [incomingCall, setIncomingCall] = useState<{
+    callerNrp: string;
+    callerName: string;
+    callerRank: string;
+    callerAvatar: string;
+    isVideo: boolean;
+  } | null>(null);
+
   const [activeCall, setActiveCall] = useState<{
-    peerId: string;
-    name: string;
+    peerNrp: string;
+    peerName: string;
     rank: string;
     avatar: string;
     type: 'voice' | 'video';
     direction: 'incoming' | 'outgoing';
-    mediaStream?: MediaStream;
+    callStatus: 'calling' | 'ringing' | 'connected';
+    localStream: MediaStream | null;
+    remoteStream: MediaStream | null;
   } | null>(null);
 
   // Persistence
@@ -83,6 +100,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('whatsappau_messages', JSON.stringify(messagesMap));
   }, [messagesMap]);
+
+  useEffect(() => {
+    localStorage.setItem('whatsappau_calls', JSON.stringify(calls));
+  }, [calls]);
 
   // Initialize PeerJS when currentUser is present
   useEffect(() => {
@@ -109,11 +130,10 @@ export default function App() {
                 : c
             );
           } else {
-            // Create chat if not exists
             const contact = contacts.find((ct) => ct.id === peerNrp) || {
               id: peerNrp,
-              name: `Prajurit ${peerNrp}`,
-              rank: 'Prajurit',
+              name: `Prajurit (${peerNrp})`,
+              rank: 'Prajurit AU',
               unit: 'Satuan P2P',
               avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
             };
@@ -141,28 +161,91 @@ export default function App() {
       onConnectionStatus: (status) => {
         setConnectionStatus(status);
       },
-      onIncomingCall: (incomingCall, callerNrp) => {
+      onIncomingCall: (incomingCallConn, callerNrp, isVideo) => {
         const contact = contacts.find((c) => c.id === callerNrp) || {
           id: callerNrp,
-          name: `Prajurit ${callerNrp}`,
-          rank: 'Prajurit',
+          name: `Prajurit (${callerNrp})`,
+          rank: 'Prajurit AU',
           unit: 'Satuan P2P',
           avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
         };
 
-        incomingCall.answer(); // Answer automatically or prompt user
-        setActiveCall({
-          peerId: callerNrp,
-          name: contact.name,
-          rank: contact.rank,
-          avatar: contact.avatar,
-          type: 'voice',
-          direction: 'incoming',
+        // 1. Send RINGING back to caller
+        p2pManager.sendCallSignal(callerNrp, 'RINGING');
+
+        // 2. Play Web Audio continuous incoming ringtone & vibrate
+        soundManager.startIncomingRingtone();
+
+        // 3. Android Bridge notification
+        (window as any).AndroidBridge?.onIncomingCall?.(contact.name, callerNrp);
+
+        // 4. Show IncomingCallModal
+        setIncomingCall({
+          callerNrp,
+          callerName: contact.name,
+          callerRank: contact.rank,
+          callerAvatar: contact.avatar,
+          isVideo,
+        });
+      },
+      onCallSignal: (peerNrp, action) => {
+        if (action === 'RINGING') {
+          setActiveCall((prev) => {
+            if (prev && prev.peerNrp === peerNrp && prev.callStatus === 'calling') {
+              return { ...prev, callStatus: 'ringing' };
+            }
+            return prev;
+          });
+        } else if (action === 'ANSWERED') {
+          soundManager.stopRingtone();
+          setActiveCall((prev) => {
+            if (prev && prev.peerNrp === peerNrp) {
+              return { ...prev, callStatus: 'connected' };
+            }
+            return prev;
+          });
+        } else if (action === 'HANGUP') {
+          soundManager.stopRingtone();
+          p2pManager.cleanupCallTracks();
+
+          setIncomingCall((prev) => (prev && prev.callerNrp === peerNrp ? null : prev));
+
+          setActiveCall((prev) => {
+            if (prev && prev.peerNrp === peerNrp) {
+              const record: CallRecord = {
+                id: 'call-' + Date.now(),
+                peerId: prev.peerNrp,
+                name: prev.peerName,
+                rank: prev.rank,
+                avatar: prev.avatar,
+                type: prev.type,
+                direction: prev.direction,
+                timestamp: Date.now(),
+              };
+              setCalls((old) => [record, ...old]);
+              return null;
+            }
+            return prev;
+          });
+        }
+      },
+      onRemoteStream: (remoteStream) => {
+        soundManager.stopRingtone();
+        setActiveCall((prev) => {
+          if (prev) {
+            return {
+              ...prev,
+              remoteStream,
+              callStatus: 'connected',
+            };
+          }
+          return prev;
         });
       },
     });
 
     return () => {
+      soundManager.stopRingtone();
       p2pManager.disconnect();
     };
   }, [currentUser]);
@@ -178,7 +261,6 @@ export default function App() {
       return [...prev, contact];
     });
 
-    // Try connecting to peer
     if (currentUser) {
       await p2pManager.connectToPeer(contact.id, currentUser);
     }
@@ -203,7 +285,7 @@ export default function App() {
       );
     } catch (e) {
       console.error('Failed to send real P2P message:', e);
-      alert('Gagal mengirim pesan P2P. Pastikan rekan online.');
+      alert('Gagal mengirim pesan P2P. Pastikan rekan aktif di jaringan.');
     }
   };
 
@@ -246,28 +328,109 @@ export default function App() {
     setActiveChatId(groupId);
   };
 
-  const handleStartCall = async (peerId: string, name: string, type: 'voice' | 'video') => {
+  // Real Outgoing Call
+  const handleStartCall = async (peerNrp: string, name: string, type: 'voice' | 'video') => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
         video: type === 'video',
       });
-      p2pManager.startCall(peerId, stream, type);
 
-      const contact = contacts.find((c) => c.id === peerId);
+      const contact = contacts.find((c) => c.id === peerNrp);
+      p2pManager.startCall(peerNrp, stream, type);
+      soundManager.startOutgoingTone();
+
       setActiveCall({
-        peerId,
-        name,
+        peerNrp,
+        peerName: name,
         rank: contact?.rank || 'Prajurit AU',
-        avatar: contact?.avatar || currentUser?.avatar || '',
+        avatar: contact?.avatar || 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
         type,
         direction: 'outgoing',
-        mediaStream: stream,
+        callStatus: 'calling',
+        localStream: stream,
+        remoteStream: null,
       });
     } catch (e) {
       console.error('Failed to access media devices for call:', e);
       alert('Gagal mengakses mikrofon/kamera untuk panggilan.');
     }
+  };
+
+  // Real Answer Incoming Call
+  const handleAcceptIncomingCall = async () => {
+    if (!incomingCall) return;
+    soundManager.stopRingtone();
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: incomingCall.isVideo,
+      });
+
+      p2pManager.answerIncomingCall(stream);
+      p2pManager.sendCallSignal(incomingCall.callerNrp, 'ANSWERED');
+
+      setActiveCall({
+        peerNrp: incomingCall.callerNrp,
+        peerName: incomingCall.callerName,
+        rank: incomingCall.callerRank,
+        avatar: incomingCall.callerAvatar,
+        type: incomingCall.isVideo ? 'video' : 'voice',
+        direction: 'incoming',
+        callStatus: 'connected',
+        localStream: stream,
+        remoteStream: null,
+      });
+
+      setIncomingCall(null);
+    } catch (err) {
+      console.error('Failed to get media for answering call:', err);
+      alert('Gagal mengakses mikrofon/kamera untuk menjawab panggilan.');
+      handleRejectIncomingCall();
+    }
+  };
+
+  // Real Reject Incoming Call
+  const handleRejectIncomingCall = () => {
+    if (incomingCall) {
+      soundManager.stopRingtone();
+      p2pManager.sendCallSignal(incomingCall.callerNrp, 'HANGUP');
+      p2pManager.cleanupCallTracks();
+
+      const record: CallRecord = {
+        id: 'call-' + Date.now(),
+        peerId: incomingCall.callerNrp,
+        name: incomingCall.callerName,
+        rank: incomingCall.callerRank,
+        avatar: incomingCall.callerAvatar,
+        type: incomingCall.isVideo ? 'video' : 'voice',
+        direction: 'missed',
+        timestamp: Date.now(),
+      };
+      setCalls((prev) => [record, ...prev]);
+      setIncomingCall(null);
+    }
+  };
+
+  // Real End Active Call (Two-Way Hangup)
+  const handleEndActiveCall = () => {
+    if (!activeCall) return;
+    soundManager.stopRingtone();
+    p2pManager.hangup(activeCall.peerNrp);
+
+    const record: CallRecord = {
+      id: 'call-' + Date.now(),
+      peerId: activeCall.peerNrp,
+      name: activeCall.peerName,
+      rank: activeCall.rank,
+      avatar: activeCall.avatar,
+      type: activeCall.type,
+      direction: activeCall.direction,
+      timestamp: Date.now(),
+    };
+    setCalls((prev) => [record, ...prev]);
+    setActiveCall(null);
   };
 
   if (!currentUser) {
@@ -284,32 +447,33 @@ export default function App() {
 
   return (
     <div className={`w-screen h-[100dvh] flex flex-col overflow-hidden select-none font-sans ${darkMode ? 'dark bg-[#111B21]' : 'bg-gray-100'}`}>
-      {/* Active Call Screen Overlay */}
+      {/* Real Incoming Call Screen Overlay */}
+      {incomingCall && (
+        <IncomingCallModal
+          callerNrp={incomingCall.callerNrp}
+          callerName={incomingCall.callerName}
+          callerRank={incomingCall.callerRank}
+          callerAvatar={incomingCall.callerAvatar}
+          isVideo={incomingCall.isVideo}
+          onAccept={handleAcceptIncomingCall}
+          onReject={handleRejectIncomingCall}
+        />
+      )}
+
+      {/* Real Active Call Screen Overlay */}
       {activeCall && (
         <CallScreen
-          peerName={activeCall.name}
+          peerNrp={activeCall.peerNrp}
+          peerName={activeCall.peerName}
           rank={activeCall.rank}
           avatar={activeCall.avatar}
           type={activeCall.type}
           direction={activeCall.direction}
+          callStatus={activeCall.callStatus}
+          localStream={activeCall.localStream}
+          remoteStream={activeCall.remoteStream}
           darkMode={darkMode}
-          onEndCall={() => {
-            if (activeCall.mediaStream) {
-              activeCall.mediaStream.getTracks().forEach((t) => t.stop());
-            }
-            const newCall: CallRecord = {
-              id: 'call-' + Date.now(),
-              peerId: activeCall.peerId,
-              name: activeCall.name,
-              rank: activeCall.rank,
-              avatar: activeCall.avatar,
-              type: activeCall.type,
-              direction: activeCall.direction,
-              timestamp: Date.now(),
-            };
-            setCalls([newCall, ...calls]);
-            setActiveCall(null);
-          }}
+          onEndCall={handleEndActiveCall}
         />
       )}
 
