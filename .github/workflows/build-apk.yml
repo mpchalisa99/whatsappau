@@ -24,11 +24,14 @@ jobs:
         with:
           node-version: '20'
 
-      - name: 3. Setup Java 21 (Gradle Android)
+      - name: 3. Setup Java 21 & Gradle Cache
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '21'
+
+      - name: 3b. Enable Gradle Caching
+        uses: gradle/actions/setup-gradle@v4
 
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
@@ -55,8 +58,25 @@ jobs:
           rm -rf android
           npx cap add android
 
-      - name: 7. Inject OkHttp3 & Kotlin Constraints into Gradle
+      - name: 7. Inject Google Maven Mirror (Anti-429), OkHttp3 & Kotlin Constraints
         run: |
+          python3 - << 'EOF'
+          import os
+
+          mirror_block = """
+              maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+              maven { url 'https://repo1.maven.org/maven2/' }
+          """
+
+          for path in ["android/build.gradle", "android/settings.gradle"]:
+              if os.path.exists(path):
+                  with open(path, "r") as f:
+                      content = f.read()
+                  content = content.replace("mavenCentral()", mirror_block + "\n        mavenCentral()")
+                  with open(path, "w") as f:
+                      f.write(content)
+          EOF
+
           cat << 'EOF' >> android/app/build.gradle
 
           dependencies {
@@ -150,9 +170,6 @@ jobs:
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.content.pm.ServiceInfo;
-          import android.media.Ringtone;
-          import android.media.RingtoneManager;
-          import android.net.Uri;
           import android.net.wifi.WifiManager;
           import android.os.Build;
           import android.os.Handler;
