@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { UserProfile } from '../types';
 import { Shield, Lock, CheckCircle2 } from 'lucide-react';
+import { TniAuLogo } from './TniAuLogo';
 
 interface OnboardingModalProps {
   onComplete: (profile: UserProfile) => void;
@@ -11,6 +12,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete }) 
   const [unit, setUnit] = useState('');
   const [nrp, setNrp] = useState('');
   const [error, setError] = useState('');
+  const [logoError, setLogoError] = useState(false);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -40,12 +42,17 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete }) 
     <div className="fixed inset-0 z-50 bg-[#111B21] flex items-center justify-center p-4">
       <div className="w-full max-w-md bg-[#222D34] rounded-3xl p-8 shadow-2xl border border-[#374248] text-white">
         <div className="flex flex-col items-center mb-6 text-center">
-          <div className="w-20 h-20 bg-[#00A884] rounded-2xl flex items-center justify-center shadow-xl mb-4">
-            <img
-              src="/public/assets/aistudio/logo_613399d1.png"
-              alt="Logo"
-              className="w-16 h-16 rounded-xl object-cover"
-            />
+          <div className="w-22 h-22 rounded-full overflow-hidden border-2 border-[#EAB308]/70 shadow-lg bg-black mx-auto mb-3 flex items-center justify-center">
+            {!logoError ? (
+              <img
+                src="/swabhuwanapaksa.jpg"
+                alt="Lambang Swa Bhuwana Paksa TNI AU"
+                className="w-full h-full object-cover"
+                onError={() => setLogoError(true)}
+              />
+            ) : (
+              <TniAuLogo size={88} className="w-full h-full" />
+            )}
           </div>
           <h1 className="text-2xl font-bold text-[#00A884]">WhatsappAU</h1>
           <p className="text-xs text-gray-400 mt-1 flex items-center gap-1">

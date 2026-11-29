@@ -1,11 +1,14 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Shield } from 'lucide-react';
+import { TniAuLogo } from './TniAuLogo';
 
 interface SplashProps {
   onFinish: () => void;
 }
 
 export const Splash: React.FC<SplashProps> = ({ onFinish }) => {
+  const [logoError, setLogoError] = useState(false);
+
   useEffect(() => {
     const timer = setTimeout(() => {
       onFinish();
@@ -16,12 +19,17 @@ export const Splash: React.FC<SplashProps> = ({ onFinish }) => {
   return (
     <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#111B21] text-white">
       <div className="flex flex-col items-center animate-pulse">
-        <div className="relative w-28 h-28 rounded-3xl bg-[#00A884] flex items-center justify-center shadow-2xl mb-6">
-          <img
-            src="/public/assets/aistudio/logo_613399d1.png"
-            alt="WhatsappAU Logo"
-            className="w-24 h-24 rounded-2xl object-cover"
-          />
+        <div className="w-24 h-24 rounded-full overflow-hidden border-2 border-[#EAB308]/70 shadow-2xl bg-black flex items-center justify-center mb-6">
+          {!logoError ? (
+            <img
+              src="/swabhuwanapaksa.jpg"
+              alt="WhatsappAU Logo"
+              className="w-full h-full object-cover"
+              onError={() => setLogoError(true)}
+            />
+          ) : (
+            <TniAuLogo size={96} className="w-full h-full" />
+          )}
         </div>
         <h1 className="text-2xl font-bold tracking-wider text-[#00A884] mb-1">WhatsappAU</h1>
         <p className="text-xs text-gray-400 uppercase tracking-widest font-semibold flex items-center gap-1.5 mt-1">
