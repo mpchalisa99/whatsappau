@@ -9,6 +9,36 @@ import {
   KeyPairData
 } from './crypto';
 
+export const DEFAULT_ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:global.stun.twilio.com:3478' },
+  {
+    urls: 'turn:openrelay.metered.ca:80',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+  {
+    urls: 'turn:openrelay.metered.ca:443',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+  {
+    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+];
+
+export function normalizeNrp(nrp: string): string {
+  return (nrp || '').replace(/\D/g, '');
+}
+
+export function formatPeerId(nrp: string): string {
+  const clean = normalizeNrp(nrp);
+  return `wau-nrp-${clean}`;
+}
+
 export class P2PManager {
   private peer: Peer | null = null;
   private myNrp: string = '';
@@ -27,7 +57,28 @@ export class P2PManager {
   private onCallSignalCallback?: (peerNrp: string, action: CallAction) => void;
   private onRemoteStreamCallback?: (remoteStream: MediaStream) => void;
 
-  constructor() {}
+  private isDestroyingForRetry: boolean = false;
+  private heartbeatInterval: any = null;
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', () => {
+        console.log('Network online detected, checking PeerJS connection...');
+        if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
+          this.peer.reconnect();
+        }
+      });
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          console.log('App visibility visible, checking PeerJS state...');
+          if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
+            this.peer.reconnect();
+          }
+        }
+      });
+    }
+  }
 
   async initialize(
     nrp: string,
@@ -41,7 +92,7 @@ export class P2PManager {
       onRemoteStream: (remoteStream: MediaStream) => void;
     }
   ) {
-    this.myNrp = nrp;
+    this.myNrp = normalizeNrp(nrp);
     this.myProfile = profile;
     this.onMessageCallback = callbacks.onMessage;
     this.onContactDiscoveredCallback = callbacks.onContactDiscovered;
@@ -50,28 +101,57 @@ export class P2PManager {
     this.onCallSignalCallback = callbacks.onCallSignal;
     this.onRemoteStreamCallback = callbacks.onRemoteStream;
 
-    // Generate ECDH Key Pair
-    this.keyPair = await generateECDHKeyPair();
+    // Generate ECDH Key Pair for AES-256-GCM
+    if (!this.keyPair) {
+      this.keyPair = await generateECDHKeyPair();
+    }
 
-    const peerId = `wau-nrp-${nrp}`;
-    callbacks.onConnectionStatus('connecting');
+    await this.initPeerInstance();
+
+    // Heartbeat every 10 seconds to auto-reconnect if dropped
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+    }
+    this.heartbeatInterval = setInterval(() => {
+      if (this.peer && !this.peer.destroyed) {
+        if (this.peer.disconnected) {
+          console.log('Heartbeat: peer disconnected, calling peer.reconnect()...');
+          this.onConnectionStatusCallback?.('connecting');
+          this.peer.reconnect();
+        }
+      } else if (!this.isDestroyingForRetry && this.myNrp && this.myProfile) {
+        console.log('Heartbeat: peer instance absent, re-initializing...');
+        this.initPeerInstance();
+      }
+    }, 10000);
+  }
+
+  private async initPeerInstance() {
+    if (this.peer && !this.peer.destroyed) {
+      try {
+        this.peer.destroy();
+      } catch (e) {}
+    }
+
+    const peerId = formatPeerId(this.myNrp);
+    this.onConnectionStatusCallback?.('connecting');
 
     this.peer = new Peer(peerId, {
       config: {
-        iceServers: [
-          { urls: 'stun:stun.l.google.com:19302' },
-          { urls: 'stun:stun1.l.google.com:19302' },
-        ],
+        iceServers: DEFAULT_ICE_SERVERS,
       },
     });
 
     this.peer.on('open', (id) => {
       console.log('Peer connected to signaling server with ID:', id);
-      callbacks.onConnectionStatus('connected');
+      this.isDestroyingForRetry = false;
+      this.onConnectionStatusCallback?.('connected');
     });
 
     this.peer.on('connection', (conn) => {
-      this.setupConnectionHandlers(conn, profile);
+      if (this.myProfile) {
+        this.setupConnectionHandlers(conn, this.myProfile);
+      }
     });
 
     this.peer.on('call', (call) => {
@@ -109,13 +189,32 @@ export class P2PManager {
     });
 
     this.peer.on('disconnected', () => {
-      callbacks.onConnectionStatus('disconnected');
-      this.peer?.reconnect();
+      console.warn('PeerJS disconnected from signaling server, attempting reconnect...');
+      this.onConnectionStatusCallback?.('disconnected');
+      if (this.peer && !this.peer.destroyed) {
+        this.peer.reconnect();
+      }
     });
 
-    this.peer.on('error', (err) => {
-      console.error('PeerJS error:', err);
-      callbacks.onConnectionStatus('disconnected');
+    this.peer.on('error', (err: any) => {
+      console.error('PeerJS error:', err.type, err);
+      this.onConnectionStatusCallback?.('disconnected');
+
+      // Anti-stuck: if ID is taken (e.g. after reload/restart), destroy and retry in 1500ms
+      if (err.type === 'unavailable-id') {
+        console.warn('Peer ID is already registered on server. Destroying and retrying in 1500ms...');
+        if (!this.isDestroyingForRetry) {
+          this.isDestroyingForRetry = true;
+          try {
+            this.peer?.destroy();
+          } catch (e) {}
+          this.peer = null;
+          setTimeout(() => {
+            this.isDestroyingForRetry = false;
+            this.initPeerInstance();
+          }, 1500);
+        }
+      }
     });
   }
 
@@ -127,7 +226,7 @@ export class P2PManager {
 
     conn.on('open', async () => {
       console.log('DataConnection open with:', peerNrp);
-      // Send Handshake
+      // Send Handshake with public ECDH key
       if (this.keyPair) {
         conn.send({
           type: 'HANDSHAKE',
@@ -214,20 +313,84 @@ export class P2PManager {
     });
   }
 
-  async connectToPeer(peerNrp: string, myProfile: UserProfile): Promise<DataConnection | undefined> {
-    if (!this.peer) return undefined;
-    if (this.connections.has(peerNrp)) return this.connections.get(peerNrp)!;
+  async resetConnection() {
+    console.log('Manual reset connection requested');
+    this.onConnectionStatusCallback?.('connecting');
+    try {
+      this.peer?.destroy();
+    } catch (e) {}
+    this.peer = null;
+    await new Promise((r) => setTimeout(r, 600));
+    await this.initPeerInstance();
+  }
 
-    const peerId = `wau-nrp-${peerNrp}`;
-    const conn = this.peer.connect(peerId);
+  async probePeer(targetNrp: string): Promise<{ online: boolean }> {
+    const cleanNrp = normalizeNrp(targetNrp);
+    if (!this.peer || this.peer.destroyed || cleanNrp.length !== 6) {
+      return { online: false };
+    }
+
+    // If we already have an open connection with peer
+    if (this.connections.has(cleanNrp) && this.connections.get(cleanNrp)?.open) {
+      return { online: true };
+    }
+
+    return new Promise((resolve) => {
+      const targetPeerId = formatPeerId(cleanNrp);
+      let resolved = false;
+
+      const conn = this.peer!.connect(targetPeerId, { reliable: true });
+
+      const timer = setTimeout(() => {
+        if (!resolved) {
+          resolved = true;
+          try {
+            conn.close();
+          } catch (e) {}
+          resolve({ online: false });
+        }
+      }, 4500);
+
+      conn.on('open', () => {
+        if (!resolved) {
+          resolved = true;
+          clearTimeout(timer);
+          if (this.myProfile) {
+            this.setupConnectionHandlers(conn, this.myProfile);
+          }
+          resolve({ online: true });
+        }
+      });
+
+      conn.on('error', () => {
+        if (!resolved) {
+          resolved = true;
+          clearTimeout(timer);
+          resolve({ online: false });
+        }
+      });
+    });
+  }
+
+  async connectToPeer(peerNrp: string, myProfile: UserProfile): Promise<DataConnection | undefined> {
+    if (!this.peer || this.peer.destroyed) return undefined;
+    const cleanNrp = normalizeNrp(peerNrp);
+    if (this.connections.has(cleanNrp)) {
+      const existing = this.connections.get(cleanNrp)!;
+      if (existing.open) return existing;
+    }
+
+    const peerId = formatPeerId(cleanNrp);
+    const conn = this.peer.connect(peerId, { reliable: true });
     this.setupConnectionHandlers(conn, myProfile);
     return conn;
   }
 
   async sendCallSignal(peerNrp: string, action: CallAction) {
-    let conn = this.connections.get(peerNrp);
+    const cleanNrp = normalizeNrp(peerNrp);
+    let conn = this.connections.get(cleanNrp);
     if (!conn && this.myProfile) {
-      conn = await this.connectToPeer(peerNrp, this.myProfile);
+      conn = await this.connectToPeer(cleanNrp, this.myProfile);
     }
     if (conn && conn.open) {
       conn.send({
@@ -239,20 +402,21 @@ export class P2PManager {
   }
 
   async sendMessage(peerNrp: string, text: string, msgType: string = 'text', extra: any = {}, myProfile: UserProfile): Promise<Message> {
-    let conn = this.connections.get(peerNrp);
+    const cleanNrp = normalizeNrp(peerNrp);
+    let conn = this.connections.get(cleanNrp);
     if (!conn) {
-      conn = await this.connectToPeer(peerNrp, myProfile);
+      conn = await this.connectToPeer(cleanNrp, myProfile);
     }
 
     if (!conn) {
-      throw new Error(`Gagal terhubung ke peer NRP ${peerNrp}`);
+      throw new Error(`Gagal terhubung ke peer NRP ${cleanNrp}`);
     }
 
     // Ensure shared key exists or wait briefly
-    let sharedKey = this.sharedKeys.get(peerNrp);
+    let sharedKey = this.sharedKeys.get(cleanNrp);
     if (!sharedKey && this.keyPair) {
       await new Promise((r) => setTimeout(r, 600));
-      sharedKey = this.sharedKeys.get(peerNrp);
+      sharedKey = this.sharedKeys.get(cleanNrp);
     }
 
     const msgId = 'm-' + Date.now();
@@ -298,7 +462,7 @@ export class P2PManager {
 
     return {
       id: msgId,
-      chatId: peerNrp,
+      chatId: cleanNrp,
       senderId: 'ME',
       senderName: 'Saya',
       text,
@@ -316,9 +480,10 @@ export class P2PManager {
   }
 
   startCall(peerNrp: string, stream: MediaStream, type: 'voice' | 'video'): MediaConnection | null {
-    if (!this.peer) return null;
+    if (!this.peer || this.peer.destroyed) return null;
     this.localStream = stream;
-    const peerId = `wau-nrp-${peerNrp}`;
+    const cleanNrp = normalizeNrp(peerNrp);
+    const peerId = formatPeerId(cleanNrp);
     const call = this.peer.call(peerId, stream, {
       metadata: {
         type,
@@ -339,7 +504,7 @@ export class P2PManager {
     call.on('close', () => {
       this.cleanupCallTracks();
       if (this.onCallSignalCallback) {
-        this.onCallSignalCallback(peerNrp, 'HANGUP');
+        this.onCallSignalCallback(cleanNrp, 'HANGUP');
       }
     });
 
@@ -354,8 +519,8 @@ export class P2PManager {
   }
 
   hangup(peerNrp: string) {
-    // Send hangup signal first via DataConnection
-    this.sendCallSignal(peerNrp, 'HANGUP');
+    const cleanNrp = normalizeNrp(peerNrp);
+    this.sendCallSignal(cleanNrp, 'HANGUP');
     this.cleanupCallTracks();
   }
 
@@ -373,6 +538,10 @@ export class P2PManager {
   }
 
   disconnect() {
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = null;
+    }
     this.cleanupCallTracks();
     this.peer?.destroy();
     this.peer = null;

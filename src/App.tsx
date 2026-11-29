@@ -532,6 +532,7 @@ export default function App() {
             <Header
               darkMode={darkMode}
               connectionStatus={connectionStatus}
+              onResetConnection={() => p2pManager.resetConnection()}
               onOpenSearch={() => {}}
               onOpenNewGroup={() => setShowNewChat(true)}
               onOpenLinkedDevices={() => setShowLinkedDevices(true)}

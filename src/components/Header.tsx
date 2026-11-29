@@ -1,9 +1,10 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Camera, Search, MoreVertical, QrCode, Star, Settings as SettingsIcon, Users, Shield } from 'lucide-react';
+import { Camera, Search, MoreVertical, QrCode, Star, Settings as SettingsIcon, Users, Shield, RotateCw } from 'lucide-react';
 
 interface HeaderProps {
   darkMode: boolean;
   connectionStatus: 'connected' | 'connecting' | 'disconnected';
+  onResetConnection?: () => void;
   onOpenSearch: () => void;
   onOpenNewGroup: () => void;
   onOpenLinkedDevices: () => void;
@@ -15,6 +16,7 @@ interface HeaderProps {
 export const Header: React.FC<HeaderProps> = ({
   darkMode,
   connectionStatus,
+  onResetConnection,
   onOpenSearch,
   onOpenNewGroup,
   onOpenLinkedDevices,
@@ -58,7 +60,16 @@ export const Header: React.FC<HeaderProps> = ({
             title={`Status P2P: ${connectionStatus}`}
           />
         </div>
-        <span className="text-[10px] bg-[#008069]/10 text-[#008069] font-semibold px-1.5 py-0.5 rounded border border-[#008069]/20 hidden sm:inline-block ml-3">
+
+        <button
+          onClick={onResetConnection}
+          className="p-1 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-400 hover:text-[#008069] ml-1"
+          title="Sinkronisasi / Reset Koneksi P2P"
+        >
+          <RotateCw className={`w-3.5 h-3.5 ${connectionStatus === 'connecting' ? 'animate-spin text-yellow-500' : ''}`} />
+        </button>
+
+        <span className="text-[10px] bg-[#008069]/10 text-[#008069] font-semibold px-1.5 py-0.5 rounded border border-[#008069]/20 hidden sm:inline-block ml-1">
           TNI AU E2EE
         </span>
       </div>

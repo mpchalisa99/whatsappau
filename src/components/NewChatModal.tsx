@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { UserProfile } from '../types';
-import { X, Search, QrCode, UserPlus, Users, Check } from 'lucide-react';
+import { X, Search, QrCode, UserPlus, Users, Check, Wifi, AlertCircle, RotateCw } from 'lucide-react';
+import { p2pManager, normalizeNrp } from '../utils/p2pManager';
 
 interface NewChatModalProps {
   contacts: UserProfile[];
@@ -26,6 +27,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   const [newName, setNewName] = useState('');
   const [newUnit, setNewUnit] = useState('');
   const [error, setError] = useState('');
+  const [probeStatus, setProbeStatus] = useState<'idle' | 'checking' | 'online' | 'offline'>('idle');
 
   // Group Form State
   const [groupName, setGroupName] = useState('');
@@ -34,25 +36,41 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   // Scan simulation state
   const [scannedResult, setScannedResult] = useState<string | null>(null);
 
+  const handleNrpChange = (val: string) => {
+    const clean = normalizeNrp(val).slice(0, 6);
+    setNewNrp(clean);
+    setError('');
+
+    if (clean.length === 6) {
+      setProbeStatus('checking');
+      p2pManager.probePeer(clean).then((res) => {
+        setProbeStatus(res.online ? 'online' : 'offline');
+      });
+    } else {
+      setProbeStatus('idle');
+    }
+  };
+
   const handleSaveContact = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newNrp.trim() || !newName.trim() || !newUnit.trim()) {
+    const cleanNrp = normalizeNrp(newNrp);
+    if (!cleanNrp || !newName.trim() || !newUnit.trim()) {
       setError('Semua kolom wajib diisi.');
       return;
     }
-    if (!/^\d{6}$/.test(newNrp.trim())) {
+    if (cleanNrp.length !== 6) {
       setError('NRP harus tepat 6 digit angka.');
       return;
     }
 
     const contact: UserProfile = {
-      id: newNrp.trim(),
+      id: cleanNrp,
       name: newName.trim(),
       rank: newName.split(' ')[0] || 'Prajurit',
       unit: newUnit.trim(),
       avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
-      statusText: 'Terhubung via P2P AES-256',
-      isOnline: true,
+      statusText: probeStatus === 'online' ? 'Online di Jaringan P2P' : 'Terdaftar via NRP',
+      isOnline: probeStatus === 'online',
     };
 
     onAddContact(contact);
@@ -193,11 +211,29 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                 maxLength={6}
                 placeholder="cth: 524189"
                 value={newNrp}
-                onChange={(e) => setNewNrp(e.target.value.replace(/\D/g, ''))}
+                onChange={(e) => handleNrpChange(e.target.value)}
                 className={`w-full px-4 py-2.5 rounded-xl border text-sm font-mono tracking-wider focus:outline-none ${
                   darkMode ? 'bg-[#202C33] border-[#374248] text-white' : 'bg-gray-50 border-gray-200 text-gray-900'
                 }`}
               />
+              {probeStatus === 'checking' && (
+                <div className="flex items-center gap-1.5 text-xs text-amber-400 mt-2 font-medium">
+                  <RotateCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>Menghubungkan ke wau-nrp-{newNrp}...</span>
+                </div>
+              )}
+              {probeStatus === 'online' && (
+                <div className="flex items-center gap-1.5 text-xs text-[#00A884] mt-2 font-medium">
+                  <Wifi className="w-3.5 h-3.5" />
+                  <span>Online / Terhubung di Jaringan P2P (wau-nrp-{newNrp})</span>
+                </div>
+              )}
+              {probeStatus === 'offline' && (
+                <div className="flex items-center gap-1.5 text-xs text-amber-500 mt-2 font-medium">
+                  <AlertCircle className="w-3.5 h-3.5" />
+                  <span>NRP belum aktif / offline di signaling (Pesan disinkronkan saat online)</span>
+                </div>
+              )}
             </div>
 
             <div>
