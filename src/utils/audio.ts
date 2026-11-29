@@ -157,6 +157,12 @@ class SoundManager {
         navigator.vibrate(0);
       } catch (e) {}
     }
+
+    try {
+      (window as any).AndroidBridge?.stopRingtone?.();
+    } catch (e) {
+      console.warn('AndroidBridge stopRingtone error:', e);
+    }
   }
 }
 

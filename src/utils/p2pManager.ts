@@ -64,19 +64,39 @@ export class P2PManager {
     if (typeof window !== 'undefined') {
       window.addEventListener('online', () => {
         console.log('Network online detected, checking PeerJS connection...');
-        if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
-          this.peer.reconnect();
-        }
+        this.ensureConnected();
       });
 
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-          console.log('App visibility visible, checking PeerJS state...');
-          if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
-            this.peer.reconnect();
+        if (document.hidden) {
+          console.log('App in background (document.hidden === true), disconnecting PeerJS for Native OkHttp Service...');
+          if (this.peer && !this.peer.destroyed && !this.peer.disconnected) {
+            this.peer.disconnect();
           }
+        } else {
+          console.log('App in foreground (document.hidden === false), reconnecting PeerJS...');
+          this.ensureConnected();
         }
       });
+
+      window.addEventListener('native-wake-reconnect', () => {
+        console.log('native-wake-reconnect event received from Android Native, reconnecting PeerJS...');
+        this.ensureConnected();
+      });
+    }
+  }
+
+  public ensureConnected() {
+    if (!this.myNrp) return;
+    if (this.peer && !this.peer.destroyed) {
+      if (this.peer.disconnected) {
+        console.log('ensureConnected: calling peer.reconnect()...');
+        this.onConnectionStatusCallback?.('connecting');
+        this.peer.reconnect();
+      }
+    } else if (!this.isDestroyingForRetry) {
+      console.log('ensureConnected: peer instance destroyed or null, re-initializing new Peer...');
+      this.initPeerInstance();
     }
   }
 
@@ -108,11 +128,15 @@ export class P2PManager {
 
     await this.initPeerInstance();
 
-    // Heartbeat every 10 seconds to auto-reconnect if dropped
+    // Heartbeat every 10 seconds to auto-reconnect if dropped (only when app is in foreground)
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
     }
     this.heartbeatInterval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        // Allow Native OkHttp Service to listen for incoming signals while in background
+        return;
+      }
       if (this.peer && !this.peer.destroyed) {
         if (this.peer.disconnected) {
           console.log('Heartbeat: peer disconnected, calling peer.reconnect()...');
@@ -146,6 +170,13 @@ export class P2PManager {
       console.log('Peer connected to signaling server with ID:', id);
       this.isDestroyingForRetry = false;
       this.onConnectionStatusCallback?.('connected');
+
+      // Native Android Bridge registration
+      try {
+        (window as any).AndroidBridge?.registerPeerId?.(id);
+      } catch (err) {
+        console.warn('AndroidBridge registerPeerId error:', err);
+      }
     });
 
     this.peer.on('connection', (conn) => {
