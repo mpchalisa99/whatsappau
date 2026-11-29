@@ -1,0 +1,89 @@
+name: Build WhatsappAU Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build APK via Capacitor
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 3. Setup Java 21 (Gradle Android)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: 4. Install Dependencies (Legacy Peer Deps Safe)
+        run: npm install --legacy-peer-deps
+
+      - name: 5. Build Web App (Vite)
+        run: npm run build
+
+      - name: 6. Setup Capacitor & Generate Android Project
+        run: |
+          npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
+          if [ ! -f "capacitor.config.ts" ] && [ ! -f "capacitor.config.json" ]; then
+            npx cap init "WhatsappAU" "id.mil.tniau.whatsappau" --web-dir=dist
+          fi
+          rm -rf android
+          npx cap add android
+
+      - name: 7. Inject Android Permissions (Kamera, Mikrofon, Internet, Lokasi)
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          sed -i 's/<application/<uses-permission android:name="android.permission.CAMERA" \/>\n    <uses-permission android:name="android.permission.RECORD_AUDIO" \/>\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" \/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" \/>\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" \/>\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" \/>\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" \/>\n    <uses-permission android:name="android.permission.WAKE_LOCK" \/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" \/>\n    <uses-feature android:name="android.hardware.camera" android:required="false" \/>\n    <application/' "$MANIFEST"
+          sed -i 's/<application /<application android:usesCleartextTraffic="true" /' "$MANIFEST"
+
+      - name: 8. Apply App Icon from public/logo.png (If Available)
+        run: |
+          if [ -f "public/logo.png" ]; then
+            for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
+              mkdir -p "android/app/src/main/res/$dir"
+              cp public/logo.png "android/app/src/main/res/$dir/ic_launcher.png"
+              cp public/logo.png "android/app/src/main/res/$dir/ic_launcher_round.png"
+            done
+          fi
+
+      - name: 9. Sync Web Assets to Android
+        run: npx cap sync android
+
+      - name: 10. Assemble Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: 11. Rename APK & Upload Artifact
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk WhatsappAU-v${{ github.run_number }}.apk
+
+      - name: 12. Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WhatsappAU-APK-build-${{ github.run_number }}
+          path: WhatsappAU-v${{ github.run_number }}.apk
+
+      - name: 13. Publish Direct Download to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: WhatsappAU Build #${{ github.run_number }}
+          body: "Build APK otomatis WhatsappAU P2P (AES-256-GCM). Unduh file .apk di bawah ini untuk instal langsung di Android."
+          files: WhatsappAU-v${{ github.run_number }}.apk
