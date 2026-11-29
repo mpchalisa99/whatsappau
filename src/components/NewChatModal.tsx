@@ -1,0 +1,339 @@
+import React, { useState } from 'react';
+import { UserProfile } from '../types';
+import { X, Search, QrCode, UserPlus, Users, Check } from 'lucide-react';
+
+interface NewChatModalProps {
+  contacts: UserProfile[];
+  darkMode: boolean;
+  onStartChat: (contact: UserProfile) => void;
+  onAddContact: (contact: UserProfile) => void;
+  onCreateGroup: (groupName: string, selectedNrps: string[]) => void;
+  onClose: () => void;
+}
+
+export const NewChatModal: React.FC<NewChatModalProps> = ({
+  contacts,
+  darkMode,
+  onStartChat,
+  onAddContact,
+  onCreateGroup,
+  onClose,
+}) => {
+  const [mode, setMode] = useState<'menu' | 'add' | 'scan' | 'group'>('menu');
+
+  // Add Contact Form State
+  const [newNrp, setNewNrp] = useState('');
+  const [newName, setNewName] = useState('');
+  const [newUnit, setNewUnit] = useState('');
+  const [error, setError] = useState('');
+
+  // Group Form State
+  const [groupName, setGroupName] = useState('');
+  const [selectedNrps, setSelectedNrps] = useState<string[]>([]);
+
+  // Scan simulation state
+  const [scannedResult, setScannedResult] = useState<string | null>(null);
+
+  const handleSaveContact = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newNrp.trim() || !newName.trim() || !newUnit.trim()) {
+      setError('Semua kolom wajib diisi.');
+      return;
+    }
+    if (!/^\d{6}$/.test(newNrp.trim())) {
+      setError('NRP harus tepat 6 digit angka.');
+      return;
+    }
+
+    const contact: UserProfile = {
+      id: newNrp.trim(),
+      name: newName.trim(),
+      rank: newName.split(' ')[0] || 'Prajurit',
+      unit: newUnit.trim(),
+      avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
+      statusText: 'Terhubung via P2P AES-256',
+      isOnline: true,
+    };
+
+    onAddContact(contact);
+    onStartChat(contact);
+  };
+
+  const handleSimulatedScan = () => {
+    // Simulate successful QR scan of Colonel Budi or a random colleague
+    const scannedContact: UserProfile = {
+      id: '524189',
+      name: 'Kolonel Pnb Hendra "Hawk" Kusuma',
+      rank: 'Kolonel Pnb',
+      unit: 'Skadron Udara 12 (Hawk 100/200)',
+      avatar: 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=150&auto=format&fit=crop&q=80',
+      statusText: 'Siaga Pangkalan Udara Roesmin Nurjadin',
+      isOnline: true,
+    };
+    onAddContact(scannedContact);
+    onStartChat(scannedContact);
+  };
+
+  const handleCreateGroupSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!groupName.trim() || selectedNrps.length === 0) {
+      setError('Nama grup dan minimal 1 anggota wajib diisi.');
+      return;
+    }
+    onCreateGroup(groupName.trim(), selectedNrps);
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+      <div className={`w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh] ${
+        darkMode ? 'bg-[#111B21] text-white border border-[#222D34]' : 'bg-white text-gray-900'
+      }`}>
+        {/* Header */}
+        <div className={`px-5 py-4 flex items-center justify-between border-b ${
+          darkMode ? 'border-[#222D34] bg-[#202C33]' : 'border-gray-100 bg-gray-50'
+        }`}>
+          <h2 className="text-base font-bold text-[#00A884]">
+            {mode === 'menu' && 'Chat Baru & Kontak'}
+            {mode === 'add' && 'Tambah Kontak NRP Baru'}
+            {mode === 'scan' && 'Scan QR NRP Prajurit'}
+            {mode === 'group' && 'Buat Grup Satuan Baru'}
+          </h2>
+          <button onClick={onClose} className="p-1.5 rounded-full hover:bg-gray-200 dark:hover:bg-gray-700">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Content based on mode */}
+        {mode === 'menu' && (
+          <div className="p-4 space-y-3 overflow-y-auto">
+            <div className="space-y-2 mb-4">
+              <button
+                onClick={() => setMode('add')}
+                className={`w-full flex items-center gap-3.5 p-3 rounded-xl border transition-colors ${
+                  darkMode ? 'bg-[#202C33] border-[#374248] hover:bg-[#2A3942]' : 'bg-gray-50 border-gray-200 hover:bg-gray-100'
+                }`}
+              >
+                <div className="w-10 h-10 rounded-full bg-[#00A884] text-white flex items-center justify-center">
+                  <UserPlus className="w-5 h-5" />
+                </div>
+                <div className="text-left">
+                  <h4 className="text-sm font-bold">Tambah Kontak NRP Baru</h4>
+                  <p className="text-xs text-gray-400">Masukkan 6 digit NRP rekan prajurit</p>
+                </div>
+              </button>
+
+              <button
+                onClick={() => setMode('scan')}
+                className={`w-full flex items-center gap-3.5 p-3 rounded-xl border transition-colors ${
+                  darkMode ? 'bg-[#202C33] border-[#374248] hover:bg-[#2A3942]' : 'bg-gray-50 border-gray-200 hover:bg-gray-100'
+                }`}
+              >
+                <div className="w-10 h-10 rounded-full bg-[#00A884] text-white flex items-center justify-center">
+                  <QrCode className="w-5 h-5" />
+                </div>
+                <div className="text-left">
+                  <h4 className="text-sm font-bold">Scan QR NRP Prajurit</h4>
+                  <p className="text-xs text-gray-400">Pindai kartu identitas QR rekan</p>
+                </div>
+              </button>
+
+              <button
+                onClick={() => setMode('group')}
+                className={`w-full flex items-center gap-3.5 p-3 rounded-xl border transition-colors ${
+                  darkMode ? 'bg-[#202C33] border-[#374248] hover:bg-[#2A3942]' : 'bg-gray-50 border-gray-200 hover:bg-gray-100'
+                }`}
+              >
+                <div className="w-10 h-10 rounded-full bg-[#00A884] text-white flex items-center justify-center">
+                  <Users className="w-5 h-5" />
+                </div>
+                <div className="text-left">
+                  <h4 className="text-sm font-bold">Grup Baru (Satuan)</h4>
+                  <p className="text-xs text-gray-400">Buat grup obrolan taktis multi-NRP</p>
+                </div>
+              </button>
+            </div>
+
+            <div className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">Daftar Kontak Tersimpan</div>
+            <div className="space-y-2">
+              {contacts.map((c) => (
+                <div
+                  key={c.id}
+                  onClick={() => onStartChat(c)}
+                  className={`flex items-center gap-3.5 p-2.5 rounded-xl cursor-pointer transition-colors ${
+                    darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-100'
+                  }`}
+                >
+                  <img src={c.avatar} alt="" className="w-11 h-11 rounded-full object-cover border" />
+                  <div className="flex-1 min-w-0">
+                    <h4 className="text-sm font-bold truncate">{c.name}</h4>
+                    <p className="text-xs text-[#00A884] font-medium">{c.unit}</p>
+                    <p className="text-[10px] text-gray-400 font-mono">NRP: {c.id}</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {mode === 'add' && (
+          <form onSubmit={handleSaveContact} className="p-5 space-y-4">
+            <button
+              type="button"
+              onClick={() => setMode('menu')}
+              className="text-xs text-[#00A884] font-semibold mb-2 flex items-center gap-1"
+            >
+              ← Kembali ke Menu
+            </button>
+
+            <div>
+              <label className="block text-xs font-semibold text-gray-400 mb-1">Nomor NRP (Wajib 6 Digit Angka)</label>
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                placeholder="cth: 524189"
+                value={newNrp}
+                onChange={(e) => setNewNrp(e.target.value.replace(/\D/g, ''))}
+                className={`w-full px-4 py-2.5 rounded-xl border text-sm font-mono tracking-wider focus:outline-none ${
+                  darkMode ? 'bg-[#202C33] border-[#374248] text-white' : 'bg-gray-50 border-gray-200 text-gray-900'
+                }`}
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-gray-400 mb-1">Nama & Pangkat</label>
+              <input
+                type="text"
+                placeholder="cth: Mayor Tek Agus Prasetyo"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                className={`w-full px-4 py-2.5 rounded-xl border text-sm focus:outline-none ${
+                  darkMode ? 'bg-[#202C33] border-[#374248] text-white' : 'bg-gray-50 border-gray-200 text-gray-900'
+                }`}
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-gray-400 mb-1">Satuan / Kesatuan</label>
+              <input
+                type="text"
+                placeholder="cth: Depohar 40"
+                value={newUnit}
+                onChange={(e) => setNewUnit(e.target.value)}
+                className={`w-full px-4 py-2.5 rounded-xl border text-sm focus:outline-none ${
+                  darkMode ? 'bg-[#202C33] border-[#374248] text-white' : 'bg-gray-50 border-gray-200 text-gray-900'
+                }`}
+              />
+            </div>
+
+            {error && <p className="text-xs text-red-400 font-medium">{error}</p>}
+
+            <button
+              type="submit"
+              className="w-full py-3 bg-[#00A884] hover:bg-[#008f72] text-white text-sm font-bold rounded-xl shadow mt-2"
+            >
+              Simpan & Mulai Chat
+            </button>
+          </form>
+        )}
+
+        {mode === 'scan' && (
+          <div className="p-6 flex flex-col items-center text-center space-y-4">
+            <button
+              type="button"
+              onClick={() => setMode('menu')}
+              className="self-start text-xs text-[#00A884] font-semibold flex items-center gap-1"
+            >
+              ← Kembali ke Menu
+            </button>
+
+            <div className="w-64 h-64 bg-black rounded-2xl border-2 border-[#00A884] relative overflow-hidden flex items-center justify-center shadow-xl">
+              <div className="absolute inset-0 border-4 border-dashed border-[#00A884]/50 animate-pulse m-6 rounded-xl" />
+              <p className="text-xs text-gray-300 z-10 px-4">Arahkan kamera ke QR Code Kartu NRP Rekan Prajurit</p>
+            </div>
+
+            <button
+              onClick={handleSimulatedScan}
+              className="px-6 py-3 bg-[#00A884] hover:bg-[#008f72] text-white text-xs font-bold rounded-xl shadow"
+            >
+              Simulasikan Scan Sukses (NRP: 524189)
+            </button>
+          </div>
+        )}
+
+        {mode === 'group' && (
+          <form onSubmit={handleCreateGroupSubmit} className="p-5 space-y-4">
+            <button
+              type="button"
+              onClick={() => setMode('menu')}
+              className="text-xs text-[#00A884] font-semibold mb-2 flex items-center gap-1"
+            >
+              ← Kembali ke Menu
+            </button>
+
+            <div>
+              <label className="block text-xs font-semibold text-gray-400 mb-1">Nama Grup Satuan</label>
+              <input
+                type="text"
+                placeholder="cth: Tim Alpha Pengamanan VVIP"
+                value={groupName}
+                onChange={(e) => setGroupName(e.target.value)}
+                className={`w-full px-4 py-2.5 rounded-xl border text-sm focus:outline-none ${
+                  darkMode ? 'bg-[#202C33] border-[#374248] text-white' : 'bg-gray-50 border-gray-200 text-gray-900'
+                }`}
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-gray-400 mb-2">Pilih Anggota NRP:</label>
+              <div className="space-y-2 max-h-48 overflow-y-auto">
+                {contacts.map((c) => {
+                  const isSelected = selectedNrps.includes(c.id);
+                  return (
+                    <div
+                      key={c.id}
+                      onClick={() => {
+                        if (isSelected) {
+                          setSelectedNrps(selectedNrps.filter((id) => id !== c.id));
+                        } else {
+                          setSelectedNrps([...selectedNrps, c.id]);
+                        }
+                      }}
+                      className={`flex items-center justify-between p-2.5 rounded-xl cursor-pointer border transition-colors ${
+                        isSelected
+                          ? 'border-[#00A884] bg-[#00A884]/10'
+                          : darkMode ? 'border-[#374248] bg-[#202C33]' : 'border-gray-200 bg-gray-50'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3">
+                        <img src={c.avatar} alt="" className="w-9 h-9 rounded-full object-cover" />
+                        <div>
+                          <h4 className="text-xs font-bold">{c.name}</h4>
+                          <p className="text-[10px] text-gray-400 font-mono">NRP: {c.id}</p>
+                        </div>
+                      </div>
+                      <div className={`w-5 h-5 rounded-md border flex items-center justify-center ${
+                        isSelected ? 'bg-[#00A884] border-[#00A884] text-white' : 'border-gray-400'
+                      }`}>
+                        {isSelected && <Check className="w-3.5 h-3.5" />}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {error && <p className="text-xs text-red-400 font-medium">{error}</p>}
+
+            <button
+              type="submit"
+              className="w-full py-3 bg-[#00A884] hover:bg-[#008f72] text-white text-sm font-bold rounded-xl shadow mt-2"
+            >
+              Buat Grup Satuan
+            </button>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+};

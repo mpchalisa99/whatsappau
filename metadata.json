@@ -1,0 +1,6 @@
+{
+  "name": "WhatsappAU",
+  "description": "Aplikasi komunikasi P2P terenkripsi End-to-End dengan UI WhatsApp Android dan integrasi militer Swa Bhuwana Paksa.",
+  "requestFramePermissions": ["camera", "microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
