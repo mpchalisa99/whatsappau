@@ -53,13 +53,175 @@ jobs:
           rm -rf android
           npx cap add android
 
-      - name: 7. Inject Android Permissions (Kamera, Mikrofon, Internet, Lokasi)
+      - name: 7. Inject Android Permissions & Fullscreen Call Flags
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
-          sed -i 's/<application/<uses-permission android:name="android.permission.CAMERA" \/>\n    <uses-permission android:name="android.permission.RECORD_AUDIO" \/>\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" \/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" \/>\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" \/>\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" \/>\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" \/>\n    <uses-permission android:name="android.permission.WAKE_LOCK" \/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" \/>\n    <uses-feature android:name="android.hardware.camera" android:required="false" \/>\n    <application/' "$MANIFEST"
+          sed -i 's/<application/<uses-permission android:name="android.permission.CAMERA" \/>\n    <uses-permission android:name="android.permission.RECORD_AUDIO" \/>\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" \/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" \/>\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" \/>\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" \/>\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" \/>\n    <uses-permission android:name="android.permission.WAKE_LOCK" \/>\n    <uses-permission android:name="android.permission.VIBRATE" \/>\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" \/>\n    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" \/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" \/>\n    <uses-feature android:name="android.hardware.camera" android:required="false" \/>\n    <application/' "$MANIFEST"
           sed -i 's/<application /<application android:usesCleartextTraffic="true" /' "$MANIFEST"
+          sed -i 's/android:name=".MainActivity"/android:name=".MainActivity" android:showWhenLocked="true" android:turnScreenOn="true"/' "$MANIFEST"
 
-      - name: 8. Fix Kotlin Duplicate Classes in Gradle
+      - name: 8. Configure MainActivity (WebRTC Permissions, Lockscreen Wake & File Download Bridge)
+        run: |
+          MAIN_ACT=$(find android/app/src/main/java -name "MainActivity.java")
+          cat << 'EOF' > "$MAIN_ACT"
+          package id.mil.tniau.whatsappau;
+
+          import android.Manifest;
+          import android.app.KeyguardManager;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.media.RingtoneManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.os.PowerManager;
+          import android.util.Base64;
+          import android.view.WindowManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.PermissionRequest;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebView;
+          import android.widget.Toast;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.app.NotificationCompat;
+          import androidx.core.content.ContextCompat;
+          import com.getcapacitor.BridgeActivity;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MainActivity extends BridgeActivity {
+              private static final String CHANNEL_ID = "whatsappau_incoming_calls";
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  enableLockscreenDisplay();
+                  createNotificationChannel();
+                  requestRuntimePermissions();
+
+                  WebView webView = getBridge().getWebView();
+                  webView.addJavascriptInterface(new AndroidBridge(this), "AndroidBridge");
+                  webView.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onPermissionRequest(final PermissionRequest request) {
+                          runOnUiThread(() -> request.grant(request.getResources()));
+                      }
+                  });
+              }
+
+              private void enableLockscreenDisplay() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                      setShowWhenLocked(true);
+                      setTurnScreenOn(true);
+                      KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                      if (km != null) {
+                          km.requestDismissKeyguard(this, null);
+                      }
+                  } else {
+                      getWindow().addFlags(
+                          WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                          WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
+                          WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                      );
+                  }
+              }
+
+              private void requestRuntimePermissions() {
+                  List<String> perms = new ArrayList<>();
+                  perms.add(Manifest.permission.CAMERA);
+                  perms.add(Manifest.permission.RECORD_AUDIO);
+                  perms.add(Manifest.permission.ACCESS_FINE_LOCATION);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      perms.add(Manifest.permission.POST_NOTIFICATIONS);
+                  }
+                  List<String> needed = new ArrayList<>();
+                  for (String p : perms) {
+                      if (ContextCompat.checkSelfPermission(this, p) != PackageManager.PERMISSION_GRANTED) {
+                          needed.add(p);
+                      }
+                  }
+                  if (!needed.isEmpty()) {
+                      ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 101);
+                  }
+              }
+
+              private void createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationChannel channel = new NotificationChannel(
+                          CHANNEL_ID,
+                          "Panggilan Masuk WhatsappAU",
+                          NotificationManager.IMPORTANCE_HIGH
+                      );
+                      channel.setDescription("Notifikasi layar penuh panggilan suara & video WhatsappAU");
+                      channel.enableVibration(true);
+                      NotificationManager nm = getSystemService(NotificationManager.class);
+                      if (nm != null) nm.createNotificationChannel(channel);
+                  }
+              }
+
+              public class AndroidBridge {
+                  Context mContext;
+                  AndroidBridge(Context c) { mContext = c; }
+
+                  @JavascriptInterface
+                  public void onIncomingCall(String callerName, String callerNrp) {
+                      runOnUiThread(() -> {
+                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                          PowerManager.WakeLock wl = pm.newWakeLock(
+                              PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                              "WhatsappAU:IncomingCallWakeLock"
+                          );
+                          wl.acquire(15000);
+
+                          Intent intent = new Intent(mContext, MainActivity.class);
+                          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                          PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(
+                              mContext, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                          );
+
+                          Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                          NotificationCompat.Builder builder = new NotificationCompat.Builder(mContext, CHANNEL_ID)
+                              .setSmallIcon(android.R.drawable.sym_call_incoming)
+                              .setContentTitle("Panggilan Masuk WhatsappAU")
+                              .setContentText(callerName + " (NRP " + callerNrp + ")")
+                              .setPriority(NotificationCompat.PRIORITY_MAX)
+                              .setCategory(NotificationCompat.CATEGORY_CALL)
+                              .setSound(ringtoneUri)
+                              .setFullScreenIntent(fullScreenPendingIntent, true)
+                              .setAutoCancel(true);
+
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          if (nm != null) nm.notify(999, builder.build());
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void saveFile(String base64Data, String fileName, String mimeType) {
+                      try {
+                          String pureBase64 = base64Data.contains(",") ? base64Data.split(",")[1] : base64Data;
+                          byte[] bytes = Base64.decode(pureBase64, Base64.DEFAULT);
+                          File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                          File outFile = new File(downloadsDir, fileName);
+                          FileOutputStream fos = new FileOutputStream(outFile);
+                          fos.write(bytes);
+                          fos.close();
+                          runOnUiThread(() -> Toast.makeText(mContext, "Tersimpan di Download: " + fileName, Toast.LENGTH_LONG).show());
+                      } catch (Exception e) {
+                          runOnUiThread(() -> Toast.makeText(mContext, "Gagal menyimpan file: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: 9. Fix Kotlin Duplicate Classes in Gradle
         run: |
           cat << 'EOF' >> android/app/build.gradle
 
@@ -75,7 +237,7 @@ jobs:
           }
           EOF
 
-      - name: 9. Apply App Icon from public/logo.png (If Available)
+      - name: 10. Apply App Icon from public/logo.png (If Available)
         run: |
           if [ -f "public/logo.png" ]; then
             for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
@@ -85,29 +247,29 @@ jobs:
             done
           fi
 
-      - name: 10. Sync Web Assets to Android
+      - name: 11. Sync Web Assets to Android
         run: npx cap sync android
 
-      - name: 11. Assemble Debug APK
+      - name: 12. Assemble Debug APK
         run: |
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug
 
-      - name: 12. Rename APK
+      - name: 13. Rename APK
         run: |
           cp android/app/build/outputs/apk/debug/app-debug.apk WhatsappAU-v${{ github.run_number }}.apk
 
-      - name: 13. Upload APK Artifact
+      - name: 14. Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: WhatsappAU-APK-build-${{ github.run_number }}
           path: WhatsappAU-v${{ github.run_number }}.apk
 
-      - name: 14. Publish Direct Download to GitHub Releases
+      - name: 15. Publish Direct Download to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: WhatsappAU Build #${{ github.run_number }}
-          body: "Build APK otomatis WhatsappAU P2P (AES-256-GCM). Unduh file .apk di bawah ini untuk instal langsung di Android."
+          body: "Build APK otomatis WhatsappAU P2P (AES-256-GCM)."
           files: WhatsappAU-v${{ github.run_number }}.apk
