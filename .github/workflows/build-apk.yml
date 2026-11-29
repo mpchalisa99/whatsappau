@@ -30,18 +30,26 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: 4. Install Dependencies (Legacy Peer Deps Safe)
+      - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
       - name: 5. Build Web App (Vite)
         run: npm run build
 
-      - name: 6. Setup Capacitor & Generate Android Project
+      - name: 6. Setup Capacitor (JSON Config) & Generate Android Project
         run: |
           npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
-          if [ ! -f "capacitor.config.ts" ] && [ ! -f "capacitor.config.json" ]; then
-            npx cap init "WhatsappAU" "id.mil.tniau.whatsappau" --web-dir=dist
-          fi
+          rm -f capacitor.config.ts
+          cat << 'EOF' > capacitor.config.json
+          {
+            "appId": "id.mil.tniau.whatsappau",
+            "appName": "WhatsappAU",
+            "webDir": "dist",
+            "server": {
+              "androidScheme": "https"
+            }
+          }
+          EOF
           rm -rf android
           npx cap add android
 
@@ -70,7 +78,7 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug
 
-      - name: 11. Rename APK & Upload Artifact
+      - name: 11. Rename APK
         run: |
           cp android/app/build/outputs/apk/debug/app-debug.apk WhatsappAU-v${{ github.run_number }}.apk
 
