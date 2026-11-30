@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build APK via Capacitor (Direct Green PeerJS + Forced Background KeepAlive)
+    name: Build APK via Capacitor (Direct Green PeerJS + 10s Anti-Sleep KeepAlive)
     runs-on: ubuntu-latest
 
     steps:
@@ -153,7 +153,7 @@ jobs:
           tree.write(manifest_path, encoding='utf-8', xml_declaration=True)
           EOF
 
-      - name: 9. Write Native Forced-Background KeepAliveService & MainActivity
+      - name: 9. Write Native 10s-Pulse & Anti-Doze KeepAliveService & MainActivity
         run: |
           PKG_DIR=$(find android/app/src/main/java -name "MainActivity.java" | xargs dirname)
           
@@ -194,28 +194,59 @@ jobs:
               private Ringtone serviceRingtone;
               private Vibrator serviceVibrator;
               private boolean isForegroundStarted = false;
+              private boolean isAppInBackground = false;
+              private long lastAntiDozePulseMs = 0;
               private final Handler handler = new Handler(Looper.getMainLooper());
               private final Runnable stopRingtoneTimeout = this::stopServiceRingtone;
 
               private final Runnable webViewHeartbeatRunnable = new Runnable() {
                   @Override
                   public void run() {
-                      try {
-                          Intent pulseBroadcast = new Intent(ACTION_PULSE_WEBVIEW);
-                          pulseBroadcast.setPackage(getPackageName());
-                          sendBroadcast(pulseBroadcast);
-                      } catch (Exception ignored) {}
-                      handler.postDelayed(this, 15000);
+                      triggerWebViewPulse();
+                      checkAndPreventDeepSleep();
+                      handler.postDelayed(this, 10000);
                   }
               };
 
               @Override
               public void onCreate() {
                   super.onCreate();
+                  lastAntiDozePulseMs = SystemClock.elapsedRealtime();
                   createChannels();
                   acquireLocks();
-                  handler.postDelayed(webViewHeartbeatRunnable, 15000);
+                  handler.postDelayed(webViewHeartbeatRunnable, 10000);
                   schedulePulseAlarm();
+              }
+
+              private void triggerWebViewPulse() {
+                  try {
+                      Intent pulseBroadcast = new Intent(ACTION_PULSE_WEBVIEW);
+                      pulseBroadcast.setPackage(getPackageName());
+                      sendBroadcast(pulseBroadcast);
+                  } catch (Exception ignored) {}
+              }
+
+              private void checkAndPreventDeepSleep() {
+                  long now = SystemClock.elapsedRealtime();
+                  if (isAppInBackground && (now - lastAntiDozePulseMs >= 180000)) {
+                      lastAntiDozePulseMs = now;
+                      try {
+                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                          if (pm != null) {
+                              @SuppressWarnings("deprecation")
+                              PowerManager.WakeLock microPulseLock = pm.newWakeLock(
+                                  PowerManager.SCREEN_DIM_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                                  "WhatsappAU:AntiDozeMicroPulse"
+                              );
+                              microPulseLock.acquire(150);
+                              handler.postDelayed(() -> {
+                                  try {
+                                      if (microPulseLock.isHeld()) microPulseLock.release();
+                                  } catch (Exception ignored) {}
+                              }, 200);
+                          }
+                      } catch (Exception ignored) {}
+                  }
               }
 
               private void createChannels() {
@@ -258,7 +289,7 @@ jobs:
                           this, 2002, pulseIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                       );
                       if (am != null) {
-                          long triggerAt = SystemClock.elapsedRealtime() + 20000;
+                          long triggerAt = SystemClock.elapsedRealtime() + 12000;
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                               am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
                           } else {
@@ -290,15 +321,18 @@ jobs:
               public int onStartCommand(Intent intent, int flags, int startId) {
                   acquireLocks();
                   schedulePulseAlarm();
+                  triggerWebViewPulse();
+                  checkAndPreventDeepSleep();
 
-                  try {
-                      Intent pulseBroadcast = new Intent(ACTION_PULSE_WEBVIEW);
-                      pulseBroadcast.setPackage(getPackageName());
-                      sendBroadcast(pulseBroadcast);
-                  } catch (Exception ignored) {}
-
-                  if (intent != null && ACTION_STOP_RINGTONE.equals(intent.getAction())) {
-                      stopServiceRingtone();
+                  if (intent != null && intent.getAction() != null) {
+                      if (ACTION_APP_BACKGROUND.equals(intent.getAction())) {
+                          isAppInBackground = true;
+                          lastAntiDozePulseMs = SystemClock.elapsedRealtime();
+                      } else if (ACTION_APP_FOREGROUND.equals(intent.getAction())) {
+                          isAppInBackground = false;
+                      } else if (ACTION_STOP_RINGTONE.equals(intent.getAction())) {
+                          stopServiceRingtone();
+                      }
                   }
 
                   if (!isForegroundStarted) {
@@ -332,6 +366,7 @@ jobs:
 
               @Override
               public void onTaskRemoved(Intent rootIntent) {
+                  isAppInBackground = true;
                   schedulePulseAlarm();
                   Intent restartServiceIntent = new Intent(getApplicationContext(), KeepAliveService.class);
                   PendingIntent restartPendingIntent = PendingIntent.getService(
@@ -528,7 +563,6 @@ jobs:
               public void onPause() {
                   super.onPause();
                   notifyServiceState(KeepAliveService.ACTION_APP_BACKGROUND);
-                  // Paksa WebView tetap menjalankan timer JS dan WebSocket saat layar mati / minimize
                   try {
                       if (getBridge() != null && getBridge().getWebView() != null) {
                           getBridge().getWebView().onResume();
@@ -817,5 +851,5 @@ jobs:
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: WhatsappAU Build #${{ github.run_number }}
-          body: "Build APK otomatis WhatsappAU (Direct Green PeerJS + Forced Background KeepAlive)."
+          body: "Build APK otomatis WhatsappAU (Direct Green PeerJS + 10s Anti-Sleep KeepAlive)."
           files: WhatsappAU-v${{ github.run_number }}.apk
