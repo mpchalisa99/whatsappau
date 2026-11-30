@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build APK via Capacitor (Native Photo Picker + Silent Socket)
+    name: Build APK via Capacitor (Weak-Signal Resilient Socket + Native Photo Picker)
     runs-on: ubuntu-latest
 
     steps:
@@ -153,7 +153,7 @@ jobs:
           tree.write(manifest_path, encoding='utf-8', xml_declaration=True)
           EOF
 
-      - name: 9. Write Native OkHttp KeepAliveService & MainActivity (With Native Gallery Picker)
+      - name: 9. Write Native OkHttp KeepAliveService & MainActivity (Weak-Signal Tolerant + Gallery Picker)
         run: |
           PKG_DIR=$(find android/app/src/main/java -name "MainActivity.java" | xargs dirname)
           
@@ -170,6 +170,10 @@ jobs:
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.content.pm.ServiceInfo;
+          import android.net.ConnectivityManager;
+          import android.net.Network;
+          import android.net.NetworkCapabilities;
+          import android.net.NetworkRequest;
           import android.net.wifi.WifiManager;
           import android.os.Build;
           import android.os.Handler;
@@ -197,6 +201,7 @@ jobs:
               private WifiManager.WifiLock wifiLock;
               private OkHttpClient okHttpClient;
               private WebSocket nativeSocket;
+              private ConnectivityManager.NetworkCallback networkCallback;
               private boolean isAppInForeground = true;
               private boolean isForegroundStarted = false;
               private long lastWakeTimestamp = 0;
@@ -208,7 +213,10 @@ jobs:
                       if (!isAppInForeground) {
                           if (nativeSocket != null) {
                               try {
-                                  nativeSocket.send("{\"type\":\"HEARTBEAT\"}");
+                                  boolean sent = nativeSocket.send("{\"type\":\"HEARTBEAT\"}");
+                                  if (!sent) {
+                                      connectNativePeerSocket();
+                                  }
                               } catch (Exception e) {
                                   connectNativePeerSocket();
                               }
@@ -216,7 +224,7 @@ jobs:
                               connectNativePeerSocket();
                           }
                       }
-                      handler.postDelayed(this, 15000);
+                      handler.postDelayed(this, 10000);
                   }
               };
 
@@ -226,13 +234,36 @@ jobs:
                   createChannels();
                   acquireLocks();
                   okHttpClient = new OkHttpClient.Builder()
-                      .pingInterval(15, TimeUnit.SECONDS)
-                      .connectTimeout(10, TimeUnit.SECONDS)
+                      .pingInterval(10, TimeUnit.SECONDS)
+                      .connectTimeout(20, TimeUnit.SECONDS)
+                      .writeTimeout(20, TimeUnit.SECONDS)
                       .readTimeout(0, TimeUnit.MILLISECONDS)
                       .retryOnConnectionFailure(true)
                       .build();
-                  handler.postDelayed(heartbeatRunnable, 15000);
+                  registerNetworkRecoveryWatcher();
+                  handler.postDelayed(heartbeatRunnable, 10000);
                   schedulePulseAlarm();
+              }
+
+              private void registerNetworkRecoveryWatcher() {
+                  try {
+                      ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                      if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                          NetworkRequest req = new NetworkRequest.Builder()
+                              .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                              .build();
+                          networkCallback = new ConnectivityManager.NetworkCallback() {
+                              @Override
+                              public void onAvailable(Network network) {
+                                  if (!isAppInForeground) {
+                                      handler.removeCallbacks(KeepAliveService.this::connectNativePeerSocket);
+                                      handler.postDelayed(KeepAliveService.this::connectNativePeerSocket, 1000);
+                                  }
+                              }
+                          };
+                          cm.registerNetworkCallback(req, networkCallback);
+                      }
+                  } catch (Exception ignored) {}
               }
 
               private void createChannels() {
@@ -285,7 +316,7 @@ jobs:
                           this, 2002, pulseIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                       );
                       if (am != null) {
-                          long triggerAt = SystemClock.elapsedRealtime() + 25000;
+                          long triggerAt = SystemClock.elapsedRealtime() + 20000;
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                               am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
                           } else {
@@ -328,13 +359,16 @@ jobs:
                       public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                           nativeSocket = null;
                           if (!isAppInForeground) {
-                              handler.postDelayed(() -> connectNativePeerSocket(), 5000);
+                              handler.postDelayed(KeepAliveService.this::connectNativePeerSocket, 2500);
                           }
                       }
 
                       @Override
                       public void onClosed(WebSocket webSocket, int code, String reason) {
                           nativeSocket = null;
+                          if (!isAppInForeground) {
+                              handler.postDelayed(KeepAliveService.this::connectNativePeerSocket, 2500);
+                          }
                       }
                   });
               }
@@ -395,7 +429,7 @@ jobs:
                   if (intent != null && intent.getAction() != null) {
                       if (ACTION_APP_BACKGROUND.equals(intent.getAction())) {
                           isAppInForeground = false;
-                          handler.postDelayed(this::connectNativePeerSocket, 1500);
+                          handler.postDelayed(this::connectNativePeerSocket, 1200);
                       } else if (ACTION_APP_FOREGROUND.equals(intent.getAction())) {
                           isAppInForeground = true;
                           closeNativeSocket();
@@ -443,6 +477,12 @@ jobs:
               public void onDestroy() {
                   isForegroundStarted = false;
                   handler.removeCallbacks(heartbeatRunnable);
+                  try {
+                      ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                      if (cm != null && networkCallback != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                          cm.unregisterNetworkCallback(networkCallback);
+                      }
+                  } catch (Exception ignored) {}
                   closeNativeSocket();
                   try {
                       if (cpuWakeLock != null && cpuWakeLock.isHeld()) cpuWakeLock.release();
@@ -887,5 +927,5 @@ jobs:
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: WhatsappAU Build #${{ github.run_number }}
-          body: "Build APK otomatis WhatsappAU (Native Photo Picker + Chat & Call Logs)."
+          body: "Build APK otomatis WhatsappAU (Weak-Signal Tolerant + Native Photo Picker + Chat & Call Logs)."
           files: WhatsappAU-v${{ github.run_number }}.apk
