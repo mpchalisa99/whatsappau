@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build APK via Capacitor (Silent Background Native Socket)
+    name: Build APK via Capacitor (Native Photo Picker + Silent Socket)
     runs-on: ubuntu-latest
 
     steps:
@@ -153,7 +153,7 @@ jobs:
           tree.write(manifest_path, encoding='utf-8', xml_declaration=True)
           EOF
 
-      - name: 9. Write Native OkHttp KeepAliveService & MainActivity (Silent Status + Real Call Ringtone Only)
+      - name: 9. Write Native OkHttp KeepAliveService & MainActivity (With Native Gallery Picker)
         run: |
           PKG_DIR=$(find android/app/src/main/java -name "MainActivity.java" | xargs dirname)
           
@@ -313,7 +313,6 @@ jobs:
                               JSONObject json = new JSONObject(text);
                               String type = json.optString("type", "");
                               String src = json.optString("src", "");
-                              // Hanya tangkap sinyal OFFER dari rekan lain; abaikan OPEN/HEARTBEAT
                               if ("OFFER".equals(type) && !src.isEmpty() && !src.equals(peerId)) {
                                   long now = SystemClock.elapsedRealtime();
                                   if (now - lastWakeTimestamp > 6000) {
@@ -471,6 +470,8 @@ jobs:
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
           import android.graphics.Color;
           import android.media.Ringtone;
           import android.media.RingtoneManager;
@@ -481,6 +482,7 @@ jobs:
           import android.os.Handler;
           import android.os.Looper;
           import android.os.PowerManager;
+          import android.provider.MediaStore;
           import android.provider.Settings;
           import android.util.Base64;
           import android.view.View;
@@ -498,13 +500,16 @@ jobs:
           import androidx.core.view.WindowCompat;
           import androidx.core.view.WindowInsetsCompat;
           import com.getcapacitor.BridgeActivity;
+          import java.io.ByteArrayOutputStream;
           import java.io.File;
           import java.io.FileOutputStream;
+          import java.io.InputStream;
           import java.util.ArrayList;
           import java.util.List;
 
           public class MainActivity extends BridgeActivity {
               private static final String CHANNEL_ID = "whatsappau_incoming_calls_silent_v5";
+              private static final int PICK_PROFILE_IMAGE_REQ = 4041;
               private Ringtone activeRingtone;
               private final Handler ringtoneTimeoutHandler = new Handler(Looper.getMainLooper());
               private final Runnable stopRingtoneRunnable = this::stopNativeRingtoneInternal;
@@ -530,6 +535,36 @@ jobs:
                   } catch (Exception ignored) {}
 
                   handleWakeIntent(getIntent());
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == PICK_PROFILE_IMAGE_REQ && resultCode == RESULT_OK && data != null && data.getData() != null) {
+                      try {
+                          Uri uri = data.getData();
+                          InputStream is = getContentResolver().openInputStream(uri);
+                          Bitmap raw = BitmapFactory.decodeStream(is);
+                          if (is != null) is.close();
+                          if (raw != null) {
+                              int size = Math.min(raw.getWidth(), raw.getHeight());
+                              int x = (raw.getWidth() - size) / 2;
+                              int y = (raw.getHeight() - size) / 2;
+                              Bitmap cropped = Bitmap.createBitmap(raw, x, y, size, size);
+                              Bitmap scaled = Bitmap.createScaledBitmap(cropped, 200, 200, true);
+                              ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                              scaled.compress(Bitmap.CompressFormat.JPEG, 72, baos);
+                              String b64 = "data:image/jpeg;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+                              if (getBridge() != null && getBridge().getWebView() != null) {
+                                  getBridge().getWebView().evaluateJavascript(
+                                      "window.dispatchEvent(new CustomEvent('native-profile-photo', { detail: '" + b64 + "' }));", null
+                                  );
+                              }
+                          }
+                      } catch (Exception e) {
+                          Toast.makeText(this, "Gagal memproses foto profil", Toast.LENGTH_SHORT).show();
+                      }
+                  }
               }
 
               @Override
@@ -724,6 +759,21 @@ jobs:
                   AndroidBridge(Context c) { mContext = c; }
 
                   @JavascriptInterface
+                  public void pickProfilePhoto() {
+                      runOnUiThread(() -> {
+                          try {
+                              Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                              intent.setType("image/*");
+                              intent.addCategory(Intent.CATEGORY_OPENABLE);
+                              startActivityForResult(Intent.createChooser(intent, "Pilih Foto Profil"), PICK_PROFILE_IMAGE_REQ);
+                          } catch (Exception e) {
+                              Intent fallback = new Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI);
+                              startActivityForResult(fallback, PICK_PROFILE_IMAGE_REQ);
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
                   public void registerPeerId(String peerId) {
                       if (peerId != null && !peerId.isEmpty()) {
                           SharedPreferences prefs = getSharedPreferences("WhatsappAUPrefs", Context.MODE_PRIVATE);
@@ -837,5 +887,5 @@ jobs:
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: WhatsappAU Build #${{ github.run_number }}
-          body: "Build APK otomatis WhatsappAU P2P (Silent Background + Anti-False Ringtone)."
+          body: "Build APK otomatis WhatsappAU (Native Photo Picker + Chat & Call Logs)."
           files: WhatsappAU-v${{ github.run_number }}.apk
