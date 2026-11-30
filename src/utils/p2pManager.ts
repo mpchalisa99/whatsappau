@@ -8,8 +8,6 @@ import {
 } from './crypto';
 import { soundManager } from './audio';
 
-export const SIGNAL_SERVER_HOST = 'whatsappau-server.onrender.com';
-
 export const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
@@ -17,7 +15,7 @@ export const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
-const UNAVAILABLE_BACKOFF_MS = [2500, 3500, 4000];
+const RECONNECT_DELAY_MS = 2000;
 
 export { normalizeNrp };
 
@@ -41,13 +39,17 @@ export class P2PManager {
   private processedMsgIds: Set<string> = new Set();
   private outboxQueue: OutboxItem[] = [];
 
-  private standbyWs: WebSocket | null = null;
-  private standbyPingInterval: any = null;
-
   public activeCall: MediaConnection | null = null;
   public localStream: MediaStream | null = null;
   private isCallConnected: boolean = false;
   private callRetryTimers: any[] = [];
+
+  // Background KeepAlive (AudioContext micro-oscillator + Web Lock)
+  private bgAudioCtx: AudioContext | null = null;
+  private bgOscillator: OscillatorNode | null = null;
+  private bgGainNode: GainNode | null = null;
+  private bgLockActive: boolean = false;
+  private bgLockRelease: (() => void) | null = null;
 
   private onMessageCallback?: (nrp: string, message: Message) => void;
   private onMessageStatusCallback?: (nrp: string, msgId: string, status: 'sent' | 'delivered' | 'read') => void;
@@ -57,53 +59,128 @@ export class P2PManager {
   private onCallSignalCallback?: (peerNrp: string, action: CallAction) => void;
   private onRemoteStreamCallback?: (remoteStream: MediaStream) => void;
 
-  private unavailableIdAttempts: number = 0;
-  private unavailableRetryTimer: any = null;
-  private disconnectReconnectTimer: any = null;
-  private reconnectVerifyTimer: any = null;
-  private wakeReconnectTimer: any = null;
+  private retryTimer: any = null;
   private connectGuardTimer: any = null;
   private heartbeatInterval: any = null;
 
   constructor() {
     if (typeof window !== 'undefined') {
       window.addEventListener('online', () => {
-        console.log('Network online detected, scheduling PeerJS check...');
-        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-        this.scheduleWakeReconnect(500);
+        console.log('Network online detected -> ensuring PeerJS connection');
+        this.scheduleReconnect(400);
       });
 
       window.addEventListener('offline', () => {
         console.log('Network offline detected');
         this.clearReconnectTimers();
         this.isConnectingRef.current = false;
-        this.closeStandbySocket();
         this.onConnectionStatusCallback?.('disconnected');
       });
 
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'hidden') {
-          console.log('App hidden -> letting KeepAliveService take over without WebView reconnect loops');
-          this.clearReconnectTimers();
-          this.isConnectingRef.current = false;
-          this.closeStandbySocket();
-          // Disconnect WebView signaling socket while in background (unless in an active call)
-          if (!this.activeCall && this.peerRef.current && !this.peerRef.current.destroyed && !this.peerRef.current.disconnected) {
-            try {
-              this.peerRef.current.disconnect();
-            } catch (e) {}
-          }
+          console.log('App hidden -> activating WebView AudioContext + WebLock keep-alive');
+          this.startBackgroundKeepAlive();
+          this.ensureConnected();
         } else if (document.visibilityState === 'visible') {
-          console.log('App visible -> waiting 1.2s for KeepAliveService handoff before reconnecting PeerJS');
-          this.scheduleWakeReconnect(1200);
+          console.log('App visible -> verifying PeerJS connection');
+          this.ensureConnected();
         }
       });
 
+      window.addEventListener('native-keepalive-pulse', () => {
+        console.log('native-keepalive-pulse received -> verifying PeerJS open state');
+        this.ensureConnected();
+      });
+
       window.addEventListener('native-wake-reconnect', () => {
-        console.log('native-wake-reconnect received -> waiting 1.2s before ensuring PeerJS connection');
-        this.scheduleWakeReconnect(1200, true);
+        console.log('native-wake-reconnect received -> ensuring PeerJS open state');
+        this.ensureConnected();
       });
     }
+  }
+
+  /**
+   * Forces Android WebView to stay active in the background as an active audio session
+   * (silent low-frequency AudioContext oscillator + Web Lock) so PeerJS WebSocket is not frozen.
+   */
+  public startBackgroundKeepAlive() {
+    if (typeof window === 'undefined') return;
+
+    // 1. Silent micro-oscillator AudioContext (gain = 0.0001)
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (AudioCtx) {
+        if (!this.bgAudioCtx || this.bgAudioCtx.state === 'closed') {
+          this.bgAudioCtx = new AudioCtx();
+        }
+        if (this.bgAudioCtx.state === 'suspended') {
+          this.bgAudioCtx.resume().catch(() => {});
+        }
+        if (!this.bgOscillator) {
+          const osc = this.bgAudioCtx.createOscillator();
+          const gain = this.bgAudioCtx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(30, this.bgAudioCtx.currentTime);
+          gain.gain.setValueAtTime(0.0001, this.bgAudioCtx.currentTime);
+          osc.connect(gain);
+          gain.connect(this.bgAudioCtx.destination);
+          osc.start();
+          this.bgOscillator = osc;
+          this.bgGainNode = gain;
+        }
+      }
+    } catch (e) {
+      console.warn('Background AudioContext keep-alive error:', e);
+    }
+
+    // 2. Exclusive Web Lock to hint browser/WebView scheduler not to suspend background task
+    try {
+      if (typeof navigator !== 'undefined' && navigator.locks && !this.bgLockActive) {
+        this.bgLockActive = true;
+        navigator.locks
+          .request('whatsappau-bg-lock', { mode: 'exclusive' }, () => {
+            return new Promise<void>((resolve) => {
+              this.bgLockRelease = resolve;
+            });
+          })
+          .catch(() => {
+            this.bgLockActive = false;
+            this.bgLockRelease = null;
+          });
+      }
+    } catch (e) {
+      this.bgLockActive = false;
+    }
+  }
+
+  public stopBackgroundKeepAlive() {
+    if (this.bgOscillator) {
+      try {
+        this.bgOscillator.stop();
+        this.bgOscillator.disconnect();
+      } catch (e) {}
+      this.bgOscillator = null;
+    }
+    if (this.bgGainNode) {
+      try {
+        this.bgGainNode.disconnect();
+      } catch (e) {}
+      this.bgGainNode = null;
+    }
+    if (this.bgAudioCtx) {
+      try {
+        this.bgAudioCtx.close().catch(() => {});
+      } catch (e) {}
+      this.bgAudioCtx = null;
+    }
+    if (this.bgLockRelease) {
+      try {
+        this.bgLockRelease();
+      } catch (e) {}
+      this.bgLockRelease = null;
+    }
+    this.bgLockActive = false;
   }
 
   private clearCallRetryTimers() {
@@ -111,170 +188,10 @@ export class P2PManager {
     this.callRetryTimers = [];
   }
 
-  private closeStandbySocket() {
-    if (this.standbyPingInterval) {
-      clearInterval(this.standbyPingInterval);
-      this.standbyPingInterval = null;
-    }
-    if (this.standbyWs) {
-      const ws = this.standbyWs;
-      this.standbyWs = null;
-      try {
-        ws.onopen = null;
-        ws.onmessage = null;
-        ws.onerror = null;
-        ws.onclose = null;
-        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-          ws.close();
-        }
-      } catch (e) {}
-    }
-  }
-
-  private connectStandbySocket(forceWake = false) {
-    if (!this.myNrp) return;
-    if (!forceWake && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-    if (
-      this.standbyWs &&
-      (this.standbyWs.readyState === WebSocket.OPEN || this.standbyWs.readyState === WebSocket.CONNECTING)
-    ) {
-      return;
-    }
-
-    try {
-      const wsUrl = `wss://${SIGNAL_SERVER_HOST}/standby?nrp=${encodeURIComponent(this.myNrp)}`;
-      const ws = new WebSocket(wsUrl);
-      this.standbyWs = ws;
-
-      ws.onopen = () => {
-        if (this.standbyWs !== ws) return;
-        console.log('Standby WebSocket connected for NRP:', this.myNrp);
-        if (this.standbyPingInterval) {
-          clearInterval(this.standbyPingInterval);
-        }
-        this.standbyPingInterval = setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) {
-            try {
-              ws.send(JSON.stringify({ type: 'PING', nrp: this.myNrp }));
-            } catch (e) {}
-          }
-        }, 20000);
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const data = typeof event.data === 'string' ? JSON.parse(event.data) : null;
-          if (data?.type === 'WAKE' || data?.type === 'WAKE_TARGET') {
-            this.scheduleWakeReconnect(1200, true);
-          }
-        } catch (e) {}
-      };
-
-      ws.onerror = () => {
-        // Silent fallback; PeerJS signaling continues independently
-      };
-
-      ws.onclose = () => {
-        if (this.standbyWs === ws) {
-          this.standbyWs = null;
-          if (this.standbyPingInterval) {
-            clearInterval(this.standbyPingInterval);
-            this.standbyPingInterval = null;
-          }
-        }
-      };
-    } catch (e) {
-      console.warn('Failed to open standby WebSocket:', e);
-    }
-  }
-
-  public async sendWakeSignalToTarget(targetNrp: string, callType: 'voice' | 'video'): Promise<void> {
-    const cleanTarget = normalizeNrp(targetNrp);
-    if (!cleanTarget) return;
-
-    const payload = JSON.stringify({
-      type: 'WAKE_TARGET',
-      targetNrp: cleanTarget,
-      callerName: this.myProfile?.name || this.myNrp,
-      callType,
-    });
-
-    if (this.standbyWs && this.standbyWs.readyState === WebSocket.OPEN) {
-      try {
-        this.standbyWs.send(payload);
-        console.log('Sent WAKE_TARGET via active standby WS to:', cleanTarget);
-        return;
-      } catch (e) {
-        console.warn('Failed sending WAKE_TARGET via existing standby WS:', e);
-      }
-    }
-
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (!settled) {
-          settled = true;
-          resolve();
-        }
-      };
-
-      try {
-        const wsUrl = `wss://${SIGNAL_SERVER_HOST}/standby?nrp=${encodeURIComponent(this.myNrp || cleanTarget)}`;
-        const tempWs = new WebSocket(wsUrl);
-
-        const timeout = setTimeout(() => {
-          try {
-            tempWs.close();
-          } catch (e) {}
-          done();
-        }, 4000);
-
-        tempWs.onopen = () => {
-          try {
-            tempWs.send(payload);
-            console.log('Sent WAKE_TARGET via temporary standby WS to:', cleanTarget);
-          } catch (e) {}
-          setTimeout(() => {
-            clearTimeout(timeout);
-            try {
-              tempWs.close();
-            } catch (e) {}
-            done();
-          }, 150);
-        };
-
-        tempWs.onerror = () => {
-          clearTimeout(timeout);
-          done();
-        };
-
-        tempWs.onclose = () => {
-          clearTimeout(timeout);
-          done();
-        };
-      } catch (e) {
-        done();
-      }
-    });
-  }
-
   private clearReconnectTimers() {
-    if (this.unavailableRetryTimer) {
-      clearTimeout(this.unavailableRetryTimer);
-      this.unavailableRetryTimer = null;
-    }
-    if (this.disconnectReconnectTimer) {
-      clearTimeout(this.disconnectReconnectTimer);
-      this.disconnectReconnectTimer = null;
-    }
-    if (this.reconnectVerifyTimer) {
-      clearTimeout(this.reconnectVerifyTimer);
-      this.reconnectVerifyTimer = null;
-    }
-    if (this.wakeReconnectTimer) {
-      clearTimeout(this.wakeReconnectTimer);
-      this.wakeReconnectTimer = null;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
     }
     if (this.connectGuardTimer) {
       clearTimeout(this.connectGuardTimer);
@@ -282,26 +199,30 @@ export class P2PManager {
     }
   }
 
-  private scheduleWakeReconnect(delayMs: number, forceWake = false) {
-    if (this.wakeReconnectTimer) {
-      clearTimeout(this.wakeReconnectTimer);
-      this.wakeReconnectTimer = null;
-    }
-    this.wakeReconnectTimer = setTimeout(() => {
-      this.wakeReconnectTimer = null;
-      this.ensureConnected(forceWake);
-    }, delayMs);
-  }
-
-  public ensureConnected(forceWake = false) {
+  private scheduleReconnect(delayMs: number = RECONNECT_DELAY_MS) {
     if (!this.myNrp) return;
-    if (!forceWake && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       this.onConnectionStatusCallback?.('disconnected');
       return;
     }
-    if (this.isConnectingRef.current || this.unavailableRetryTimer) {
-      console.log('ensureConnected skipped: connection or backoff already in progress');
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+    }
+    this.onConnectionStatusCallback?.('connecting');
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      this.isConnectingRef.current = false;
+      this.connectPeer();
+    }, delayMs);
+  }
+
+  public ensureConnected() {
+    if (!this.myNrp) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.onConnectionStatusCallback?.('disconnected');
+      return;
+    }
+    if (this.isConnectingRef.current || this.retryTimer) {
       return;
     }
 
@@ -309,55 +230,20 @@ export class P2PManager {
     if (peer && !peer.destroyed) {
       if (peer.open && !peer.disconnected) {
         this.onConnectionStatusCallback?.('connected');
-        this.connectStandbySocket(forceWake);
         return;
       }
       if (peer.disconnected) {
-        this.attemptSingleReconnect(forceWake);
-        return;
+        try {
+          this.onConnectionStatusCallback?.('connecting');
+          peer.reconnect();
+          return;
+        } catch (e) {
+          // Fall through to clean rebuild
+        }
       }
     }
 
-    // Peer is null or destroyed -> build fresh instance
-    this.connectPeer(forceWake);
-  }
-
-  private attemptSingleReconnect(forceWake = false) {
-    const peer = this.peerRef.current;
-    if (!peer || peer.destroyed || this.isConnectingRef.current) return;
-    if (!forceWake && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-
-    this.isConnectingRef.current = true;
-    this.onConnectionStatusCallback?.('connecting');
-    console.log('Calling peer.reconnect() once...');
-
-    try {
-      peer.reconnect();
-    } catch (e) {
-      console.warn('peer.reconnect() threw:', e);
-      this.isConnectingRef.current = false;
-      this.connectPeer(forceWake);
-      return;
-    }
-
-    if (this.reconnectVerifyTimer) {
-      clearTimeout(this.reconnectVerifyTimer);
-    }
-    this.reconnectVerifyTimer = setTimeout(() => {
-      this.reconnectVerifyTimer = null;
-      const current = this.peerRef.current;
-      if (current && current.open && !current.disconnected) {
-        this.isConnectingRef.current = false;
-        this.onConnectionStatusCallback?.('connected');
-        return;
-      }
-      console.warn('peer.reconnect() did not reach open state within 5s -> destroying & creating new Peer');
-      this.isConnectingRef.current = false;
-      if (forceWake || typeof document === 'undefined' || document.visibilityState === 'visible') {
-        this.connectPeer(forceWake);
-      }
-    }, 5000);
+    this.connectPeer();
   }
 
   async initialize(
@@ -383,30 +269,22 @@ export class P2PManager {
     this.onCallSignalCallback = callbacks.onCallSignal;
     this.onRemoteStreamCallback = callbacks.onRemoteStream;
 
-    this.unavailableIdAttempts = 0;
     this.connectPeer();
 
-    // Gentle foreground-only safety check every 15s (respects locks and active timers)
+    // Check every 12s (foreground & background) to ensure PeerJS stays open
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
     }
     this.heartbeatInterval = setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-      if (
-        this.isConnectingRef.current ||
-        this.unavailableRetryTimer ||
-        this.disconnectReconnectTimer ||
-        this.reconnectVerifyTimer ||
-        this.wakeReconnectTimer
-      ) {
-        return;
-      }
+      if (this.isConnectingRef.current || this.retryTimer) return;
+
       const peer = this.peerRef.current;
       if (!peer || peer.destroyed || peer.disconnected) {
+        console.log('12s watchdog: PeerJS not open -> silent reconnect');
         this.ensureConnected();
       }
-    }, 15000);
+    }, 12000);
   }
 
   public updateLocalProfile(profile: UserProfile) {
@@ -427,20 +305,19 @@ export class P2PManager {
     });
   }
 
-  private connectPeer(forceWake = false) {
+  private connectPeer() {
     if (!this.myNrp) return;
     if (this.isConnectingRef.current) {
-      console.log('connectPeer skipped: already connecting');
       return;
     }
-    if (!forceWake && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      console.log('connectPeer skipped: app is hidden');
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.onConnectionStatusCallback?.('disconnected');
       return;
     }
 
     this.clearReconnectTimers();
 
-    // Always destroy previous Peer instance before creating a new one
+    // Always destroy old Peer instance cleanly before creating a new one
     if (this.peerRef.current) {
       try {
         this.peerRef.current.removeAllListeners();
@@ -453,20 +330,16 @@ export class P2PManager {
     const peerId = formatPeerId(this.myNrp);
     this.onConnectionStatusCallback?.('connecting');
 
-    // Safety release lock if PeerJS stalls for >15s without open/error
+    // Safety release lock if PeerJS stalls without open/error
     this.connectGuardTimer = setTimeout(() => {
       this.connectGuardTimer = null;
       if (this.isConnectingRef.current && (!this.peerRef.current || !this.peerRef.current.open)) {
         this.isConnectingRef.current = false;
       }
-    }, 15000);
+    }, 12000);
 
     const peer = new Peer(peerId, {
-      host: SIGNAL_SERVER_HOST,
-      port: 443,
-      path: '/peerjs/myapp',
-      secure: true,
-      pingInterval: 5000,
+      pingInterval: 4000,
       config: {
         iceCandidatePoolSize: 5,
         iceServers: DEFAULT_ICE_SERVERS,
@@ -476,17 +349,12 @@ export class P2PManager {
 
     peer.on('open', (id) => {
       if (this.peerRef.current !== peer) return;
-      console.log('Peer connected to signaling server with ID:', id);
+      console.log('Peer connected to PeerJS with ID:', id);
       if (this.connectGuardTimer) {
         clearTimeout(this.connectGuardTimer);
         this.connectGuardTimer = null;
       }
-      if (this.reconnectVerifyTimer) {
-        clearTimeout(this.reconnectVerifyTimer);
-        this.reconnectVerifyTimer = null;
-      }
       this.isConnectingRef.current = false;
-      this.unavailableIdAttempts = 0;
       this.onConnectionStatusCallback?.('connected');
 
       try {
@@ -495,7 +363,6 @@ export class P2PManager {
         console.warn('AndroidBridge registerPeerId error:', err);
       }
 
-      this.connectStandbySocket(forceWake);
       this.flushOutboxQueue();
     });
 
@@ -506,22 +373,24 @@ export class P2PManager {
       }
     });
 
-    peer.on('call', (call) => {
+    peer.on('call', (incomingCall) => {
       if (this.peerRef.current !== peer) return;
-      const callerPeerId = call.peer;
+      const callerPeerId = incomingCall.peer;
       const callerNrp = normalizeNrp(callerPeerId);
-      this.activeCall = call;
-      const isVideo = call.metadata?.type === 'video';
-      const callerName = call.metadata?.callerName || `Prajurit (${callerNrp})`;
+      const isVideo = incomingCall.metadata?.type === 'video';
+      const callerName = incomingCall.metadata?.callerName || `Prajurit (${callerNrp})`;
 
+      // Immediately wake Android screen (FullScreenIntent + WakeLock) & start system ringtone BEFORE answering
       try {
         (window as any).AndroidBridge?.onIncomingCall?.(callerName, callerNrp);
       } catch (err) {
-        console.warn('AndroidBridge invocation error:', err);
+        console.warn('AndroidBridge onIncomingCall error:', err);
       }
 
-      call.on('stream', (remoteStream) => {
-        if (this.activeCall !== call) return;
+      this.activeCall = incomingCall;
+
+      incomingCall.on('stream', (remoteStream) => {
+        if (this.activeCall !== incomingCall) return;
         console.log('Received remote stream from incoming caller');
         this.isCallConnected = true;
         this.clearCallRetryTimers();
@@ -531,8 +400,8 @@ export class P2PManager {
         }
       });
 
-      call.on('close', () => {
-        if (this.activeCall !== call) return;
+      incomingCall.on('close', () => {
+        if (this.activeCall !== incomingCall) return;
         soundManager.stopAllRingtones();
         this.cleanupCallTracks();
         if (this.onCallSignalCallback) {
@@ -541,33 +410,15 @@ export class P2PManager {
       });
 
       if (this.onIncomingCallCallback) {
-        this.onIncomingCallCallback(call, callerNrp, isVideo);
+        this.onIncomingCallCallback(incomingCall, callerNrp, isVideo);
       }
     });
 
     peer.on('disconnected', () => {
       if (this.peerRef.current !== peer) return;
-      console.warn('PeerJS disconnected from signaling server');
+      console.warn('PeerJS disconnected -> waiting 2s then destroying & recreating instance');
       this.isConnectingRef.current = false;
-
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        this.onConnectionStatusCallback?.('disconnected');
-        return;
-      }
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        this.onConnectionStatusCallback?.('disconnected');
-        return;
-      }
-
-      this.onConnectionStatusCallback?.('connecting');
-      if (this.disconnectReconnectTimer) {
-        clearTimeout(this.disconnectReconnectTimer);
-      }
-      this.disconnectReconnectTimer = setTimeout(() => {
-        this.disconnectReconnectTimer = null;
-        if (this.peerRef.current !== peer) return;
-        this.attemptSingleReconnect();
-      }, 2500);
+      this.scheduleReconnect(RECONNECT_DELAY_MS);
     });
 
     peer.on('close', () => {
@@ -580,37 +431,15 @@ export class P2PManager {
       console.error('PeerJS error:', err.type, err);
       this.isConnectingRef.current = false;
 
-      if (err.type === 'unavailable-id') {
-        const delay = UNAVAILABLE_BACKOFF_MS[Math.min(this.unavailableIdAttempts, UNAVAILABLE_BACKOFF_MS.length - 1)];
-        this.unavailableIdAttempts++;
-        console.warn(`Peer ID "${peerId}" taken. Destroying peer and retrying in ${delay}ms (attempt #${this.unavailableIdAttempts})...`);
-
-        this.clearReconnectTimers();
-        try {
-          peer.removeAllListeners();
-          peer.destroy();
-        } catch (e) {}
-        this.peerRef.current = null;
-        this.onConnectionStatusCallback?.('connecting');
-
-        this.unavailableRetryTimer = setTimeout(() => {
-          this.unavailableRetryTimer = null;
-          if (forceWake || typeof document === 'undefined' || document.visibilityState === 'visible') {
-            this.connectPeer(forceWake);
-          }
-        }, delay);
-      } else if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error' || err.type === 'socket-closed') {
-        this.onConnectionStatusCallback?.('disconnected');
-        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-        if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-
-        if (!this.unavailableRetryTimer && !this.disconnectReconnectTimer) {
-          this.onConnectionStatusCallback?.('connecting');
-          this.disconnectReconnectTimer = setTimeout(() => {
-            this.disconnectReconnectTimer = null;
-            this.connectPeer();
-          }, 3000);
-        }
+      if (
+        err.type === 'unavailable-id' ||
+        err.type === 'network' ||
+        err.type === 'server-error' ||
+        err.type === 'socket-error' ||
+        err.type === 'socket-closed'
+      ) {
+        console.warn(`PeerJS ${err.type} -> waiting 2s, destroying old peer & rebuilding clean instance`);
+        this.scheduleReconnect(RECONNECT_DELAY_MS);
       }
     });
   }
@@ -633,7 +462,6 @@ export class P2PManager {
           conn.send(item.packet);
           this.onMessageStatusCallback?.(item.peerNrp, item.packet.msgId, 'delivered');
         } else {
-          // Put back in queue until DataConnection opens
           this.outboxQueue.push(item);
         }
       } catch (e) {
@@ -672,7 +500,9 @@ export class P2PManager {
             name: data.name || `Prajurit (${peerNrp})`,
             rank: data.rank || 'Prajurit AU',
             unit: data.unit || 'Satuan P2P',
-            avatar: data.avatar || 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
+            avatar:
+              data.avatar ||
+              'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
             statusText: 'Terhubung P2P',
             isOnline: true,
           });
@@ -700,7 +530,6 @@ export class P2PManager {
         }
 
         if (!success) {
-          // Strict rule: DO NOT render ciphertext or garbled text. Ignore failed packet.
           return;
         }
 
@@ -728,7 +557,9 @@ export class P2PManager {
             name: data.senderName || `Prajurit (${peerNrp})`,
             rank: data.rank || 'Prajurit',
             unit: data.unit || 'Satuan P2P',
-            avatar: data.avatar || 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
+            avatar:
+              data.avatar ||
+              'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
             statusText: 'Terhubung P2P',
             isOnline: true,
           });
@@ -793,7 +624,6 @@ export class P2PManager {
 
   async resetConnection() {
     console.log('Manual reset connection requested');
-    this.unavailableIdAttempts = 0;
     this.clearReconnectTimers();
     this.isConnectingRef.current = false;
     this.onConnectionStatusCallback?.('connecting');
@@ -806,7 +636,7 @@ export class P2PManager {
       this.peerRef.current = null;
     }
 
-    await new Promise((r) => setTimeout(r, 600));
+    await new Promise((r) => setTimeout(r, 500));
     this.connectPeer();
   }
 
@@ -938,7 +768,6 @@ export class P2PManager {
       conn.send(packet);
       initialStatus = 'delivered';
     } else {
-      // Enqueue into outbox; will flush automatically when conn/peer opens
       this.outboxQueue.push({ peerNrp: cleanNrp, packet });
     }
 
@@ -998,7 +827,6 @@ export class P2PManager {
     call.on('close', () => {
       if (this.activeCall !== call) return;
       if (!this.isCallConnected && this.callRetryTimers.length > 0) {
-        console.log('Initial outgoing call closed while wake retries are still pending; keeping stream for retry');
         this.activeCall = null;
         return;
       }
@@ -1018,23 +846,18 @@ export class P2PManager {
     this.isCallConnected = false;
     this.clearCallRetryTimers();
 
-    // Immediately notify standby/wake server to wake up sleeping receiver APK
-    void this.sendWakeSignalToTarget(cleanNrp, type);
-
     const initialCall = this.placePeerCall(cleanNrp, stream, type);
 
-    // Retry peer.call automatically at 2.5s and 5s if receiver was asleep & just woke up
-    [2500, 5000].forEach((delay) => {
-      const timer = setTimeout(() => {
-        this.callRetryTimers = this.callRetryTimers.filter((t) => t !== timer);
-        if (this.isCallConnected || this.localStream !== stream) return;
-        const peer = this.peerRef.current;
-        if (!peer || peer.destroyed || peer.disconnected) return;
-        console.log(`Retrying peer.call to ${cleanNrp} after ${delay}ms wake delay...`);
-        this.placePeerCall(cleanNrp, stream, type);
-      }, delay);
-      this.callRetryTimers.push(timer);
-    });
+    // Retry peer.call automatically after 2.5s if receiver was handing off socket from background service
+    const retryTimer = setTimeout(() => {
+      this.callRetryTimers = this.callRetryTimers.filter((t) => t !== retryTimer);
+      if (this.isCallConnected || this.localStream !== stream) return;
+      const peer = this.peerRef.current;
+      if (!peer || peer.destroyed || peer.disconnected) return;
+      console.log(`Retrying peer.call to ${cleanNrp} after 2500ms...`);
+      this.placePeerCall(cleanNrp, stream, type);
+    }, 2500);
+    this.callRetryTimers.push(retryTimer);
 
     return initialCall;
   }
@@ -1043,6 +866,10 @@ export class P2PManager {
     this.localStream = stream;
     this.isCallConnected = true;
     this.clearCallRetryTimers();
+    soundManager.stopAllRingtones();
+    try {
+      (window as any).AndroidBridge?.stopRingtone?.();
+    } catch (e) {}
     if (this.activeCall) {
       this.activeCall.answer(stream);
     }
@@ -1076,7 +903,7 @@ export class P2PManager {
       this.heartbeatInterval = null;
     }
     this.clearReconnectTimers();
-    this.closeStandbySocket();
+    this.stopBackgroundKeepAlive();
     this.isConnectingRef.current = false;
     this.cleanupCallTracks();
     if (this.peerRef.current) {

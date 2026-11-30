@@ -535,6 +535,9 @@ export default function App() {
   const handleAcceptIncomingCall = async () => {
     if (!incomingCall) return;
     soundManager.stopAllRingtones();
+    try {
+      (window as any).AndroidBridge?.stopRingtone?.();
+    } catch (e) {}
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -570,6 +573,9 @@ export default function App() {
   const handleRejectIncomingCall = () => {
     if (incomingCall) {
       soundManager.stopAllRingtones();
+      try {
+        (window as any).AndroidBridge?.stopRingtone?.();
+      } catch (e) {}
       p2pManager.sendCallSignal(incomingCall.callerNrp, 'HANGUP');
       p2pManager.cleanupCallTracks();
 
