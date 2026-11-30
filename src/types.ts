@@ -1,5 +1,5 @@
 export interface UserProfile {
-  id: string; // Peer ID / Personnel Number (e.g. "AU-849201")
+  id: string; // Peer ID / 6-digit NRP (e.g. "524189")
   name: string;
   rank: string; // e.g. "Kolonel Pnb", "Mayor Lek", "Lettu Tek", "Serka"
   unit: string; // e.g. "Skadron Udara 11", "Kosek IKN", "Sopsau"
@@ -53,9 +53,13 @@ export interface Chat {
   avatar: string;
   lastMessage?: string;
   lastMessageTime?: number;
+  lastSenderId?: string;
+  lastMessageStatus?: 'sent' | 'delivered' | 'read';
+  lastMessageType?: MessageType;
   unreadCount: number;
   isPinned?: boolean;
   isFavorite?: boolean;
+  isOnline?: boolean;
   participants?: UserProfile[];
   draft?: string;
 }
@@ -82,8 +86,10 @@ export interface CallRecord {
   avatar: string;
   type: 'voice' | 'video';
   direction: 'incoming' | 'outgoing' | 'missed';
+  status?: 'answered' | 'missed' | 'rejected';
   timestamp: number;
   duration?: string;
+  durationSec?: number;
 }
 
 export interface CommunityGroup {

@@ -1,6 +1,17 @@
 import React, { useState } from 'react';
 import { Chat, UserProfile } from '../types';
-import { Search, Pin, CheckCheck, MessageSquarePlus, Lock } from 'lucide-react';
+import {
+  Search,
+  Pin,
+  Check,
+  CheckCheck,
+  MessageSquarePlus,
+  Lock,
+  Image as ImageIcon,
+  Mic,
+  Paperclip,
+  MapPin
+} from 'lucide-react';
 
 interface ChatListTabProps {
   chats: Chat[];
@@ -13,6 +24,7 @@ interface ChatListTabProps {
 
 export const ChatListTab: React.FC<ChatListTabProps> = ({
   chats,
+  contacts,
   activeChatId,
   onSelectChat,
   onOpenNewChat,
@@ -21,29 +33,58 @@ export const ChatListTab: React.FC<ChatListTabProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'unread' | 'favorites' | 'groups'>('all');
 
-  const filteredChats = chats.filter((chat) => {
-    const matchesSearch =
-      chat.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (chat.unit && chat.unit.toLowerCase().includes(searchQuery.toLowerCase())) ||
-      chat.id.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (chat.lastMessage && chat.lastMessage.toLowerCase().includes(searchQuery.toLowerCase()));
+  const sortedAndFilteredChats = [...chats]
+    .sort((a, b) => {
+      if (a.isPinned && !b.isPinned) return -1;
+      if (!a.isPinned && b.isPinned) return 1;
+      return (b.lastMessageTime || 0) - (a.lastMessageTime || 0);
+    })
+    .filter((chat) => {
+      const matchesSearch =
+        chat.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        (chat.unit && chat.unit.toLowerCase().includes(searchQuery.toLowerCase())) ||
+        chat.id.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        (chat.lastMessage && chat.lastMessage.toLowerCase().includes(searchQuery.toLowerCase()));
 
-    if (!matchesSearch) return false;
+      if (!matchesSearch) return false;
 
-    if (filter === 'unread') return chat.unreadCount > 0;
-    if (filter === 'favorites') return chat.isFavorite;
-    if (filter === 'groups') return chat.isGroup;
-    return true;
-  });
+      if (filter === 'unread') return chat.unreadCount > 0;
+      if (filter === 'favorites') return chat.isFavorite;
+      if (filter === 'groups') return chat.isGroup;
+      return true;
+    });
 
   const formatTime = (timestamp?: number) => {
     if (!timestamp) return '';
     const date = new Date(timestamp);
     const now = new Date();
-    if (date.toDateString() === now.toDateString()) {
-      return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+    const todayStr = now.toDateString();
+    const yesterday = new Date(now);
+    yesterday.setDate(now.getDate() - 1);
+
+    if (date.toDateString() === todayStr) {
+      return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }).replace(':', '.');
     }
-    return date.toLocaleDateString([], { day: '2-digit', month: '2-digit' });
+    if (date.toDateString() === yesterday.toDateString()) {
+      return 'Kemarin';
+    }
+    const dd = String(date.getDate()).padStart(2, '0');
+    const mm = String(date.getMonth() + 1).padStart(2, '0');
+    const yy = String(date.getFullYear()).slice(-2);
+    return `${dd}/${mm}/${yy}`;
+  };
+
+  const getInitial = (name: string) => {
+    return (name || 'P').trim().charAt(0).toUpperCase();
+  };
+
+  const renderAttachmentIcon = (type?: string) => {
+    if (type === 'image') return <ImageIcon className="w-3.5 h-3.5 text-gray-400 flex-shrink-0" />;
+    if (type === 'voice') return <Mic className="w-3.5 h-3.5 text-[#00A884] flex-shrink-0" />;
+    if (type === 'document') return <Paperclip className="w-3.5 h-3.5 text-gray-400 flex-shrink-0" />;
+    if (type === 'location') return <MapPin className="w-3.5 h-3.5 text-gray-400 flex-shrink-0" />;
+    return null;
   };
 
   return (
@@ -90,65 +131,89 @@ export const ChatListTab: React.FC<ChatListTabProps> = ({
 
       {/* Chat List Items */}
       <div className="flex-1 overflow-y-auto divide-y divide-gray-100 dark:divide-[#222D34]">
-        {filteredChats.length === 0 ? (
+        {sortedAndFilteredChats.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-64 text-gray-400 text-sm px-4 text-center">
             <p>Tidak ada percakapan ditemukan.</p>
             <p className="text-xs mt-1">Mulai chat baru dengan menekan tombol di bawah.</p>
           </div>
         ) : (
-          filteredChats.map((chat) => (
-            <div
-              key={chat.id}
-              onClick={() => onSelectChat(chat.id)}
-              className={`flex items-center gap-3 px-4 py-3 cursor-pointer transition-colors ${
-                activeChatId === chat.id
-                  ? darkMode ? 'bg-[#2A3942]' : 'bg-[#F0F2F5]'
-                  : darkMode ? 'hover:bg-[#202C33]/50' : 'hover:bg-[#F5F6F6]'
-              }`}
-            >
-              <div className="relative flex-shrink-0">
-                <img
-                  src={chat.avatar}
-                  alt={chat.name}
-                  className="w-12 h-12 rounded-full object-cover border border-gray-200 dark:border-gray-700"
-                />
-                {!chat.isGroup && (
-                  <span className="absolute bottom-0 right-0 w-3.5 h-3.5 bg-green-500 border-2 border-white dark:border-[#111B21] rounded-full" />
-                )}
-              </div>
+          sortedAndFilteredChats.map((chat) => {
+            const contactMatch = contacts.find((c) => c.id === chat.id);
+            const avatarSrc = contactMatch?.avatar || chat.avatar;
+            const displayName = contactMatch?.name || chat.name;
+            const isOnline = contactMatch?.isOnline ?? chat.isOnline ?? true;
 
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center justify-between mb-0.5">
-                  <h3 className={`text-sm font-semibold truncate ${darkMode ? 'text-[#E9EDEF]' : 'text-[#111B21]'}`}>
-                    {chat.name}
-                  </h3>
-                  <span className={`text-[11px] flex-shrink-0 ${
-                    chat.unreadCount > 0 ? 'text-[#00A884] font-bold' : 'text-gray-400'
-                  }`}>
-                    {formatTime(chat.lastMessageTime)}
-                  </span>
+            return (
+              <div
+                key={chat.id}
+                onClick={() => onSelectChat(chat.id)}
+                className={`flex items-center gap-3 px-4 py-3 cursor-pointer transition-colors ${
+                  activeChatId === chat.id
+                    ? darkMode ? 'bg-[#2A3942]' : 'bg-[#F0F2F5]'
+                    : darkMode ? 'hover:bg-[#202C33]/50' : 'hover:bg-[#F5F6F6]'
+                }`}
+              >
+                <div className="relative flex-shrink-0">
+                  {avatarSrc ? (
+                    <img
+                      src={avatarSrc}
+                      alt={displayName}
+                      className="w-12 h-12 rounded-full object-cover border border-gray-200 dark:border-gray-700"
+                    />
+                  ) : (
+                    <div className="w-12 h-12 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-lg">
+                      {getInitial(displayName)}
+                    </div>
+                  )}
+                  {!chat.isGroup && isOnline && (
+                    <span className="absolute bottom-0 right-0 w-3.5 h-3.5 bg-[#25D366] border-2 border-white dark:border-[#111B21] rounded-full" />
+                  )}
                 </div>
 
-                <div className="flex items-center justify-between">
-                  <p className={`text-xs truncate pr-2 ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
-                    {chat.lastMessage || 'Ketuk untuk mulai obrolan terenkripsi'}
-                  </p>
-                  <div className="flex items-center gap-1.5 flex-shrink-0">
-                    {chat.isPinned && <Pin className="w-3.5 h-3.5 text-gray-400 rotate-45" />}
-                    {chat.unreadCount > 0 && (
-                      <span className="bg-[#00A884] text-white text-[11px] font-bold px-1.5 py-0.2 rounded-full min-w-5 text-center">
-                        {chat.unreadCount}
-                      </span>
-                    )}
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between mb-0.5 gap-2">
+                    <h3 className={`text-[15px] font-semibold truncate ${darkMode ? 'text-[#E9EDEF]' : 'text-[#111B21]'}`}>
+                      {displayName}
+                      {!chat.isGroup && (
+                        <span className="text-[11px] font-mono font-normal text-gray-400 ml-1.5">({chat.id})</span>
+                      )}
+                    </h3>
+                    <span className={`text-[11px] flex-shrink-0 ${
+                      chat.unreadCount > 0 ? 'text-[#25D366] font-bold' : 'text-gray-400'
+                    }`}>
+                      {formatTime(chat.lastMessageTime)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1 min-w-0 flex-1">
+                      {chat.lastSenderId === 'ME' && (
+                        chat.lastMessageStatus === 'sent' ? (
+                          <Check className="w-3.5 h-3.5 text-gray-400 flex-shrink-0" />
+                        ) : (
+                          <CheckCheck className={`w-3.5 h-3.5 flex-shrink-0 ${
+                            chat.lastMessageStatus === 'read' ? 'text-[#53BDEB]' : 'text-gray-400'
+                          }`} />
+                        )
+                      )}
+                      {renderAttachmentIcon(chat.lastMessageType)}
+                      <p className={`text-[13px] truncate ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                        {chat.lastMessage || 'Ketuk untuk mulai obrolan terenkripsi'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                      {chat.isPinned && <Pin className="w-3.5 h-3.5 text-gray-400 rotate-45" />}
+                      {chat.unreadCount > 0 && (
+                        <span className="bg-[#25D366] text-[#111B21] text-[11px] font-bold px-1.5 py-0.2 rounded-full min-w-[20px] h-5 flex items-center justify-center">
+                          {chat.unreadCount}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
-                <div className="text-[10px] text-[#008069] dark:text-[#00A884] font-medium mt-0.5 flex items-center gap-2">
-                  <span>NRP: {chat.id}</span>
-                  {chat.unit && <span>• {chat.unit}</span>}
-                </div>
               </div>
-            </div>
-          ))
+            );
+          })
         )}
       </div>
 

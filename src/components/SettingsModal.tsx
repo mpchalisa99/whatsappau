@@ -1,22 +1,52 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { UserProfile } from '../types';
-import { Shield, QrCode, Moon, Sun, Lock, Smartphone, X, Copy, Check, Share2 } from 'lucide-react';
+import { Shield, Moon, Sun, Lock, X, Copy, Check, Share2, Camera, Image as ImageIcon } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 
 interface SettingsModalProps {
   currentUser: UserProfile;
   darkMode: boolean;
   onToggleDarkMode: () => void;
+  onUpdateProfile: (updated: UserProfile) => void;
   onClose: () => void;
 }
+
+const makeTacticalAvatarSvg = (bg: string, accent: string, label: string, symbol: string): string => {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+    <defs>
+      <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="${bg}"/>
+        <stop offset="100%" stop-color="#0B141A"/>
+      </linearGradient>
+    </defs>
+    <rect width="200" height="200" rx="100" fill="url(#g)"/>
+    <circle cx="100" cy="100" r="90" fill="none" stroke="${accent}" stroke-width="4" stroke-opacity="0.7"/>
+    <text x="100" y="106" text-anchor="middle" dominant-baseline="middle" font-size="68">${symbol}</text>
+    <text x="100" y="165" text-anchor="middle" fill="${accent}" font-family="sans-serif" font-weight="bold" font-size="16" letter-spacing="1">${label}</text>
+  </svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+};
+
+const TACTICAL_AVATARS = [
+  { id: 'pilot', name: 'Pilot Tempur', url: makeTacticalAvatarSvg('#1E3A5F', '#38BDF8', 'FIGHTER', '✈️') },
+  { id: 'radar', name: 'Radar / Komlek', url: makeTacticalAvatarSvg('#064E3B', '#34D399', 'KOMLEK', '📡') },
+  { id: 'kopasgat', name: 'Kopasgat', url: makeTacticalAvatarSvg('#7F1D1D', '#F87171', 'KOPASGAT', '🪂') },
+  { id: 'angkut', name: 'Angkut Udara', url: makeTacticalAvatarSvg('#1E293B', '#94A3B8', 'HERCULES', '🛩️') },
+  { id: 'heli', name: 'Helikopter', url: makeTacticalAvatarSvg('#365314', '#A3E635', 'ROTOR', '🚁') },
+  { id: 'sbp', name: 'Swa Bhuwana', url: makeTacticalAvatarSvg('#111827', '#FACC15', 'TNI AU', '🦅') },
+];
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   currentUser,
   darkMode,
   onToggleDarkMode,
+  onUpdateProfile,
   onClose,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [showPhotoModal, setShowPhotoModal] = useState(false);
+  const [photoStatus, setPhotoStatus] = useState<string>('');
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const qrData = JSON.stringify({
     app: 'WhatsappAU',
@@ -24,6 +54,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     name: currentUser.name,
     unit: currentUser.unit,
   });
+
+  useEffect(() => {
+    const handleNativePhoto = (e: Event) => {
+      const customEvent = e as CustomEvent<string>;
+      const base64 = customEvent.detail;
+      if (base64 && typeof base64 === 'string') {
+        const formatted = base64.startsWith('data:') ? base64 : `data:image/jpeg;base64,${base64}`;
+        onUpdateProfile({ ...currentUser, avatar: formatted });
+        setShowPhotoModal(false);
+        setPhotoStatus('Foto profil diperbarui');
+        setTimeout(() => setPhotoStatus(''), 2500);
+      }
+    };
+    window.addEventListener('native-profile-photo', handleNativePhoto);
+    return () => window.removeEventListener('native-profile-photo', handleNativePhoto);
+  }, [currentUser, onUpdateProfile]);
 
   const handleCopyNrp = () => {
     navigator.clipboard.writeText(currentUser.id);
@@ -40,6 +86,71 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     } else {
       handleCopyNrp();
     }
+  };
+
+  const compressAvatarToBase64 = (file: File): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        const img = new Image();
+        img.onload = () => {
+          const targetSize = 200;
+          const canvas = document.createElement('canvas');
+          canvas.width = targetSize;
+          canvas.height = targetSize;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return reject(new Error('Canvas context unavailable'));
+
+          // Center square crop
+          const minSide = Math.min(img.width, img.height);
+          const sx = (img.width - minSide) / 2;
+          const sy = (img.height - minSide) / 2;
+          ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, targetSize, targetSize);
+
+          resolve(canvas.toDataURL('image/jpeg', 0.7));
+        };
+        img.onerror = reject;
+        img.src = ev.target?.result as string;
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const compressed = await compressAvatarToBase64(file);
+      onUpdateProfile({ ...currentUser, avatar: compressed });
+      setShowPhotoModal(false);
+      setPhotoStatus('Foto profil diperbarui');
+      setTimeout(() => setPhotoStatus(''), 2500);
+    } catch (err) {
+      console.error('Failed to process profile image:', err);
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handlePickGallery = () => {
+    const bridge = (window as any).AndroidBridge;
+    if (bridge && typeof bridge.pickProfilePhoto === 'function') {
+      try {
+        bridge.pickProfilePhoto();
+        return;
+      } catch (err) {
+        console.warn('AndroidBridge.pickProfilePhoto failed, falling back to input:', err);
+      }
+    }
+    fileInputRef.current?.click();
+  };
+
+  const handleSelectTacticalAvatar = (url: string) => {
+    onUpdateProfile({ ...currentUser, avatar: url });
+    setShowPhotoModal(false);
+    setPhotoStatus('Avatar taktis diperbarui');
+    setTimeout(() => setPhotoStatus(''), 2500);
   };
 
   return (
@@ -62,7 +173,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className={`flex flex-col items-center p-5 rounded-2xl border text-center ${
             darkMode ? 'bg-[#202C33] border-[#2A3942]' : 'bg-[#F0F2F5] border-gray-200'
           }`}>
-            <img src={currentUser.avatar} alt="" className="w-20 h-20 rounded-full object-cover border-4 border-[#00A884] mb-3 shadow-lg" />
+            <div className="relative mb-3">
+              <img
+                src={currentUser.avatar}
+                alt={currentUser.name}
+                className="w-24 h-24 rounded-full object-cover border-4 border-[#00A884] shadow-lg bg-[#111B21]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPhotoModal(true)}
+                className="absolute bottom-0 right-0 z-30 w-9 h-9 rounded-full bg-[#00A884] hover:bg-[#008f72] text-white flex items-center justify-center shadow-lg border-2 border-[#202C33] cursor-pointer transition-transform active:scale-95"
+                title="Ganti Foto Profil"
+              >
+                <Camera className="w-4 h-4" />
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handleFileChange}
+                className="hidden"
+              />
+            </div>
+
+            {photoStatus && (
+              <span className="text-[11px] font-semibold text-[#00A884] mb-1">{photoStatus}</span>
+            )}
+
             <h3 className="font-bold text-lg">{currentUser.name}</h3>
             <p className="text-xs text-[#00A884] font-semibold mt-0.5">{currentUser.unit}</p>
 
@@ -119,7 +256,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <Lock className="w-5 h-5 text-[#00A884]" />
               <div>
                 <h4 className="text-sm font-semibold">Enkripsi End-to-End AES-256-GCM</h4>
-                <p className="text-xs text-gray-400">Kunci sesi diamankan menggunakan ECDH P-256</p>
+                <p className="text-xs text-gray-400">Kunci deterministik PBKDF2 SHA-256</p>
               </div>
             </div>
 
@@ -133,6 +270,75 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Sub-Modal: Ganti Foto Profil */}
+      {showPhotoModal && (
+        <div className="fixed inset-0 z-[60] bg-black/75 flex items-end sm:items-center justify-center p-4">
+          <div className={`w-full max-w-md rounded-2xl shadow-2xl overflow-hidden ${
+            darkMode ? 'bg-[#202C33] text-white border border-[#374248]' : 'bg-white text-gray-900'
+          }`}>
+            <div className="px-5 py-4 flex items-center justify-between border-b border-gray-700/40">
+              <h3 className="font-bold text-base text-[#00A884]">Ganti Foto Profil</h3>
+              <button
+                type="button"
+                onClick={() => setShowPhotoModal(false)}
+                className="p-1 rounded-full hover:bg-gray-700/40"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-5">
+              {/* Gallery / Native Picker */}
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={handlePickGallery}
+                  className="w-full py-3 px-4 bg-[#00A884] hover:bg-[#008f72] text-white rounded-xl font-semibold text-sm flex items-center justify-center gap-2.5 shadow cursor-pointer"
+                >
+                  <ImageIcon className="w-5 h-5" />
+                  <span>Pilih dari Galeri / Kamera HP</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className={`w-full py-2 px-4 rounded-xl text-xs font-medium border cursor-pointer ${
+                    darkMode ? 'border-[#374248] text-gray-300 hover:bg-[#2A3942]' : 'border-gray-200 text-gray-600 hover:bg-gray-100'
+                  }`}
+                >
+                  Unggah File Foto (Browser Cadangan)
+                </button>
+              </div>
+
+              {/* 6 Tactical TNI AU Avatars */}
+              <div>
+                <p className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-3">
+                  Pilih Avatar Taktis TNI AU (1 Klik)
+                </p>
+                <div className="grid grid-cols-3 gap-3">
+                  {TACTICAL_AVATARS.map((av) => (
+                    <button
+                      key={av.id}
+                      type="button"
+                      onClick={() => handleSelectTacticalAvatar(av.url)}
+                      className={`flex flex-col items-center p-2 rounded-xl border transition-all cursor-pointer hover:scale-105 ${
+                        currentUser.avatar === av.url
+                          ? 'border-[#00A884] bg-[#00A884]/15'
+                          : darkMode
+                          ? 'border-[#374248] hover:bg-[#2A3942]'
+                          : 'border-gray-200 hover:bg-gray-50'
+                      }`}
+                    >
+                      <img src={av.url} alt={av.name} className="w-14 h-14 rounded-full mb-1.5" />
+                      <span className="text-[11px] font-medium truncate w-full text-center">{av.name}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

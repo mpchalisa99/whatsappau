@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Splash } from './components/Splash';
 import { OnboardingModal } from './components/OnboardingModal';
 import { Header } from './components/Header';
@@ -26,12 +26,29 @@ import { p2pManager } from './utils/p2pManager';
 import { soundManager } from './utils/audio';
 import { INITIAL_COMMUNITIES } from './utils/p2p';
 
+function loadStoredJson<T>(primaryKey: string, fallbackKey: string | null, defaultValue: T): T {
+  try {
+    const primary = localStorage.getItem(primaryKey);
+    if (primary) return JSON.parse(primary);
+    if (fallbackKey) {
+      const fb = localStorage.getItem(fallbackKey);
+      if (fb) return JSON.parse(fb);
+    }
+  } catch (e) {}
+  return defaultValue;
+}
+
+function formatDurationMMSS(sec: number): string {
+  const m = Math.floor(sec / 60).toString().padStart(2, '0');
+  const s = (sec % 60).toString().padStart(2, '0');
+  return `${m}:${s}`;
+}
+
 export default function App() {
   const [showSplash, setShowSplash] = useState(true);
-  const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => {
-    const saved = localStorage.getItem('whatsappau_profile');
-    return saved ? JSON.parse(saved) : null;
-  });
+  const [currentUser, setCurrentUser] = useState<UserProfile | null>(() =>
+    loadStoredJson<UserProfile | null>('wau_user_profile', 'whatsappau_profile', null)
+  );
 
   const [darkMode, setDarkMode] = useState(true);
   const [activeTab, setActiveTab] = useState<TabType>('chats');
@@ -39,27 +56,23 @@ export default function App() {
   const [connectionStatus, setConnectionStatus] = useState<'connected' | 'connecting' | 'disconnected'>('disconnected');
 
   // Zero mock data by default (100% real P2P storage)
-  const [contacts, setContacts] = useState<UserProfile[]>(() => {
-    const saved = localStorage.getItem('whatsappau_contacts');
-    return saved ? JSON.parse(saved) : [];
-  });
+  const [contacts, setContacts] = useState<UserProfile[]>(() =>
+    loadStoredJson<UserProfile[]>('whatsappau_contacts', null, [])
+  );
 
-  const [chats, setChats] = useState<Chat[]>(() => {
-    const saved = localStorage.getItem('whatsappau_chats');
-    return saved ? JSON.parse(saved) : [];
-  });
+  const [chats, setChats] = useState<Chat[]>(() =>
+    loadStoredJson<Chat[]>('wau_chat_threads', 'whatsappau_chats', [])
+  );
 
-  const [messagesMap, setMessagesMap] = useState<Record<string, Message[]>>(() => {
-    const saved = localStorage.getItem('whatsappau_messages');
-    return saved ? JSON.parse(saved) : {};
-  });
+  const [messagesMap, setMessagesMap] = useState<Record<string, Message[]>>(() =>
+    loadStoredJson<Record<string, Message[]>>('whatsappau_messages', null, {})
+  );
 
   const [statuses, setStatuses] = useState<StatusStory[]>([]);
   const [communities] = useState<CommunityGroup[]>(INITIAL_COMMUNITIES);
-  const [calls, setCalls] = useState<CallRecord[]>(() => {
-    const saved = localStorage.getItem('whatsappau_calls');
-    return saved ? JSON.parse(saved) : [];
-  });
+  const [calls, setCalls] = useState<CallRecord[]>(() =>
+    loadStoredJson<CallRecord[]>('wau_call_logs', 'whatsappau_calls', [])
+  );
 
   // Modal states
   const [showSettings, setShowSettings] = useState(false);
@@ -88,12 +101,36 @@ export default function App() {
     remoteStream: MediaStream | null;
   } | null>(null);
 
-  // Persistence
+  // Refs to keep P2P callbacks fresh without re-initializing PeerJS
+  const contactsRef = useRef(contacts);
+  const activeChatIdRef = useRef(activeChatId);
+  const currentUserRef = useRef(currentUser);
+  const callConnectedAtRef = useRef<number | null>(null);
+
   useEffect(() => {
-    localStorage.setItem('whatsappau_contacts', JSON.stringify(contacts));
+    contactsRef.current = contacts;
   }, [contacts]);
 
   useEffect(() => {
+    activeChatIdRef.current = activeChatId;
+  }, [activeChatId]);
+
+  useEffect(() => {
+    currentUserRef.current = currentUser;
+  }, [currentUser]);
+
+  // Persistence
+  useEffect(() => {
+    localStorage.setItem('whatsappau_contacts', JSON.stringify(contacts));
+    const avatarMap: Record<string, string> = {};
+    contacts.forEach((c) => {
+      if (c.avatar) avatarMap[c.id] = c.avatar;
+    });
+    localStorage.setItem('wau_contacts_avatars', JSON.stringify(avatarMap));
+  }, [contacts]);
+
+  useEffect(() => {
+    localStorage.setItem('wau_chat_threads', JSON.stringify(chats));
     localStorage.setItem('whatsappau_chats', JSON.stringify(chats));
   }, [chats]);
 
@@ -102,19 +139,33 @@ export default function App() {
   }, [messagesMap]);
 
   useEffect(() => {
+    localStorage.setItem('wau_call_logs', JSON.stringify(calls));
     localStorage.setItem('whatsappau_calls', JSON.stringify(calls));
   }, [calls]);
 
-  // Initialize PeerJS when currentUser is present
+  // Initialize PeerJS ONLY when currentUser.id changes (prevents disconnect/unavailable-id on avatar/profile edits)
+  const currentUserId = currentUser?.id;
   useEffect(() => {
-    if (!currentUser) return;
+    if (!currentUserId || !currentUserRef.current) return;
 
-    p2pManager.initialize(currentUser.id, currentUser, {
+    p2pManager.initialize(currentUserId, currentUserRef.current, {
       onMessage: (peerNrp, message) => {
         setMessagesMap((prev) => ({
           ...prev,
           [peerNrp]: [...(prev[peerNrp] || []), message],
         }));
+
+        const isViewing = activeChatIdRef.current === peerNrp;
+        const previewText =
+          message.type === 'text'
+            ? message.text
+            : message.type === 'image'
+            ? 'Foto'
+            : message.type === 'voice'
+            ? 'Pesan suara'
+            : message.type === 'document'
+            ? message.fileName || 'Dokumen'
+            : message.text;
 
         setChats((prev) => {
           const exists = prev.find((c) => c.id === peerNrp);
@@ -123,19 +174,24 @@ export default function App() {
               c.id === peerNrp
                 ? {
                     ...c,
-                    lastMessage: message.text,
+                    lastMessage: previewText,
                     lastMessageTime: message.timestamp,
-                    unreadCount: activeChatId === peerNrp ? 0 : c.unreadCount + 1,
+                    lastSenderId: peerNrp,
+                    lastMessageType: message.type,
+                    unreadCount: isViewing ? 0 : c.unreadCount + 1,
                   }
                 : c
             );
           } else {
-            const contact = contacts.find((ct) => ct.id === peerNrp) || {
+            const avatarCache = loadStoredJson<Record<string, string>>('wau_contacts_avatars', null, {});
+            const contact = contactsRef.current.find((ct) => ct.id === peerNrp) || {
               id: peerNrp,
-              name: `Prajurit (${peerNrp})`,
+              name: message.senderName || `Prajurit (${peerNrp})`,
               rank: 'Prajurit AU',
               unit: 'Satuan P2P',
-              avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
+              avatar:
+                avatarCache[peerNrp] ||
+                'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
             };
             const newChat: Chat = {
               id: peerNrp,
@@ -144,30 +200,77 @@ export default function App() {
               rank: contact.rank,
               unit: contact.unit,
               avatar: contact.avatar,
-              lastMessage: message.text,
+              lastMessage: previewText,
               lastMessageTime: message.timestamp,
-              unreadCount: activeChatId === peerNrp ? 0 : 1,
+              lastSenderId: peerNrp,
+              lastMessageType: message.type,
+              unreadCount: isViewing ? 0 : 1,
+              isOnline: true,
             };
             return [newChat, ...prev];
           }
         });
       },
+      onMessageStatus: (peerNrp, msgId, status) => {
+        setMessagesMap((prev) => {
+          const list = prev[peerNrp];
+          if (!list) return prev;
+          return {
+            ...prev,
+            [peerNrp]: list.map((m) => (m.id === msgId ? { ...m, status } : m)),
+          };
+        });
+        setChats((prev) =>
+          prev.map((c) => (c.id === peerNrp && c.lastSenderId === 'ME' ? { ...c, lastMessageStatus: status } : c))
+        );
+      },
       onContactDiscovered: (discoveredContact) => {
         setContacts((prev) => {
-          if (prev.some((c) => c.id === discoveredContact.id)) return prev;
+          const exists = prev.find((c) => c.id === discoveredContact.id);
+          if (exists) {
+            return prev.map((c) =>
+              c.id === discoveredContact.id
+                ? {
+                    ...c,
+                    name: discoveredContact.name || c.name,
+                    rank: discoveredContact.rank || c.rank,
+                    unit: discoveredContact.unit || c.unit,
+                    avatar: discoveredContact.avatar || c.avatar,
+                    isOnline: true,
+                  }
+                : c
+            );
+          }
           return [...prev, discoveredContact];
         });
+
+        setChats((prev) =>
+          prev.map((c) =>
+            c.id === discoveredContact.id
+              ? {
+                  ...c,
+                  name: discoveredContact.name || c.name,
+                  avatar: discoveredContact.avatar || c.avatar,
+                  unit: discoveredContact.unit || c.unit,
+                  isOnline: true,
+                }
+              : c
+          )
+        );
       },
       onConnectionStatus: (status) => {
         setConnectionStatus(status);
       },
-      onIncomingCall: (incomingCallConn, callerNrp, isVideo) => {
-        const contact = contacts.find((c) => c.id === callerNrp) || {
+      onIncomingCall: (_incomingCallConn, callerNrp, isVideo) => {
+        const avatarCache = loadStoredJson<Record<string, string>>('wau_contacts_avatars', null, {});
+        const contact = contactsRef.current.find((c) => c.id === callerNrp) || {
           id: callerNrp,
           name: `Prajurit (${callerNrp})`,
           rank: 'Prajurit AU',
           unit: 'Satuan P2P',
-          avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
+          avatar:
+            avatarCache[callerNrp] ||
+            'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
         };
 
         // 1. Immediately wake up Android lock screen & trigger full-screen native notification
@@ -208,7 +311,10 @@ export default function App() {
             return prev;
           });
         } else if (action === 'ANSWERED') {
-          soundManager.stopRingtone();
+          soundManager.stopAllRingtones();
+          if (!callConnectedAtRef.current) {
+            callConnectedAtRef.current = Date.now();
+          }
           setActiveCall((prev) => {
             if (prev && prev.peerNrp === peerNrp) {
               return { ...prev, callStatus: 'connected' };
@@ -216,13 +322,36 @@ export default function App() {
             return prev;
           });
         } else if (action === 'HANGUP') {
-          soundManager.stopRingtone();
+          soundManager.stopAllRingtones();
           p2pManager.cleanupCallTracks();
 
-          setIncomingCall((prev) => (prev && prev.callerNrp === peerNrp ? null : prev));
+          // If incoming call was still ringing (caller cancelled before answer), log as missed
+          setIncomingCall((prev) => {
+            if (prev && prev.callerNrp === peerNrp) {
+              const missedRecord: CallRecord = {
+                id: 'call-' + Date.now(),
+                peerId: prev.callerNrp,
+                name: prev.callerName,
+                rank: prev.callerRank,
+                avatar: prev.callerAvatar,
+                type: prev.isVideo ? 'video' : 'voice',
+                direction: 'missed',
+                status: 'missed',
+                timestamp: Date.now(),
+                durationSec: 0,
+              };
+              setCalls((old) => [missedRecord, ...old]);
+              return null;
+            }
+            return prev;
+          });
 
           setActiveCall((prev) => {
             if (prev && prev.peerNrp === peerNrp) {
+              const durationSec = callConnectedAtRef.current
+                ? Math.max(1, Math.floor((Date.now() - callConnectedAtRef.current) / 1000))
+                : 0;
+              callConnectedAtRef.current = null;
               const record: CallRecord = {
                 id: 'call-' + Date.now(),
                 peerId: prev.peerNrp,
@@ -231,7 +360,10 @@ export default function App() {
                 avatar: prev.avatar,
                 type: prev.type,
                 direction: prev.direction,
+                status: durationSec > 0 ? 'answered' : prev.direction === 'incoming' ? 'missed' : 'answered',
                 timestamp: Date.now(),
+                durationSec,
+                duration: durationSec > 0 ? formatDurationMMSS(durationSec) : undefined,
               };
               setCalls((old) => [record, ...old]);
               return null;
@@ -241,7 +373,10 @@ export default function App() {
         }
       },
       onRemoteStream: (remoteStream) => {
-        soundManager.stopRingtone();
+        soundManager.stopAllRingtones();
+        if (!callConnectedAtRef.current) {
+          callConnectedAtRef.current = Date.now();
+        }
         setActiveCall((prev) => {
           if (prev) {
             return {
@@ -256,14 +391,22 @@ export default function App() {
     });
 
     return () => {
-      soundManager.stopRingtone();
+      soundManager.stopAllRingtones();
       p2pManager.disconnect();
     };
-  }, [currentUser]);
+  }, [currentUserId]);
 
   const handleCompleteOnboarding = (profile: UserProfile) => {
     setCurrentUser(profile);
+    localStorage.setItem('wau_user_profile', JSON.stringify(profile));
     localStorage.setItem('whatsappau_profile', JSON.stringify(profile));
+  };
+
+  const handleUpdateProfile = (updated: UserProfile) => {
+    setCurrentUser(updated);
+    localStorage.setItem('wau_user_profile', JSON.stringify(updated));
+    localStorage.setItem('whatsappau_profile', JSON.stringify(updated));
+    p2pManager.updateLocalProfile(updated);
   };
 
   const handleAddContact = async (contact: UserProfile) => {
@@ -287,10 +430,28 @@ export default function App() {
         [activeChatId]: [...(prev[activeChatId] || []), sentMsg],
       }));
 
+      const previewText =
+        type === 'text'
+          ? text
+          : type === 'image'
+          ? 'Foto'
+          : type === 'voice'
+          ? 'Pesan suara'
+          : type === 'document'
+          ? extra.fileName || 'Dokumen'
+          : text;
+
       setChats((prev) =>
         prev.map((c) =>
           c.id === activeChatId
-            ? { ...c, lastMessage: type === 'text' ? text : `[${type.toUpperCase()}]`, lastMessageTime: Date.now() }
+            ? {
+                ...c,
+                lastMessage: previewText,
+                lastMessageTime: sentMsg.timestamp,
+                lastSenderId: 'ME',
+                lastMessageStatus: sentMsg.status,
+                lastMessageType: type,
+              }
             : c
         )
       );
@@ -316,6 +477,7 @@ export default function App() {
         lastMessage: 'Koneksi P2P AES-256-GCM siap.',
         lastMessageTime: Date.now(),
         unreadCount: 0,
+        isOnline: contact.isOnline,
       };
       setChats([newChat, ...chats]);
     }
@@ -347,6 +509,7 @@ export default function App() {
         video: type === 'video',
       });
 
+      callConnectedAtRef.current = null;
       const contact = contacts.find((c) => c.id === peerNrp);
       p2pManager.startCall(peerNrp, stream, type);
       soundManager.startOutgoingTone();
@@ -371,10 +534,7 @@ export default function App() {
   // Real Answer Incoming Call
   const handleAcceptIncomingCall = async () => {
     if (!incomingCall) return;
-    soundManager.stopRingtone();
-    try {
-      (window as any).AndroidBridge?.stopRingtone?.();
-    } catch (e) {}
+    soundManager.stopAllRingtones();
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -382,6 +542,7 @@ export default function App() {
         video: incomingCall.isVideo,
       });
 
+      callConnectedAtRef.current = Date.now();
       p2pManager.answerIncomingCall(stream);
       p2pManager.sendCallSignal(incomingCall.callerNrp, 'ANSWERED');
 
@@ -408,10 +569,7 @@ export default function App() {
   // Real Reject Incoming Call
   const handleRejectIncomingCall = () => {
     if (incomingCall) {
-      soundManager.stopRingtone();
-      try {
-        (window as any).AndroidBridge?.stopRingtone?.();
-      } catch (e) {}
+      soundManager.stopAllRingtones();
       p2pManager.sendCallSignal(incomingCall.callerNrp, 'HANGUP');
       p2pManager.cleanupCallTracks();
 
@@ -423,7 +581,9 @@ export default function App() {
         avatar: incomingCall.callerAvatar,
         type: incomingCall.isVideo ? 'video' : 'voice',
         direction: 'missed',
+        status: 'missed',
         timestamp: Date.now(),
+        durationSec: 0,
       };
       setCalls((prev) => [record, ...prev]);
       setIncomingCall(null);
@@ -433,11 +593,13 @@ export default function App() {
   // Real End Active Call (Two-Way Hangup)
   const handleEndActiveCall = () => {
     if (!activeCall) return;
-    soundManager.stopRingtone();
-    try {
-      (window as any).AndroidBridge?.stopRingtone?.();
-    } catch (e) {}
+    soundManager.stopAllRingtones();
     p2pManager.hangup(activeCall.peerNrp);
+
+    const durationSec = callConnectedAtRef.current
+      ? Math.max(1, Math.floor((Date.now() - callConnectedAtRef.current) / 1000))
+      : 0;
+    callConnectedAtRef.current = null;
 
     const record: CallRecord = {
       id: 'call-' + Date.now(),
@@ -447,7 +609,10 @@ export default function App() {
       avatar: activeCall.avatar,
       type: activeCall.type,
       direction: activeCall.direction,
+      status: durationSec > 0 ? 'answered' : activeCall.direction === 'incoming' ? 'missed' : 'answered',
       timestamp: Date.now(),
+      durationSec,
+      duration: durationSec > 0 ? formatDurationMMSS(durationSec) : undefined,
     };
     setCalls((prev) => [record, ...prev]);
     setActiveCall(null);
@@ -600,6 +765,7 @@ export default function App() {
               {activeTab === 'calls' && (
                 <CallsTab
                   calls={calls}
+                  contacts={contacts}
                   darkMode={darkMode}
                   onStartCall={handleStartCall}
                   onOpenNewCall={() => setShowNewChat(true)}
@@ -624,6 +790,7 @@ export default function App() {
           currentUser={currentUser}
           darkMode={darkMode}
           onToggleDarkMode={() => setDarkMode(!darkMode)}
+          onUpdateProfile={handleUpdateProfile}
           onClose={() => setShowSettings(false)}
         />
       )}
