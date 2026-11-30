@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build APK via Capacitor (Dedicated Render Signaling + Instant Wake)
+    name: Build APK via Capacitor (Direct Green PeerJS + Forced Background KeepAlive)
     runs-on: ubuntu-latest
 
     steps:
@@ -58,7 +58,7 @@ jobs:
           rm -rf android
           npx cap add android
 
-      - name: 7. Inject Google Maven Mirror (Anti-429), OkHttp3 & Kotlin Constraints
+      - name: 7. Inject Google Maven Mirror (Anti-429) & Kotlin Constraints
         run: |
           python3 - << 'EOF'
           import os
@@ -80,7 +80,6 @@ jobs:
           cat << 'EOF' >> android/app/build.gradle
 
           dependencies {
-              implementation("com.squareup.okhttp3:okhttp:4.12.0")
               constraints {
                   implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22") {
                       because("kotlin-stdlib-jdk7 is now a part of kotlin-stdlib")
@@ -154,7 +153,7 @@ jobs:
           tree.write(manifest_path, encoding='utf-8', xml_declaration=True)
           EOF
 
-      - name: 9. Write Native OkHttp KeepAliveService & MainActivity (Dedicated Render Standby + Wake)
+      - name: 9. Write Native Forced-Background KeepAliveService & MainActivity
         run: |
           PKG_DIR=$(find android/app/src/main/java -name "MainActivity.java" | xargs dirname)
           
@@ -169,15 +168,9 @@ jobs:
           import android.app.Service;
           import android.content.Context;
           import android.content.Intent;
-          import android.content.SharedPreferences;
           import android.content.pm.ServiceInfo;
-          import android.media.AudioAttributes;
           import android.media.Ringtone;
           import android.media.RingtoneManager;
-          import android.net.ConnectivityManager;
-          import android.net.Network;
-          import android.net.NetworkCapabilities;
-          import android.net.NetworkRequest;
           import android.net.Uri;
           import android.net.wifi.WifiManager;
           import android.os.Build;
@@ -186,60 +179,33 @@ jobs:
           import android.os.Looper;
           import android.os.PowerManager;
           import android.os.SystemClock;
-          import android.os.VibrationEffect;
           import android.os.Vibrator;
           import androidx.core.app.NotificationCompat;
-          import java.util.concurrent.TimeUnit;
-          import okhttp3.OkHttpClient;
-          import okhttp3.Request;
-          import okhttp3.Response;
-          import okhttp3.WebSocket;
-          import okhttp3.WebSocketListener;
-          import org.json.JSONObject;
 
           public class KeepAliveService extends Service {
-              // Ganti domain di bawah ini jika URL Render Anda berbeda
-              private static final String SERVER_HOST = "whatsappau-server.onrender.com";
-
               public static final String ACTION_APP_BACKGROUND = "id.mil.tniau.whatsappau.APP_BACKGROUND";
               public static final String ACTION_APP_FOREGROUND = "id.mil.tniau.whatsappau.APP_FOREGROUND";
               public static final String ACTION_STOP_RINGTONE = "id.mil.tniau.whatsappau.STOP_RINGTONE";
-              public static final String ACTION_REGISTER_NRP = "id.mil.tniau.whatsappau.REGISTER_NRP";
+              public static final String ACTION_PULSE_WEBVIEW = "id.mil.tniau.whatsappau.PULSE_WEBVIEW";
               private static final String CHANNEL_ID = "whatsappau_bg_silent_v3";
-              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_calls_alert_v6";
 
               private PowerManager.WakeLock cpuWakeLock;
               private WifiManager.WifiLock wifiLock;
-              private OkHttpClient okHttpClient;
-              private WebSocket standbySocket;
-              private ConnectivityManager.NetworkCallback networkCallback;
               private Ringtone serviceRingtone;
               private Vibrator serviceVibrator;
-              private boolean isAppInForeground = true;
               private boolean isForegroundStarted = false;
-              private boolean isStandbyConnected = false;
-              private boolean isConnecting = false;
-              private long lastWakeTimestamp = 0;
               private final Handler handler = new Handler(Looper.getMainLooper());
               private final Runnable stopRingtoneTimeout = this::stopServiceRingtone;
-              private final Runnable reconnectRunnable = this::connectStandbyServer;
 
-              private final Runnable pingRunnable = new Runnable() {
+              private final Runnable webViewHeartbeatRunnable = new Runnable() {
                   @Override
                   public void run() {
-                      if (standbySocket != null && isStandbyConnected) {
-                          try {
-                              boolean sent = standbySocket.send("{\"type\":\"PING\"}");
-                              if (!sent) {
-                                  scheduleReconnect(2000);
-                              }
-                          } catch (Exception e) {
-                              scheduleReconnect(2000);
-                          }
-                      } else if (!isConnecting) {
-                          scheduleReconnect(2000);
-                      }
-                      handler.postDelayed(this, 18000);
+                      try {
+                          Intent pulseBroadcast = new Intent(ACTION_PULSE_WEBVIEW);
+                          pulseBroadcast.setPackage(getPackageName());
+                          sendBroadcast(pulseBroadcast);
+                      } catch (Exception ignored) {}
+                      handler.postDelayed(this, 15000);
                   }
               };
 
@@ -248,40 +214,8 @@ jobs:
                   super.onCreate();
                   createChannels();
                   acquireLocks();
-                  okHttpClient = new OkHttpClient.Builder()
-                      .pingInterval(15, TimeUnit.SECONDS)
-                      .connectTimeout(25, TimeUnit.SECONDS)
-                      .writeTimeout(20, TimeUnit.SECONDS)
-                      .readTimeout(0, TimeUnit.MILLISECONDS)
-                      .retryOnConnectionFailure(true)
-                      .build();
-                  registerNetworkRecoveryWatcher();
-                  scheduleReconnect(1000);
-                  handler.postDelayed(pingRunnable, 18000);
+                  handler.postDelayed(webViewHeartbeatRunnable, 15000);
                   schedulePulseAlarm();
-              }
-
-              private void scheduleReconnect(long delayMs) {
-                  handler.removeCallbacks(reconnectRunnable);
-                  handler.postDelayed(reconnectRunnable, delayMs);
-              }
-
-              private void registerNetworkRecoveryWatcher() {
-                  try {
-                      ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-                      if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                          NetworkRequest req = new NetworkRequest.Builder()
-                              .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                              .build();
-                          networkCallback = new ConnectivityManager.NetworkCallback() {
-                              @Override
-                              public void onAvailable(Network network) {
-                                  scheduleReconnect(1500);
-                              }
-                          };
-                          cm.registerNetworkCallback(req, networkCallback);
-                      }
-                  } catch (Exception ignored) {}
               }
 
               private void createChannels() {
@@ -290,31 +224,13 @@ jobs:
                       if (nm != null) {
                           NotificationChannel bgChannel = new NotificationChannel(
                               CHANNEL_ID,
-                              "Status Latar Belakang WhatsappAU",
+                              "Status Standby WhatsappAU",
                               NotificationManager.IMPORTANCE_MIN
                           );
                           bgChannel.setShowBadge(false);
                           bgChannel.setSound(null, null);
                           bgChannel.enableVibration(false);
                           nm.createNotificationChannel(bgChannel);
-
-                          Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-                          AudioAttributes audioAttr = new AudioAttributes.Builder()
-                              .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                              .build();
-
-                          NotificationChannel callChannel = new NotificationChannel(
-                              CALL_CHANNEL_ID,
-                              "Panggilan Masuk WhatsappAU",
-                              NotificationManager.IMPORTANCE_HIGH
-                          );
-                          callChannel.enableVibration(true);
-                          callChannel.setVibrationPattern(new long[]{0, 1000, 600, 1000, 600});
-                          callChannel.setSound(ringtoneUri, audioAttr);
-                          callChannel.setBypassDnd(true);
-                          callChannel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
-                          nm.createNotificationChannel(callChannel);
                       }
                   }
               }
@@ -323,12 +239,12 @@ jobs:
                   try {
                       PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
                       if (pm != null && (cpuWakeLock == null || !cpuWakeLock.isHeld())) {
-                          cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WhatsappAU:NativeBgCpuLock");
+                          cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WhatsappAU:ForcedBgCpuLock");
                           cpuWakeLock.acquire();
                       }
                       WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
                       if (wm != null && (wifiLock == null || !wifiLock.isHeld())) {
-                          wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "WhatsappAU:NativeBgWifiLock");
+                          wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "WhatsappAU:ForcedBgWifiLock");
                           wifiLock.acquire();
                       }
                   } catch (Exception ignored) {}
@@ -342,108 +258,13 @@ jobs:
                           this, 2002, pulseIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                       );
                       if (am != null) {
-                          long triggerAt = SystemClock.elapsedRealtime() + 25000;
+                          long triggerAt = SystemClock.elapsedRealtime() + 20000;
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                              am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                              am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
                           } else {
                               am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
                           }
                       }
-                  } catch (Exception ignored) {}
-              }
-
-              private synchronized void connectStandbyServer() {
-                  if (isConnecting) return;
-                  SharedPreferences prefs = getSharedPreferences("WhatsappAUPrefs", Context.MODE_PRIVATE);
-                  String peerId = prefs.getString("peer_id", "");
-                  if (peerId == null || peerId.isEmpty()) return;
-
-                  String cleanNrp = peerId.replace("wau-nrp-", "").trim();
-                  if (cleanNrp.isEmpty()) return;
-
-                  closeStandbySocket();
-                  isConnecting = true;
-                  isStandbyConnected = false;
-
-                  // Jalur /standby terpisah dari /peerjs sehingga tidak pernah bentrok ID-TAKEN
-                  String wsUrl = "wss://" + SERVER_HOST + "/standby?nrp=" + cleanNrp;
-                  Request request = new Request.Builder().url(wsUrl).build();
-
-                  standbySocket = okHttpClient.newWebSocket(request, new WebSocketListener() {
-                      @Override
-                      public void onMessage(WebSocket webSocket, String text) {
-                          try {
-                              JSONObject json = new JSONObject(text);
-                              String type = json.optString("type", "");
-
-                              if ("STANDBY_READY".equals(type)) {
-                                  isConnecting = false;
-                                  isStandbyConnected = true;
-                              } else if ("INCOMING_WAKE".equals(type)) {
-                                  String fromNrp = json.optString("fromNrp", "");
-                                  String callerName = json.optString("callerName", fromNrp);
-                                  long now = SystemClock.elapsedRealtime();
-                                  if (!fromNrp.isEmpty() && (now - lastWakeTimestamp > 6000)) {
-                                      lastWakeTimestamp = now;
-                                      wakeUpDeviceForCall(fromNrp, callerName);
-                                  }
-                              }
-                          } catch (Exception ignored) {}
-                      }
-
-                      @Override
-                      public void onFailure(WebSocket webSocket, Throwable t, Response response) {
-                          isConnecting = false;
-                          isStandbyConnected = false;
-                          standbySocket = null;
-                          scheduleReconnect(3000);
-                      }
-
-                      @Override
-                      public void onClosed(WebSocket webSocket, int code, String reason) {
-                          isConnecting = false;
-                          isStandbyConnected = false;
-                          standbySocket = null;
-                          if (code != 1000) {
-                              scheduleReconnect(3000);
-                          }
-                      }
-                  });
-              }
-
-              private synchronized void closeStandbySocket() {
-                  handler.removeCallbacks(reconnectRunnable);
-                  isConnecting = false;
-                  isStandbyConnected = false;
-                  if (standbySocket != null) {
-                      try {
-                          standbySocket.close(1000, "Reset Standby Socket");
-                      } catch (Exception ignored) {}
-                      standbySocket = null;
-                  }
-              }
-
-              private void startServiceRingtone() {
-                  try {
-                      stopServiceRingtone();
-                      Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-                      serviceRingtone = RingtoneManager.getRingtone(this, ringtoneUri);
-                      if (serviceRingtone != null) {
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                              serviceRingtone.setLooping(true);
-                          }
-                          serviceRingtone.play();
-                      }
-                      serviceVibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
-                      if (serviceVibrator != null) {
-                          long[] pattern = new long[]{0, 1000, 600, 1000, 600};
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                              serviceVibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
-                          } else {
-                              serviceVibrator.vibrate(pattern, 0);
-                          }
-                      }
-                      handler.postDelayed(stopRingtoneTimeout, 35000);
                   } catch (Exception ignored) {}
               }
 
@@ -465,70 +286,19 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
-              private void wakeUpDeviceForCall(String callerNrp, String callerName) {
-                  handler.post(() -> {
-                      try {
-                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-                          if (pm != null) {
-                              PowerManager.WakeLock wl = pm.newWakeLock(
-                                  PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
-                                  "WhatsappAU:NativeIncomingCallWakeLock"
-                              );
-                              wl.acquire(30000);
-                          }
-
-                          if (!isAppInForeground) {
-                              startServiceRingtone();
-                          }
-
-                          Intent launchIntent = new Intent(this, MainActivity.class);
-                          launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
-                          launchIntent.putExtra("native_wake_call", true);
-                          launchIntent.putExtra("caller_nrp", callerNrp);
-
-                          PendingIntent fullScreenPi = PendingIntent.getActivity(
-                              this, 0, launchIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-                          );
-
-                          NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CALL_CHANNEL_ID)
-                              .setSmallIcon(android.R.drawable.sym_call_incoming)
-                              .setContentTitle("Panggilan Masuk WhatsappAU")
-                              .setContentText(callerName + " (NRP " + callerNrp + ")")
-                              .setPriority(NotificationCompat.PRIORITY_MAX)
-                              .setCategory(NotificationCompat.CATEGORY_CALL)
-                              .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                              .setContentIntent(fullScreenPi)
-                              .setFullScreenIntent(fullScreenPi, true)
-                              .setOngoing(true)
-                              .setAutoCancel(true);
-
-                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                          if (nm != null) nm.notify(999, builder.build());
-
-                          try {
-                              startActivity(launchIntent);
-                          } catch (Exception ignored) {}
-                      } catch (Exception ignored) {}
-                  });
-              }
-
               @Override
               public int onStartCommand(Intent intent, int flags, int startId) {
                   acquireLocks();
                   schedulePulseAlarm();
 
-                  if (intent != null && intent.getAction() != null) {
-                      if (ACTION_APP_BACKGROUND.equals(intent.getAction())) {
-                          isAppInForeground = false;
-                          if (!isStandbyConnected) scheduleReconnect(500);
-                      } else if (ACTION_APP_FOREGROUND.equals(intent.getAction())) {
-                          isAppInForeground = true;
-                          if (!isStandbyConnected) scheduleReconnect(500);
-                      } else if (ACTION_REGISTER_NRP.equals(intent.getAction())) {
-                          scheduleReconnect(300);
-                      } else if (ACTION_STOP_RINGTONE.equals(intent.getAction())) {
-                          stopServiceRingtone();
-                      }
+                  try {
+                      Intent pulseBroadcast = new Intent(ACTION_PULSE_WEBVIEW);
+                      pulseBroadcast.setPackage(getPackageName());
+                      sendBroadcast(pulseBroadcast);
+                  } catch (Exception ignored) {}
+
+                  if (intent != null && ACTION_STOP_RINGTONE.equals(intent.getAction())) {
+                      stopServiceRingtone();
                   }
 
                   if (!isForegroundStarted) {
@@ -540,7 +310,7 @@ jobs:
 
                           Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
                               .setContentTitle("WhatsappAU")
-                              .setContentText("Terhubung ke server panggilan")
+                              .setContentText("Standby aktif di latar belakang")
                               .setSmallIcon(android.R.drawable.stat_notify_sync)
                               .setContentIntent(pendingIntent)
                               .setOnlyAlertOnce(true)
@@ -562,9 +332,15 @@ jobs:
 
               @Override
               public void onTaskRemoved(Intent rootIntent) {
-                  isAppInForeground = false;
-                  scheduleReconnect(1000);
                   schedulePulseAlarm();
+                  Intent restartServiceIntent = new Intent(getApplicationContext(), KeepAliveService.class);
+                  PendingIntent restartPendingIntent = PendingIntent.getService(
+                      getApplicationContext(), 2005, restartServiceIntent, PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE
+                  );
+                  AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                  if (am != null) {
+                      am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 1000, restartPendingIntent);
+                  }
                   super.onTaskRemoved(rootIntent);
               }
 
@@ -572,14 +348,7 @@ jobs:
               public void onDestroy() {
                   isForegroundStarted = false;
                   stopServiceRingtone();
-                  handler.removeCallbacks(pingRunnable);
-                  try {
-                      ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-                      if (cm != null && networkCallback != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                          cm.unregisterNetworkCallback(networkCallback);
-                      }
-                  } catch (Exception ignored) {}
-                  closeStandbySocket();
+                  handler.removeCallbacks(webViewHeartbeatRunnable);
                   try {
                       if (cpuWakeLock != null && cpuWakeLock.isHeld()) cpuWakeLock.release();
                       if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
@@ -602,8 +371,10 @@ jobs:
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
           import android.app.PendingIntent;
+          import android.content.BroadcastReceiver;
           import android.content.Context;
           import android.content.Intent;
+          import android.content.IntentFilter;
           import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
           import android.graphics.Bitmap;
@@ -651,6 +422,22 @@ jobs:
               private final Handler ringtoneTimeoutHandler = new Handler(Looper.getMainLooper());
               private final Runnable stopRingtoneRunnable = this::stopNativeRingtoneInternal;
 
+              private final BroadcastReceiver pulseReceiver = new BroadcastReceiver() {
+                  @Override
+                  public void onReceive(Context context, Intent intent) {
+                      try {
+                          if (getBridge() != null && getBridge().getWebView() != null) {
+                              WebView wv = getBridge().getWebView();
+                              wv.resumeTimers();
+                              wv.onResume();
+                              wv.evaluateJavascript(
+                                  "window.dispatchEvent(new CustomEvent('native-keepalive-pulse'));", null
+                              );
+                          }
+                      } catch (Exception ignored) {}
+                  }
+              };
+
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
@@ -659,6 +446,16 @@ jobs:
                   enableLockscreenDisplay();
                   createNotificationChannel();
                   requestRuntimePermissions();
+                  requestIgnoreBatteryOptimization();
+
+                  try {
+                      IntentFilter filter = new IntentFilter(KeepAliveService.ACTION_PULSE_WEBVIEW);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                          registerReceiver(pulseReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+                      } else {
+                          registerReceiver(pulseReceiver, filter);
+                      }
+                  } catch (Exception ignored) {}
 
                   try {
                       if (getBridge() != null && getBridge().getWebView() != null) {
@@ -670,8 +467,19 @@ jobs:
                           webView.addJavascriptInterface(new AndroidBridge(this), "AndroidBridge");
                       }
                   } catch (Exception ignored) {}
+              }
 
-                  handleWakeIntent(getIntent());
+              private void requestIgnoreBatteryOptimization() {
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                          if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                              Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                              intent.setData(Uri.parse("package:" + getPackageName()));
+                              startActivity(intent);
+                          }
+                      }
+                  } catch (Exception ignored) {}
               }
 
               @Override
@@ -705,67 +513,38 @@ jobs:
               }
 
               @Override
-              protected void onNewIntent(Intent intent) {
-                  super.onNewIntent(intent);
-                  setIntent(intent);
-                  notifyServiceState(KeepAliveService.ACTION_APP_FOREGROUND);
-                  handleWakeIntent(intent);
-              }
-
-              private void handleWakeIntent(Intent intent) {
-                  if (intent != null && intent.getBooleanExtra("native_wake_call", false)) {
-                      intent.removeExtra("native_wake_call");
-                      new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                          try {
-                              if (getBridge() != null && getBridge().getWebView() != null) {
-                                  getBridge().getWebView().evaluateJavascript(
-                                      "window.dispatchEvent(new CustomEvent('native-wake-reconnect'));", null
-                                  );
-                              }
-                          } catch (Exception ignored) {}
-                      }, 1000);
-                  }
-              }
-
-              @Override
               public void onResume() {
                   super.onResume();
                   notifyServiceState(KeepAliveService.ACTION_APP_FOREGROUND);
-                  syncPeerIdFromWebStorage();
+                  try {
+                      if (getBridge() != null && getBridge().getWebView() != null) {
+                          getBridge().getWebView().resumeTimers();
+                          getBridge().getWebView().onResume();
+                      }
+                  } catch (Exception ignored) {}
               }
 
               @Override
               public void onPause() {
                   super.onPause();
-                  syncPeerIdFromWebStorage();
                   notifyServiceState(KeepAliveService.ACTION_APP_BACKGROUND);
+                  // Paksa WebView tetap menjalankan timer JS dan WebSocket saat layar mati / minimize
+                  try {
+                      if (getBridge() != null && getBridge().getWebView() != null) {
+                          getBridge().getWebView().onResume();
+                          getBridge().getWebView().resumeTimers();
+                      }
+                  } catch (Exception ignored) {}
               }
 
               @Override
               public void onDestroy() {
+                  try {
+                      unregisterReceiver(pulseReceiver);
+                  } catch (Exception ignored) {}
                   stopNativeRingtoneInternal();
                   notifyServiceState(KeepAliveService.ACTION_APP_BACKGROUND);
                   super.onDestroy();
-              }
-
-              private void syncPeerIdFromWebStorage() {
-                  try {
-                      if (getBridge() != null && getBridge().getWebView() != null) {
-                          getBridge().getWebView().evaluateJavascript(
-                              "(function(){ try { for(var i=0;i<localStorage.length;i++){ var v=localStorage.getItem(localStorage.key(i)); if(v && v.indexOf('wau-nrp-')!==-1){ var m=v.match(/wau-nrp-[0-9]{6}/); if(m) return m[0]; } } } catch(e){} return ''; })()",
-                              value -> {
-                                  if (value != null) {
-                                      String clean = value.replace("\"", "").trim();
-                                      if (clean.startsWith("wau-nrp-")) {
-                                          SharedPreferences prefs = getSharedPreferences("WhatsappAUPrefs", Context.MODE_PRIVATE);
-                                          prefs.edit().putString("peer_id", clean).apply();
-                                          notifyServiceState(KeepAliveService.ACTION_REGISTER_NRP);
-                                      }
-                                  }
-                              }
-                          );
-                      }
-                  } catch (Exception ignored) {}
               }
 
               private void notifyServiceState(String action) {
@@ -866,7 +645,6 @@ jobs:
                           ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 101);
                       }
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
-                          Toast.makeText(this, "Aktifkan izin 'Tampilkan di atas aplikasi lain' untuk WhatsappAU", Toast.LENGTH_LONG).show();
                           Intent overlayIntent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
                           startActivity(overlayIntent);
                       }
@@ -930,7 +708,6 @@ jobs:
                       if (peerId != null && !peerId.isEmpty()) {
                           SharedPreferences prefs = getSharedPreferences("WhatsappAUPrefs", Context.MODE_PRIVATE);
                           prefs.edit().putString("peer_id", peerId).apply();
-                          notifyServiceState(KeepAliveService.ACTION_REGISTER_NRP);
                       }
                   }
 
@@ -1040,5 +817,5 @@ jobs:
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: WhatsappAU Build #${{ github.run_number }}
-          body: "Build APK otomatis WhatsappAU (Dedicated Render Signaling + Instant Wake)."
+          body: "Build APK otomatis WhatsappAU (Direct Green PeerJS + Forced Background KeepAlive)."
           files: WhatsappAU-v${{ github.run_number }}.apk
