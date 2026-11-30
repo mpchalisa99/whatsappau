@@ -302,6 +302,31 @@ export default function App() {
           isVideo,
         });
       },
+      onFcmIncomingWake: (callerNrp, callerName, isVideo) => {
+        const avatarCache = loadStoredJson<Record<string, string>>('wau_contacts_avatars', null, {});
+        const contact = contactsRef.current.find((c) => c.id === callerNrp);
+        const resolvedName = contact?.name || callerName || `Prajurit (${callerNrp})`;
+        const resolvedRank = contact?.rank || 'Prajurit AU';
+        const resolvedAvatar =
+          contact?.avatar ||
+          avatarCache[callerNrp] ||
+          'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80';
+
+        try {
+          (window as any).AndroidBridge?.onIncomingCall?.(resolvedName, callerNrp);
+        } catch (err) {}
+
+        soundManager.startIncomingRingtone();
+        setIncomingCall((prev) =>
+          prev || {
+            callerNrp,
+            callerName: resolvedName,
+            callerRank: resolvedRank,
+            callerAvatar: resolvedAvatar,
+            isVideo,
+          }
+        );
+      },
       onCallSignal: (peerNrp, action) => {
         if (action === 'RINGING') {
           setActiveCall((prev) => {
@@ -400,6 +425,7 @@ export default function App() {
     setCurrentUser(profile);
     localStorage.setItem('wau_user_profile', JSON.stringify(profile));
     localStorage.setItem('whatsappau_profile', JSON.stringify(profile));
+    void p2pManager.registerFcmToken(undefined, profile.id);
   };
 
   const handleUpdateProfile = (updated: UserProfile) => {

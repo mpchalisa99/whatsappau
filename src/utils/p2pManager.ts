@@ -15,6 +15,9 @@ export const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
+export const FCM_APPS_SCRIPT_URL =
+  'https://script.google.com/macros/s/AKfycbwBHp8hj6wsMyY_g4Bk7WdT-py7RuygQRb165J6fODN3ORYhaiIsR4WO_-tGe8fVn_X/exec';
+
 const RECONNECT_DELAY_MS = 1500;
 
 export { normalizeNrp };
@@ -41,6 +44,8 @@ export class P2PManager {
 
   public activeCall: MediaConnection | null = null;
   public localStream: MediaStream | null = null;
+  private pendingAnswerStream: MediaStream | null = null;
+  private cachedFcmToken: string = '';
   private isCallConnected: boolean = false;
   private callRetryTimers: any[] = [];
 
@@ -56,6 +61,7 @@ export class P2PManager {
   private onContactDiscoveredCallback?: (profile: UserProfile) => void;
   private onConnectionStatusCallback?: (status: 'connected' | 'connecting' | 'disconnected') => void;
   private onIncomingCallCallback?: (call: MediaConnection, callerNrp: string, isVideo: boolean) => void;
+  private onFcmIncomingWakeCallback?: (callerNrp: string, callerName: string, isVideo: boolean) => void;
   private onCallSignalCallback?: (peerNrp: string, action: CallAction) => void;
   private onRemoteStreamCallback?: (remoteStream: MediaStream) => void;
 
@@ -112,6 +118,42 @@ export class P2PManager {
           this.bgAudioCtx.resume().catch(() => {});
         }
         this.ensureConnected();
+      });
+
+      window.addEventListener('native-fcm-token', (e: any) => {
+        const rawToken = typeof e?.detail === 'string' ? e.detail : e?.detail?.token;
+        if (rawToken && typeof rawToken === 'string' && rawToken.trim()) {
+          const token = rawToken.trim();
+          this.cachedFcmToken = token;
+          try {
+            localStorage.setItem('wau_fcm_token', token);
+          } catch (err) {}
+          if (this.myNrp) {
+            void this.registerFcmToken(token);
+          }
+        }
+      });
+
+      window.addEventListener('native-fcm-incoming-call', (e: any) => {
+        let detail = e?.detail;
+        if (typeof detail === 'string') {
+          try {
+            detail = JSON.parse(detail);
+          } catch (err) {}
+        }
+        const callerNrp = normalizeNrp(detail?.callerNrp || detail?.fromNrp || '');
+        const callerName = detail?.callerName || detail?.name || (callerNrp ? `Prajurit (${callerNrp})` : 'Panggilan Masuk');
+        const isVideo = detail?.callType === 'video' || detail?.isVideo === true;
+
+        console.log('native-fcm-incoming-call received:', { callerNrp, callerName, isVideo });
+        if (this.bgAudioCtx && this.bgAudioCtx.state === 'suspended') {
+          this.bgAudioCtx.resume().catch(() => {});
+        }
+        this.ensureConnected();
+
+        if (callerNrp && !this.activeCall && !this.pendingAnswerStream) {
+          this.onFcmIncomingWakeCallback?.(callerNrp, callerName, isVideo);
+        }
       });
     }
   }
@@ -296,6 +338,66 @@ export class P2PManager {
     this.destroyAndScheduleReconnect(RECONNECT_DELAY_MS);
   }
 
+  public async registerFcmToken(tokenOverride?: string, nrpOverride?: string): Promise<void> {
+    const cleanNrp = normalizeNrp(nrpOverride || this.myNrp);
+    if (!cleanNrp) return;
+
+    let bridgeToken = '';
+    try {
+      bridgeToken = (window as any).AndroidBridge?.getFcmToken?.() || '';
+    } catch (e) {}
+
+    let storedToken = '';
+    try {
+      storedToken = localStorage.getItem('wau_fcm_token') || '';
+    } catch (e) {}
+
+    const token = (tokenOverride || bridgeToken || this.cachedFcmToken || storedToken || '').trim();
+    if (!token) return;
+
+    this.cachedFcmToken = token;
+    try {
+      localStorage.setItem('wau_fcm_token', token);
+    } catch (e) {}
+
+    try {
+      await fetch(FCM_APPS_SCRIPT_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: 'register',
+          nrp: cleanNrp,
+          token,
+        }),
+      });
+      console.log('FCM token registered to Apps Script for NRP:', cleanNrp);
+    } catch (err) {
+      console.warn('Failed registering FCM token to Apps Script:', err);
+    }
+  }
+
+  public async sendFcmRingSignal(targetNrp: string, callType: 'voice' | 'video'): Promise<void> {
+    const cleanTarget = normalizeNrp(targetNrp);
+    if (!cleanTarget || !this.myNrp) return;
+
+    try {
+      await fetch(FCM_APPS_SCRIPT_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: 'ring',
+          targetNrp: cleanTarget,
+          callerName: this.myProfile?.name || this.myNrp,
+          callerNrp: this.myNrp,
+          callType,
+        }),
+      });
+      console.log('FCM ring signal dispatched via Apps Script to NRP:', cleanTarget);
+    } catch (err) {
+      console.warn('Failed sending FCM ring signal:', err);
+    }
+  }
+
   async initialize(
     nrp: string,
     profile: UserProfile,
@@ -305,6 +407,7 @@ export class P2PManager {
       onContactDiscovered: (profile: UserProfile) => void;
       onConnectionStatus: (status: 'connected' | 'connecting' | 'disconnected') => void;
       onIncomingCall: (call: MediaConnection, callerNrp: string, isVideo: boolean) => void;
+      onFcmIncomingWake?: (callerNrp: string, callerName: string, isVideo: boolean) => void;
       onCallSignal: (peerNrp: string, action: CallAction) => void;
       onRemoteStream: (remoteStream: MediaStream) => void;
     }
@@ -316,10 +419,13 @@ export class P2PManager {
     this.onContactDiscoveredCallback = callbacks.onContactDiscovered;
     this.onConnectionStatusCallback = callbacks.onConnectionStatus;
     this.onIncomingCallCallback = callbacks.onIncomingCall;
+    this.onFcmIncomingWakeCallback = callbacks.onFcmIncomingWake;
     this.onCallSignalCallback = callbacks.onCallSignal;
     this.onRemoteStreamCallback = callbacks.onRemoteStream;
 
     this.connectPeer();
+    void this.registerFcmToken();
+    setTimeout(() => void this.registerFcmToken(), 2500);
 
     // Send lightweight HEARTBEAT every 10s to defeat 30s cellular/WiFi NAT timeout
     if (this.heartbeatInterval) {
@@ -422,7 +528,7 @@ export class P2PManager {
       const isVideo = incomingCall.metadata?.type === 'video';
       const callerName = incomingCall.metadata?.callerName || `Prajurit (${callerNrp})`;
 
-      // Wake Android screen & play system ringtone IMMEDIATELY before answering media stream
+      // Wake Android screen & play system ringtone IMMEDIATELY on first line before processing stream
       try {
         (window as any).AndroidBridge?.onIncomingCall?.(callerName, callerNrp);
       } catch (err) {
@@ -451,6 +557,19 @@ export class P2PManager {
           this.onCallSignalCallback(callerNrp, 'HANGUP');
         }
       });
+
+      if (this.pendingAnswerStream) {
+        const streamToAnswer = this.pendingAnswerStream;
+        this.pendingAnswerStream = null;
+        this.isCallConnected = true;
+        soundManager.stopAllRingtones();
+        try {
+          (window as any).AndroidBridge?.stopRingtone?.();
+        } catch (e) {}
+        incomingCall.answer(streamToAnswer);
+        void this.sendCallSignal(callerNrp, 'ANSWERED');
+        return;
+      }
 
       if (this.onIncomingCallCallback) {
         this.onIncomingCallCallback(incomingCall, callerNrp, isVideo);
@@ -889,18 +1008,23 @@ export class P2PManager {
     this.isCallConnected = false;
     this.clearCallRetryTimers();
 
+    // Send FCM Push-to-Wake ring signal BEFORE starting PeerJS call
+    void this.sendFcmRingSignal(cleanNrp, type);
+
     const initialCall = this.placePeerCall(cleanNrp, stream, type);
 
-    // Retry peer.call automatically after 2.5s if receiver was handing off socket from background service
-    const retryTimer = setTimeout(() => {
-      this.callRetryTimers = this.callRetryTimers.filter((t) => t !== retryTimer);
-      if (this.isCallConnected || this.localStream !== stream) return;
-      const peer = this.peerRef.current;
-      if (!peer || peer.destroyed || peer.disconnected) return;
-      console.log(`Retrying peer.call to ${cleanNrp} after 2500ms...`);
-      this.placePeerCall(cleanNrp, stream, type);
-    }, 2500);
-    this.callRetryTimers.push(retryTimer);
+    // Retry peer.call automatically 2 times at 2.5s intervals (2500ms & 5000ms) while target wakes from FCM
+    [2500, 5000].forEach((delay) => {
+      const timer = setTimeout(() => {
+        this.callRetryTimers = this.callRetryTimers.filter((t) => t !== timer);
+        if (this.isCallConnected || this.localStream !== stream) return;
+        const peer = this.peerRef.current;
+        if (!peer || peer.destroyed || peer.disconnected) return;
+        console.log(`Retrying peer.call to ${cleanNrp} after ${delay}ms (FCM wake retry)...`);
+        this.placePeerCall(cleanNrp, stream, type);
+      }, delay);
+      this.callRetryTimers.push(timer);
+    });
 
     return initialCall;
   }
@@ -914,7 +1038,11 @@ export class P2PManager {
       (window as any).AndroidBridge?.stopRingtone?.();
     } catch (e) {}
     if (this.activeCall) {
+      this.pendingAnswerStream = null;
       this.activeCall.answer(stream);
+    } else {
+      // If user answered right after native-fcm-incoming-call before peer.call retry arrived
+      this.pendingAnswerStream = stream;
     }
   }
 
@@ -927,6 +1055,7 @@ export class P2PManager {
   cleanupCallTracks() {
     this.clearCallRetryTimers();
     this.isCallConnected = false;
+    this.pendingAnswerStream = null;
     if (this.localStream) {
       this.localStream.getTracks().forEach((track) => track.stop());
       this.localStream = null;
