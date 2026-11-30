@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build APK via Capacitor (Weak-Signal Resilient Socket + Native Photo Picker)
+    name: Build APK via Capacitor (24/7 Anti-Sleep Call Service + Anti-ID-TAKEN)
     runs-on: ubuntu-latest
 
     steps:
@@ -122,7 +122,8 @@ jobs:
               "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
               "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
               "android.permission.SCHEDULE_EXACT_ALARM",
-              "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
+              "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+              "android.permission.RECEIVE_BOOT_COMPLETED"
           ]
 
           existing_perms = {el.get(ns + 'name') for el in root.findall('uses-permission')}
@@ -153,7 +154,7 @@ jobs:
           tree.write(manifest_path, encoding='utf-8', xml_declaration=True)
           EOF
 
-      - name: 9. Write Native OkHttp KeepAliveService & MainActivity (Weak-Signal Tolerant + Gallery Picker)
+      - name: 9. Write Native OkHttp KeepAliveService & MainActivity (Anti-ID-TAKEN + Direct Service Ringtone + Gallery Picker)
         run: |
           PKG_DIR=$(find android/app/src/main/java -name "MainActivity.java" | xargs dirname)
           
@@ -170,10 +171,14 @@ jobs:
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.content.pm.ServiceInfo;
+          import android.media.AudioAttributes;
+          import android.media.Ringtone;
+          import android.media.RingtoneManager;
           import android.net.ConnectivityManager;
           import android.net.Network;
           import android.net.NetworkCapabilities;
           import android.net.NetworkRequest;
+          import android.net.Uri;
           import android.net.wifi.WifiManager;
           import android.os.Build;
           import android.os.Handler;
@@ -181,6 +186,8 @@ jobs:
           import android.os.Looper;
           import android.os.PowerManager;
           import android.os.SystemClock;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
           import androidx.core.app.NotificationCompat;
           import java.util.UUID;
           import java.util.concurrent.TimeUnit;
@@ -194,24 +201,29 @@ jobs:
           public class KeepAliveService extends Service {
               public static final String ACTION_APP_BACKGROUND = "id.mil.tniau.whatsappau.APP_BACKGROUND";
               public static final String ACTION_APP_FOREGROUND = "id.mil.tniau.whatsappau.APP_FOREGROUND";
+              public static final String ACTION_STOP_RINGTONE = "id.mil.tniau.whatsappau.STOP_RINGTONE";
               private static final String CHANNEL_ID = "whatsappau_bg_silent_v3";
-              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_calls_silent_v5";
+              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_calls_alert_v6";
 
               private PowerManager.WakeLock cpuWakeLock;
               private WifiManager.WifiLock wifiLock;
               private OkHttpClient okHttpClient;
               private WebSocket nativeSocket;
               private ConnectivityManager.NetworkCallback networkCallback;
+              private Ringtone serviceRingtone;
+              private Vibrator serviceVibrator;
               private boolean isAppInForeground = true;
               private boolean isForegroundStarted = false;
+              private boolean isSocketRegistered = false;
               private long lastWakeTimestamp = 0;
               private final Handler handler = new Handler(Looper.getMainLooper());
+              private final Runnable stopRingtoneTimeout = this::stopServiceRingtone;
 
               private final Runnable heartbeatRunnable = new Runnable() {
                   @Override
                   public void run() {
                       if (!isAppInForeground) {
-                          if (nativeSocket != null) {
+                          if (nativeSocket != null && isSocketRegistered) {
                               try {
                                   boolean sent = nativeSocket.send("{\"type\":\"HEARTBEAT\"}");
                                   if (!sent) {
@@ -256,7 +268,6 @@ jobs:
                               @Override
                               public void onAvailable(Network network) {
                                   if (!isAppInForeground) {
-                                      handler.removeCallbacks(KeepAliveService.this::connectNativePeerSocket);
                                       handler.postDelayed(KeepAliveService.this::connectNativePeerSocket, 1000);
                                   }
                               }
@@ -280,13 +291,21 @@ jobs:
                           bgChannel.enableVibration(false);
                           nm.createNotificationChannel(bgChannel);
 
+                          Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                          AudioAttributes audioAttr = new AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                              .build();
+
                           NotificationChannel callChannel = new NotificationChannel(
                               CALL_CHANNEL_ID,
                               "Panggilan Masuk WhatsappAU",
                               NotificationManager.IMPORTANCE_HIGH
                           );
                           callChannel.enableVibration(true);
-                          callChannel.setSound(null, null);
+                          callChannel.setVibrationPattern(new long[]{0, 1000, 600, 1000, 600});
+                          callChannel.setSound(ringtoneUri, audioAttr);
+                          callChannel.setBypassDnd(true);
                           callChannel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
                           nm.createNotificationChannel(callChannel);
                       }
@@ -333,6 +352,7 @@ jobs:
                   if (peerId == null || peerId.isEmpty()) return;
 
                   closeNativeSocket();
+                  isSocketRegistered = false;
                   String token = UUID.randomUUID().toString().replace("-", "").substring(0, 11);
                   String wsUrl = "wss://0.peerjs.com/peerjs?key=peerjs&id=" + peerId + "&token=" + token;
 
@@ -344,10 +364,20 @@ jobs:
                               JSONObject json = new JSONObject(text);
                               String type = json.optString("type", "");
                               String src = json.optString("src", "");
-                              if ("OFFER".equals(type) && !src.isEmpty() && !src.equals(peerId)) {
+
+                              if ("OPEN".equals(type)) {
+                                  isSocketRegistered = true;
+                              } else if ("ID-TAKEN".equals(type) || "ERROR".equals(type)) {
+                                  isSocketRegistered = false;
+                                  closeNativeSocket();
+                                  if (!isAppInForeground) {
+                                      handler.postDelayed(KeepAliveService.this::connectNativePeerSocket, 2000);
+                                  }
+                              } else if ("OFFER".equals(type) && !src.isEmpty() && !src.equals(peerId)) {
                                   long now = SystemClock.elapsedRealtime();
                                   if (now - lastWakeTimestamp > 6000) {
                                       lastWakeTimestamp = now;
+                                      isSocketRegistered = false;
                                       closeNativeSocket();
                                       wakeUpDeviceForCall(src);
                                   }
@@ -357,6 +387,7 @@ jobs:
 
                       @Override
                       public void onFailure(WebSocket webSocket, Throwable t, Response response) {
+                          isSocketRegistered = false;
                           nativeSocket = null;
                           if (!isAppInForeground) {
                               handler.postDelayed(KeepAliveService.this::connectNativePeerSocket, 2500);
@@ -365,6 +396,7 @@ jobs:
 
                       @Override
                       public void onClosed(WebSocket webSocket, int code, String reason) {
+                          isSocketRegistered = false;
                           nativeSocket = null;
                           if (!isAppInForeground) {
                               handler.postDelayed(KeepAliveService.this::connectNativePeerSocket, 2500);
@@ -374,12 +406,55 @@ jobs:
               }
 
               private synchronized void closeNativeSocket() {
+                  isSocketRegistered = false;
                   if (nativeSocket != null) {
                       try {
                           nativeSocket.close(1000, "Handoff to WebView");
                       } catch (Exception ignored) {}
                       nativeSocket = null;
                   }
+              }
+
+              private void startServiceRingtone() {
+                  try {
+                      stopServiceRingtone();
+                      Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                      serviceRingtone = RingtoneManager.getRingtone(this, ringtoneUri);
+                      if (serviceRingtone != null) {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                              serviceRingtone.setLooping(true);
+                          }
+                          serviceRingtone.play();
+                      }
+                      serviceVibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                      if (serviceVibrator != null) {
+                          long[] pattern = new long[]{0, 1000, 600, 1000, 600};
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              serviceVibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
+                          } else {
+                              serviceVibrator.vibrate(pattern, 0);
+                          }
+                      }
+                      handler.postDelayed(stopRingtoneTimeout, 35000);
+                  } catch (Exception ignored) {}
+              }
+
+              public void stopServiceRingtone() {
+                  try {
+                      handler.removeCallbacks(stopRingtoneTimeout);
+                      if (serviceRingtone != null) {
+                          if (serviceRingtone.isPlaying()) {
+                              serviceRingtone.stop();
+                          }
+                          serviceRingtone = null;
+                      }
+                      if (serviceVibrator != null) {
+                          serviceVibrator.cancel();
+                          serviceVibrator = null;
+                      }
+                      NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm != null) nm.cancel(999);
+                  } catch (Exception ignored) {}
               }
 
               private void wakeUpDeviceForCall(String callerPeerId) {
@@ -394,12 +469,13 @@ jobs:
                               wl.acquire(30000);
                           }
 
+                          startServiceRingtone();
+
                           String cleanNrp = callerPeerId.replace("wau-nrp-", "");
                           Intent launchIntent = new Intent(this, MainActivity.class);
                           launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
                           launchIntent.putExtra("native_wake_call", true);
                           launchIntent.putExtra("caller_nrp", cleanNrp);
-                          startActivity(launchIntent);
 
                           PendingIntent fullScreenPi = PendingIntent.getActivity(
                               this, 0, launchIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
@@ -408,15 +484,21 @@ jobs:
                           NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CALL_CHANNEL_ID)
                               .setSmallIcon(android.R.drawable.sym_call_incoming)
                               .setContentTitle("Panggilan Masuk WhatsappAU")
-                              .setContentText("Sinyal masuk dari NRP " + cleanNrp)
+                              .setContentText("Ketuk untuk menjawab panggilan dari NRP " + cleanNrp)
                               .setPriority(NotificationCompat.PRIORITY_MAX)
                               .setCategory(NotificationCompat.CATEGORY_CALL)
                               .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                              .setContentIntent(fullScreenPi)
                               .setFullScreenIntent(fullScreenPi, true)
+                              .setOngoing(true)
                               .setAutoCancel(true);
 
                           NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                           if (nm != null) nm.notify(999, builder.build());
+
+                          try {
+                              startActivity(launchIntent);
+                          } catch (Exception ignored) {}
                       } catch (Exception ignored) {}
                   });
               }
@@ -429,10 +511,12 @@ jobs:
                   if (intent != null && intent.getAction() != null) {
                       if (ACTION_APP_BACKGROUND.equals(intent.getAction())) {
                           isAppInForeground = false;
-                          handler.postDelayed(this::connectNativePeerSocket, 1200);
+                          handler.postDelayed(this::connectNativePeerSocket, 1800);
                       } else if (ACTION_APP_FOREGROUND.equals(intent.getAction())) {
                           isAppInForeground = true;
                           closeNativeSocket();
+                      } else if (ACTION_STOP_RINGTONE.equals(intent.getAction())) {
+                          stopServiceRingtone();
                       }
                   }
 
@@ -476,6 +560,7 @@ jobs:
               @Override
               public void onDestroy() {
                   isForegroundStarted = false;
+                  stopServiceRingtone();
                   handler.removeCallbacks(heartbeatRunnable);
                   try {
                       ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -513,6 +598,7 @@ jobs:
           import android.graphics.Bitmap;
           import android.graphics.BitmapFactory;
           import android.graphics.Color;
+          import android.media.AudioAttributes;
           import android.media.Ringtone;
           import android.media.RingtoneManager;
           import android.net.Uri;
@@ -548,7 +634,7 @@ jobs:
           import java.util.List;
 
           public class MainActivity extends BridgeActivity {
-              private static final String CHANNEL_ID = "whatsappau_incoming_calls_silent_v5";
+              private static final String CHANNEL_ID = "whatsappau_incoming_calls_alert_v6";
               private static final int PICK_PROFILE_IMAGE_REQ = 4041;
               private Ringtone activeRingtone;
               private final Handler ringtoneTimeoutHandler = new Handler(Looper.getMainLooper());
@@ -618,7 +704,6 @@ jobs:
               private void handleWakeIntent(Intent intent) {
                   if (intent != null && intent.getBooleanExtra("native_wake_call", false)) {
                       intent.removeExtra("native_wake_call");
-                      startRingtoneLoop();
                       new Handler(Looper.getMainLooper()).postDelayed(() -> {
                           try {
                               if (getBridge() != null && getBridge().getWebView() != null) {
@@ -627,7 +712,7 @@ jobs:
                                   );
                               }
                           } catch (Exception ignored) {}
-                      }, 800);
+                      }, 700);
                   }
               }
 
@@ -707,6 +792,7 @@ jobs:
                           }
                           activeRingtone = null;
                       }
+                      notifyServiceState(KeepAliveService.ACTION_STOP_RINGTONE);
                       NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                       if (nm != null) nm.cancel(999);
                   } catch (Exception ignored) {}
@@ -772,12 +858,25 @@ jobs:
                           Intent overlayIntent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
                           startActivity(overlayIntent);
                       }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                          NotificationManager nm = getSystemService(NotificationManager.class);
+                          if (nm != null && !nm.canUseFullScreenIntent()) {
+                              Intent fsiIntent = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:" + getPackageName()));
+                              startActivity(fsiIntent);
+                          }
+                      }
                   } catch (Exception ignored) {}
               }
 
               private void createNotificationChannel() {
                   try {
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                          AudioAttributes audioAttr = new AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                              .build();
+
                           NotificationChannel channel = new NotificationChannel(
                               CHANNEL_ID,
                               "Panggilan Masuk WhatsappAU",
@@ -785,7 +884,8 @@ jobs:
                           );
                           channel.setDescription("Notifikasi layar penuh panggilan suara & video WhatsappAU");
                           channel.enableVibration(true);
-                          channel.setSound(null, null);
+                          channel.setSound(ringtoneUri, audioAttr);
+                          channel.setBypassDnd(true);
                           channel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
 
                           NotificationManager nm = getSystemService(NotificationManager.class);
@@ -927,5 +1027,5 @@ jobs:
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: WhatsappAU Build #${{ github.run_number }}
-          body: "Build APK otomatis WhatsappAU (Weak-Signal Tolerant + Native Photo Picker + Chat & Call Logs)."
+          body: "Build APK otomatis WhatsappAU (24/7 Anti-Sleep Call Service + Anti-ID-TAKEN)."
           files: WhatsappAU-v${{ github.run_number }}.apk
