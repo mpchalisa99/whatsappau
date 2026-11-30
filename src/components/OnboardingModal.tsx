@@ -3,6 +3,8 @@ import { UserProfile } from '../types';
 import { Shield, Lock, CheckCircle2 } from 'lucide-react';
 import { TniAuLogo } from './TniAuLogo';
 
+import { p2pManager } from '../utils/p2pManager';
+
 interface OnboardingModalProps {
   onComplete: (profile: UserProfile) => void;
 }
@@ -24,6 +26,8 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete }) 
       setError('NRP harus tepat 6 digit angka (contoh: 524189).');
       return;
     }
+
+    p2pManager.unlockSilentAudioLoop();
 
     const profile: UserProfile = {
       id: nrp.trim(),

@@ -15,7 +15,7 @@ export const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
-const RECONNECT_DELAY_MS = 2000;
+const RECONNECT_DELAY_MS = 1500;
 
 export { normalizeNrp };
 
@@ -65,9 +65,15 @@ export class P2PManager {
 
   constructor() {
     if (typeof window !== 'undefined') {
+      const handleFirstGesture = () => {
+        this.unlockSilentAudioLoop();
+      };
+      window.addEventListener('touchstart', handleFirstGesture, { passive: true });
+      window.addEventListener('click', handleFirstGesture, { passive: true });
+
       window.addEventListener('online', () => {
         console.log('Network online detected -> ensuring PeerJS connection');
-        this.scheduleReconnect(400);
+        this.destroyAndScheduleReconnect(400);
       });
 
       window.addEventListener('offline', () => {
@@ -79,40 +85,52 @@ export class P2PManager {
 
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'hidden') {
-          console.log('App hidden -> activating WebView AudioContext + WebLock keep-alive');
-          this.startBackgroundKeepAlive();
-          this.ensureConnected();
+          console.log('App hidden -> keeping WebView AudioContext + WebLock active');
+          this.unlockSilentAudioLoop();
+          this.sendActiveSocketHeartbeat();
         } else if (document.visibilityState === 'visible') {
           console.log('App visible -> verifying PeerJS connection');
+          if (this.bgAudioCtx && this.bgAudioCtx.state === 'suspended') {
+            this.bgAudioCtx.resume().catch(() => {});
+          }
           this.ensureConnected();
         }
       });
 
       window.addEventListener('native-keepalive-pulse', () => {
-        console.log('native-keepalive-pulse received -> verifying PeerJS open state');
-        this.ensureConnected();
+        if (this.bgAudioCtx && this.bgAudioCtx.state === 'suspended') {
+          this.bgAudioCtx.resume().catch(() => {});
+        } else if (!this.bgAudioCtx) {
+          this.unlockSilentAudioLoop();
+        }
+        this.sendActiveSocketHeartbeat();
       });
 
       window.addEventListener('native-wake-reconnect', () => {
         console.log('native-wake-reconnect received -> ensuring PeerJS open state');
+        if (this.bgAudioCtx && this.bgAudioCtx.state === 'suspended') {
+          this.bgAudioCtx.resume().catch(() => {});
+        }
         this.ensureConnected();
       });
     }
   }
 
   /**
-   * Forces Android WebView to stay active in the background as an active audio session
-   * (silent low-frequency AudioContext oscillator + Web Lock) so PeerJS WebSocket is not frozen.
+   * Unlocks a continuous ultra-quiet Web Audio oscillator (gain = 0.0001) and Web Lock
+   * on first user gesture or login so Android OS keeps WebView JS & WebSocket alive in background.
    */
-  public startBackgroundKeepAlive() {
+  public unlockSilentAudioLoop() {
     if (typeof window === 'undefined') return;
 
-    // 1. Silent micro-oscillator AudioContext (gain = 0.0001)
+    // 1. Silent continuous AudioContext oscillator (gain = 0.0001)
     try {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       if (AudioCtx) {
         if (!this.bgAudioCtx || this.bgAudioCtx.state === 'closed') {
           this.bgAudioCtx = new AudioCtx();
+          this.bgOscillator = null;
+          this.bgGainNode = null;
         }
         if (this.bgAudioCtx.state === 'suspended') {
           this.bgAudioCtx.resume().catch(() => {});
@@ -131,10 +149,10 @@ export class P2PManager {
         }
       }
     } catch (e) {
-      console.warn('Background AudioContext keep-alive error:', e);
+      console.warn('Silent AudioContext unlock error:', e);
     }
 
-    // 2. Exclusive Web Lock to hint browser/WebView scheduler not to suspend background task
+    // 2. Exclusive Web Lock to prevent Chromium WebView background throttling
     try {
       if (typeof navigator !== 'undefined' && navigator.locks && !this.bgLockActive) {
         this.bgLockActive = true;
@@ -152,6 +170,10 @@ export class P2PManager {
     } catch (e) {
       this.bgLockActive = false;
     }
+  }
+
+  public startBackgroundKeepAlive() {
+    this.unlockSilentAudioLoop();
   }
 
   public stopBackgroundKeepAlive() {
@@ -199,21 +221,59 @@ export class P2PManager {
     }
   }
 
-  private scheduleReconnect(delayMs: number = RECONNECT_DELAY_MS) {
+  private destroyAndScheduleReconnect(delayMs: number = RECONNECT_DELAY_MS) {
     if (!this.myNrp) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       this.onConnectionStatusCallback?.('disconnected');
       return;
     }
+
+    if (this.peerRef.current) {
+      try {
+        this.peerRef.current.removeAllListeners();
+        this.peerRef.current.destroy();
+      } catch (e) {}
+      this.peerRef.current = null;
+    }
+
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
     }
+    this.isConnectingRef.current = false;
     this.onConnectionStatusCallback?.('connecting');
+
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
-      this.isConnectingRef.current = false;
       this.connectPeer();
     }, delayMs);
+  }
+
+  public sendActiveSocketHeartbeat() {
+    if (!this.myNrp) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.onConnectionStatusCallback?.('disconnected');
+      return;
+    }
+    if (this.isConnectingRef.current || this.retryTimer) {
+      return;
+    }
+
+    const peer = this.peerRef.current as any;
+    const readyState = peer?.socket?._socket?.readyState;
+
+    if (peer && !peer.destroyed && !peer.disconnected && readyState === 1) {
+      try {
+        peer.socket.send({ type: 'HEARTBEAT' });
+      } catch (e) {
+        console.warn('Active socket HEARTBEAT failed -> recreating Peer in 1.5s', e);
+        this.destroyAndScheduleReconnect(RECONNECT_DELAY_MS);
+      }
+    } else {
+      console.warn(
+        `PeerJS socket inactive (readyState=${readyState}, disconnected=${peer?.disconnected}) -> recreating Peer in 1.5s`
+      );
+      this.destroyAndScheduleReconnect(RECONNECT_DELAY_MS);
+    }
   }
 
   public ensureConnected() {
@@ -226,24 +286,14 @@ export class P2PManager {
       return;
     }
 
-    const peer = this.peerRef.current;
-    if (peer && !peer.destroyed) {
-      if (peer.open && !peer.disconnected) {
-        this.onConnectionStatusCallback?.('connected');
-        return;
-      }
-      if (peer.disconnected) {
-        try {
-          this.onConnectionStatusCallback?.('connecting');
-          peer.reconnect();
-          return;
-        } catch (e) {
-          // Fall through to clean rebuild
-        }
-      }
+    const peer = this.peerRef.current as any;
+    const readyState = peer?.socket?._socket?.readyState;
+    if (peer && !peer.destroyed && !peer.disconnected && peer.open && readyState === 1) {
+      this.onConnectionStatusCallback?.('connected');
+      return;
     }
 
-    this.connectPeer();
+    this.destroyAndScheduleReconnect(RECONNECT_DELAY_MS);
   }
 
   async initialize(
@@ -271,20 +321,13 @@ export class P2PManager {
 
     this.connectPeer();
 
-    // Check every 12s (foreground & background) to ensure PeerJS stays open
+    // Send lightweight HEARTBEAT every 10s to defeat 30s cellular/WiFi NAT timeout
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
     }
     this.heartbeatInterval = setInterval(() => {
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-      if (this.isConnectingRef.current || this.retryTimer) return;
-
-      const peer = this.peerRef.current;
-      if (!peer || peer.destroyed || peer.disconnected) {
-        console.log('12s watchdog: PeerJS not open -> silent reconnect');
-        this.ensureConnected();
-      }
-    }, 12000);
+      this.sendActiveSocketHeartbeat();
+    }, 10000);
   }
 
   public updateLocalProfile(profile: UserProfile) {
@@ -339,7 +382,7 @@ export class P2PManager {
     }, 12000);
 
     const peer = new Peer(peerId, {
-      pingInterval: 4000,
+      pingInterval: 10000,
       config: {
         iceCandidatePoolSize: 5,
         iceServers: DEFAULT_ICE_SERVERS,
@@ -374,19 +417,19 @@ export class P2PManager {
     });
 
     peer.on('call', (incomingCall) => {
-      if (this.peerRef.current !== peer) return;
       const callerPeerId = incomingCall.peer;
       const callerNrp = normalizeNrp(callerPeerId);
       const isVideo = incomingCall.metadata?.type === 'video';
       const callerName = incomingCall.metadata?.callerName || `Prajurit (${callerNrp})`;
 
-      // Immediately wake Android screen (FullScreenIntent + WakeLock) & start system ringtone BEFORE answering
+      // Wake Android screen & play system ringtone IMMEDIATELY before answering media stream
       try {
         (window as any).AndroidBridge?.onIncomingCall?.(callerName, callerNrp);
       } catch (err) {
         console.warn('AndroidBridge onIncomingCall error:', err);
       }
 
+      if (this.peerRef.current !== peer) return;
       this.activeCall = incomingCall;
 
       incomingCall.on('stream', (remoteStream) => {
@@ -416,9 +459,9 @@ export class P2PManager {
 
     peer.on('disconnected', () => {
       if (this.peerRef.current !== peer) return;
-      console.warn('PeerJS disconnected -> waiting 2s then destroying & recreating instance');
+      console.warn('PeerJS disconnected -> destroying & recreating instance in 1.5s');
       this.isConnectingRef.current = false;
-      this.scheduleReconnect(RECONNECT_DELAY_MS);
+      this.destroyAndScheduleReconnect(RECONNECT_DELAY_MS);
     });
 
     peer.on('close', () => {
@@ -438,8 +481,8 @@ export class P2PManager {
         err.type === 'socket-error' ||
         err.type === 'socket-closed'
       ) {
-        console.warn(`PeerJS ${err.type} -> waiting 2s, destroying old peer & rebuilding clean instance`);
-        this.scheduleReconnect(RECONNECT_DELAY_MS);
+        console.warn(`PeerJS ${err.type} -> destroying old peer & rebuilding clean instance in 1.5s`);
+        this.destroyAndScheduleReconnect(RECONNECT_DELAY_MS);
       }
     });
   }
