@@ -30,13 +30,12 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Fast WebRTC + Direct Answer Hook
+      - name: 5. Build Web App & Inject Connection-First Call Hook
         run: |
           npm run build
           python3 -c '
-          import glob, os
+          import os
 
-          # Suntikkan skrip langsung ke dist/index.html agar panggilan layar kunci langsung membuka layar jawab
           index_path = "dist/index.html"
           if os.path.exists(index_path):
               with open(index_path, "r", encoding="utf-8") as f:
@@ -47,6 +46,8 @@ jobs:
               (function() {
                 // 1. Percepat koneksi WebRTC/PeerJS dengan multi-STUN & candidate pool
                 const OrigRTCPeerConnection = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+                let activePeerConnections = 0;
+
                 if (OrigRTCPeerConnection) {
                   const fastIceServers = [
                     { urls: "stun:stun.l.google.com:19302" },
@@ -58,40 +59,83 @@ jobs:
                     config = Object.assign({}, config || {});
                     config.iceServers = fastIceServers.concat(config.iceServers || []);
                     config.iceCandidatePoolSize = 4;
-                    return new OrigRTCPeerConnection(config, constraints);
+                    const pc = new OrigRTCPeerConnection(config, constraints);
+                    activePeerConnections++;
+                    pc.addEventListener("connectionstatechange", () => {
+                      if (pc.connectionState === "connected" || pc.connectionState === "connecting") {
+                        notifyNativeCallReady();
+                      }
+                    });
+                    return pc;
                   };
                   window.RTCPeerConnection.prototype = OrigRTCPeerConnection.prototype;
                 }
 
-                // 2. Tangkap panggilan masuk dari layar kunci & langsung buka layar jawab
-                function triggerPendingCall() {
+                let pendingCallData = null;
+                let callNotified = false;
+
+                function notifyNativeCallReady() {
+                  if (!pendingCallData || callNotified) return;
+                  callNotified = true;
+                  try {
+                    if (window.AndroidBridge && typeof window.AndroidBridge.onCallConnectionReady === "function") {
+                      window.AndroidBridge.onCallConnectionReady(
+                        pendingCallData.callerName || "Panggilan Masuk",
+                        pendingCallData.callerNrp || "",
+                        pendingCallData.callType || "audio"
+                      );
+                    }
+                    let attempts = 0;
+                    const timer = setInterval(() => {
+                      window.dispatchEvent(new CustomEvent("native-incoming-call", { detail: pendingCallData }));
+                      attempts++;
+                      if (attempts >= 8) clearInterval(timer);
+                    }, 400);
+                  } catch (e) {}
+                }
+
+                // 2. Bangunkan koneksi terlebih dahulu tanpa memunculkan notifikasi sebelum koneksi siap
+                function wakeConnectionSilently() {
                   try {
                     if (window.AndroidBridge && typeof window.AndroidBridge.consumePendingCall === "function") {
                       const raw = window.AndroidBridge.consumePendingCall();
                       if (raw && raw.length > 2) {
                         const data = JSON.parse(raw);
                         if (data && (data.callerName || data.callerNrp)) {
-                          let attempts = 0;
-                          const timer = setInterval(() => {
-                            window.dispatchEvent(new CustomEvent("native-incoming-call", { detail: data }));
-                            attempts++;
-                            if (attempts >= 8) clearInterval(timer);
-                          }, 500);
+                          pendingCallData = data;
+                          callNotified = false;
+                          // Paksa halaman membangunkan koneksi WebSocket/PeerJS
+                          window.dispatchEvent(new Event("online"));
+                          window.dispatchEvent(new Event("focus"));
+
+                          // Pantau hingga koneksi WebRTC/PeerJS terbuka atau sesi siap
+                          let checks = 0;
+                          const connWatcher = setInterval(() => {
+                            checks++;
+                            const hasOpenSocket = activePeerConnections > 0 || navigator.onLine;
+                            // Tunggu minimal 1.2 detik agar PeerJS selesai handshake dengan server
+                            if (checks >= 3 && hasOpenSocket) {
+                              clearInterval(connWatcher);
+                              notifyNativeCallReady();
+                            } else if (checks >= 25) {
+                              clearInterval(connWatcher);
+                            }
+                          }, 450);
                         }
                       }
                     }
                   } catch (e) {}
                 }
 
-                window.addEventListener("DOMContentLoaded", () => setTimeout(triggerPendingCall, 400));
-                window.addEventListener("load", () => setTimeout(triggerPendingCall, 600));
+                window.addEventListener("DOMContentLoaded", () => setTimeout(wakeConnectionSilently, 300));
+                window.addEventListener("load", () => setTimeout(wakeConnectionSilently, 500));
                 document.addEventListener("visibilitychange", () => {
-                  if (document.visibilityState === "visible") triggerPendingCall();
+                  if (document.visibilityState === "visible") wakeConnectionSilently();
                 });
               })();
               </script>
               """
-              if "consumePendingCall" not in html:
+              if "wakeConnectionSilently" not in html:
                   html = html.replace("</head>", hook_script + "\n</head>")
                   with open(index_path, "w", encoding="utf-8") as f:
                       f.write(html)
@@ -224,7 +268,7 @@ jobs:
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           '
 
-      - name: 9. Write Native FCM Service & Direct Answer Screen Bridge
+      - name: 9. Write Silent Wake-Connection FCM Service & Deferred Call Notification
         run: |
           PKG_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$PKG_DIR"
@@ -307,7 +351,6 @@ jobs:
           import android.app.PendingIntent;
           import android.content.Context;
           import android.content.Intent;
-          import android.media.AudioAttributes;
           import android.media.RingtoneManager;
           import android.net.Uri;
           import android.os.Build;
@@ -319,8 +362,7 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_call_v3";
-              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v3";
+              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v4";
 
               @Override
               public void onNewToken(String token) {
@@ -349,8 +391,6 @@ jobs:
                       String messagePreview = data.get("message");
                       if (messagePreview == null) messagePreview = data.get("body");
 
-                      wakeScreen();
-
                       boolean isMessage = "message".equalsIgnoreCase(type) || "chat".equalsIgnoreCase(type);
                       boolean isCall = !isMessage && (
                               (type != null && type.toLowerCase().contains("call")) ||
@@ -360,12 +400,25 @@ jobs:
                       );
 
                       if (isCall) {
-                          launchLockscreenCall(
-                                  callerName != null ? callerName : "Panggilan Masuk",
-                                  callerNrp != null ? callerNrp : "",
-                                  callType != null ? callType : "audio"
+                          // Bangunkan CPU & jalankan MainActivity secara senyap TANPA notifikasi panggilan dulu
+                          // Notifikasi + layar jawab baru akan muncul setelah WebRTC/PeerJS siap
+                          wakeCpuOnly();
+                          Intent silentWakeIntent = new Intent(this, MainActivity.class);
+                          silentWakeIntent.addFlags(
+                                  Intent.FLAG_ACTIVITY_NEW_TASK |
+                                  Intent.FLAG_ACTIVITY_SINGLE_TOP |
+                                  Intent.FLAG_ACTIVITY_NO_ANIMATION
                           );
+                          silentWakeIntent.putExtra("silent_wake_call", true);
+                          silentWakeIntent.putExtra("callerName", callerName != null ? callerName : "Panggilan Masuk");
+                          silentWakeIntent.putExtra("callerNrp", callerNrp != null ? callerNrp : "");
+                          silentWakeIntent.putExtra("callType", callType != null ? callType : "audio");
+
+                          if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
+                              startActivity(silentWakeIntent);
+                          }
                       } else {
+                          wakeScreenForMessage();
                           showIncomingMessageNotification(
                                   callerName != null ? callerName : "Pesan Baru WhatsappAU",
                                   callerNrp != null ? callerNrp : "",
@@ -375,80 +428,28 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
-              private void wakeScreen() {
+              private void wakeCpuOnly() {
                   try {
                       PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-                      if (pm != null && !pm.isInteractive()) {
+                      if (pm != null) {
                           PowerManager.WakeLock wl = pm.newWakeLock(
-                                  PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
-                                  "WhatsappAU:WakeLock"
+                                  PowerManager.PARTIAL_WAKE_LOCK,
+                                  "WhatsappAU:CpuWakeLock"
                           );
                           wl.acquire(15000);
                       }
                   } catch (Exception ignored) {}
               }
 
-              private void launchLockscreenCall(String callerName, String callerNrp, String callType) {
-                  NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                  Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                      NotificationChannel channel = new NotificationChannel(
-                              CALL_CHANNEL_ID,
-                              "Panggilan Masuk WhatsappAU",
-                              NotificationManager.IMPORTANCE_HIGH
-                      );
-                      channel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
-                      channel.enableVibration(true);
-                      channel.setVibrationPattern(new long[]{0, 1000, 500, 1000});
-                      AudioAttributes audioAttr = new AudioAttributes.Builder()
-                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                              .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                              .build();
-                      channel.setSound(ringtoneUri, audioAttr);
-                      if (manager != null) manager.createNotificationChannel(channel);
-                  }
-
-                  Intent fullScreenIntent = new Intent(this, MainActivity.class);
-                  fullScreenIntent.addFlags(
-                          Intent.FLAG_ACTIVITY_NEW_TASK |
-                          Intent.FLAG_ACTIVITY_CLEAR_TOP |
-                          Intent.FLAG_ACTIVITY_SINGLE_TOP |
-                          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-                  );
-                  fullScreenIntent.putExtra("incoming_call", true);
-                  fullScreenIntent.putExtra("callerName", callerName);
-                  fullScreenIntent.putExtra("callerNrp", callerNrp);
-                  fullScreenIntent.putExtra("callType", callType);
-
-                  PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(
-                          this, 202, fullScreenIntent,
-                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-                  );
-
-                  String label = "video".equals(callType) ? "Panggilan Video Masuk" : "Panggilan Suara Masuk";
-
-                  NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CALL_CHANNEL_ID)
-                          .setSmallIcon(android.R.drawable.sym_call_incoming)
-                          .setContentTitle(callerName)
-                          .setContentText(label + " • Ketuk untuk menjawab")
-                          .setPriority(NotificationCompat.PRIORITY_MAX)
-                          .setCategory(NotificationCompat.CATEGORY_CALL)
-                          .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                          .setSound(ringtoneUri)
-                          .setVibrate(new long[]{0, 1000, 500, 1000})
-                          .setOngoing(true)
-                          .setAutoCancel(true)
-                          .setFullScreenIntent(fullScreenPendingIntent, true)
-                          .setContentIntent(fullScreenPendingIntent);
-
-                  if (manager != null) {
-                      manager.notify(202, builder.build());
-                  }
-
+              private void wakeScreenForMessage() {
                   try {
-                      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
-                          startActivity(fullScreenIntent);
+                      PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                      if (pm != null && !pm.isInteractive()) {
+                          PowerManager.WakeLock wl = pm.newWakeLock(
+                                  PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                                  "WhatsappAU:MsgScreenLock"
+                          );
+                          wl.acquire(5000);
                       }
                   } catch (Exception ignored) {}
               }
@@ -508,6 +509,7 @@ jobs:
           import android.content.Context;
           import android.content.Intent;
           import android.content.pm.PackageManager;
+          import android.media.AudioAttributes;
           import android.media.RingtoneManager;
           import android.net.Uri;
           import android.os.Build;
@@ -534,30 +536,14 @@ jobs:
           public class MainActivity extends BridgeActivity {
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
-              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v3";
+              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_call_v4";
+              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v4";
               private ValueCallback<Uri[]> fileUploadCallback;
               private static final int FILE_CHOOSER_REQ_CODE = 2002;
 
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
-
-                  try {
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                          setShowWhenLocked(true);
-                          setTurnScreenOn(true);
-                          KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-                          if (km != null) {
-                              km.requestDismissKeyguard(this, null);
-                          }
-                      } else {
-                          getWindow().addFlags(
-                              WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
-                              WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
-                              WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
-                          );
-                      }
-                  } catch (Exception ignored) {}
 
                   try {
                       if (this.bridge != null && this.bridge.getWebView() != null) {
@@ -638,25 +624,61 @@ jobs:
               private void handleIncomingIntent(Intent intent) {
                   if (intent == null) return;
                   try {
-                      if (intent.getBooleanExtra("incoming_call", false)) {
+                      // Mode bangun koneksi senyap: jangan nyalakan layar/notifikasi sampai WebRTC siap
+                      if (intent.getBooleanExtra("silent_wake_call", false)) {
                           String callerName = safeJson(intent.getStringExtra("callerName"));
                           String callerNrp = safeJson(intent.getStringExtra("callerNrp"));
                           String callType = safeJson(intent.getStringExtra("callType"));
+                          pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\"}";
 
+                          if (this.bridge != null && this.bridge.getWebView() != null) {
+                              this.bridge.getWebView().postDelayed(() ->
+                                  this.bridge.getWebView().evaluateJavascript("window.dispatchEvent(new Event('online'));", null), 400);
+                          }
+                      } else if (intent.getBooleanExtra("incoming_call", false)) {
+                          wakeAndUnlockScreen();
+                          String callerName = safeJson(intent.getStringExtra("callerName"));
+                          String callerNrp = safeJson(intent.getStringExtra("callerNrp"));
+                          String callType = safeJson(intent.getStringExtra("callType"));
                           pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\"}";
 
                           if (this.bridge != null && this.bridge.getWebView() != null) {
                               final String js = "window.dispatchEvent(new CustomEvent('native-incoming-call', { detail: { callerName: '"
                                       + safeJs(callerName) + "', callerNrp: '" + safeJs(callerNrp) + "', callType: '" + safeJs(callType) + "' } }));";
                               this.bridge.getWebView().postDelayed(() ->
-                                  this.bridge.getWebView().evaluateJavascript(js, null), 600);
-                              this.bridge.getWebView().postDelayed(() ->
-                                  this.bridge.getWebView().evaluateJavascript(js, null), 2000);
-                              this.bridge.getWebView().postDelayed(() ->
-                                  this.bridge.getWebView().evaluateJavascript(js, null), 3500);
+                                  this.bridge.getWebView().evaluateJavascript(js, null), 500);
                           }
                       }
                   } catch (Exception ignored) {}
+              }
+
+              private void wakeAndUnlockScreen() {
+                  runOnUiThread(() -> {
+                      try {
+                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                          if (pm != null && !pm.isInteractive()) {
+                              PowerManager.WakeLock wl = pm.newWakeLock(
+                                      PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                                      "WhatsappAU:CallScreenWakeLock"
+                              );
+                              wl.acquire(15000);
+                          }
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                              setShowWhenLocked(true);
+                              setTurnScreenOn(true);
+                              KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                              if (km != null) {
+                                  km.requestDismissKeyguard(this, null);
+                              }
+                          } else {
+                              getWindow().addFlags(
+                                  WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                                  WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
+                                  WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+                              );
+                          }
+                      } catch (Exception ignored) {}
+                  });
               }
 
               private String safeJs(String s) {
@@ -747,6 +769,70 @@ jobs:
                       String data = pendingCallJson;
                       pendingCallJson = "";
                       return data != null ? data : "";
+                  }
+
+                  // Dipanggil oleh Web setelah koneksi WebRTC/PeerJS siap: barulah layar menyala & notifikasi muncul
+                  @JavascriptInterface
+                  public void onCallConnectionReady(String callerName, String callerNrp, String callType) {
+                      try {
+                          wakeAndUnlockScreen();
+                          NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              NotificationChannel channel = new NotificationChannel(
+                                      CALL_CHANNEL_ID,
+                                      "Panggilan Masuk WhatsappAU",
+                                      NotificationManager.IMPORTANCE_HIGH
+                              );
+                              channel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
+                              channel.enableVibration(true);
+                              channel.setVibrationPattern(new long[]{0, 1000, 500, 1000});
+                              AudioAttributes audioAttr = new AudioAttributes.Builder()
+                                      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                      .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                                      .build();
+                              channel.setSound(ringtoneUri, audioAttr);
+                              if (manager != null) manager.createNotificationChannel(channel);
+                          }
+
+                          Intent fullScreenIntent = new Intent(MainActivity.this, MainActivity.class);
+                          fullScreenIntent.addFlags(
+                                  Intent.FLAG_ACTIVITY_NEW_TASK |
+                                  Intent.FLAG_ACTIVITY_CLEAR_TOP |
+                                  Intent.FLAG_ACTIVITY_SINGLE_TOP |
+                                  Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                          );
+                          fullScreenIntent.putExtra("incoming_call", true);
+                          fullScreenIntent.putExtra("callerName", callerName);
+                          fullScreenIntent.putExtra("callerNrp", callerNrp);
+                          fullScreenIntent.putExtra("callType", callType);
+
+                          PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(
+                                  MainActivity.this, 202, fullScreenIntent,
+                                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                          );
+
+                          String label = "video".equals(callType) ? "Panggilan Video Masuk" : "Panggilan Suara Masuk";
+
+                          NotificationCompat.Builder builder = new NotificationCompat.Builder(MainActivity.this, CALL_CHANNEL_ID)
+                                  .setSmallIcon(android.R.drawable.sym_call_incoming)
+                                  .setContentTitle(callerName != null ? callerName : "Panggilan Masuk")
+                                  .setContentText(label + " • Siap dijawab")
+                                  .setPriority(NotificationCompat.PRIORITY_MAX)
+                                  .setCategory(NotificationCompat.CATEGORY_CALL)
+                                  .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                                  .setSound(ringtoneUri)
+                                  .setVibrate(new long[]{0, 1000, 500, 1000})
+                                  .setOngoing(true)
+                                  .setAutoCancel(true)
+                                  .setFullScreenIntent(fullScreenPendingIntent, true)
+                                  .setContentIntent(fullScreenPendingIntent);
+
+                          if (manager != null) {
+                              manager.notify(202, builder.build());
+                          }
+                      } catch (Exception ignored) {}
                   }
 
                   @JavascriptInterface
