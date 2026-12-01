@@ -30,7 +30,7 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Clean Non-Intrusive Call Bridge
+      - name: 5. Build Web App & Inject Direct Answer Overlay + Blob/Media Downloader
         run: |
           npm run build
           python3 -c '
@@ -41,27 +41,192 @@ jobs:
               with open(index_path, "r", encoding="utf-8") as f:
                   html = f.read()
 
-              # Hook bersih: TIDAK membungkus RTCPeerConnection & TIDAK spam event online agar sinyal tetap steady hijau
               hook_script = """
               <script>
               (function() {
-                let handledCallTimestamp = 0;
+                // =========================================================================
+                // 1. UNIVERSAL DOWNLOADER (File, Gambar, Foto Kamera, Blob & Data URL)
+                // =========================================================================
+                function saveBlobOrUrlToAndroid(url, suggestedName) {
+                  try {
+                    if (!window.AndroidBridge || typeof window.AndroidBridge.saveFile !== "function") return false;
+                    const fileName = suggestedName || ("WhatsappAU_" + Date.now() + ".bin");
 
-                function checkPendingCallOnce() {
+                    if (url.startsWith("data:")) {
+                      const mime = (url.split(";")[0] || "").replace("data:", "") || "application/octet-stream";
+                      const savedPath = window.AndroidBridge.saveFile(url, fileName, mime);
+                      alert("File tersimpan di folder Download:\\n" + fileName);
+                      return true;
+                    }
+
+                    if (url.startsWith("blob:") || url.startsWith("http")) {
+                      fetch(url)
+                        .then(res => res.blob())
+                        .then(blob => {
+                          const reader = new FileReader();
+                          reader.onloadend = function() {
+                            let finalName = fileName;
+                            if (!finalName.includes(".")) {
+                              const ext = (blob.type.split("/")[1] || "bin").split(";")[0];
+                              finalName += "." + ext;
+                            }
+                            window.AndroidBridge.saveFile(reader.result, finalName, blob.type || "application/octet-stream");
+                            alert("Berhasil diunduh ke folder Download:\\n" + finalName);
+                          };
+                          reader.readAsDataURL(blob);
+                        })
+                        .catch(() => {});
+                      return true;
+                    }
+                  } catch (e) {}
+                  return false;
+                }
+
+                // Tangkap klik pada semua tombol/tautan download di halaman chat
+                document.addEventListener("click", function(e) {
+                  const link = e.target.closest("a[download], a[href^=\\"blob:\\"], a[href^=\\"data:\\"], button");
+                  if (!link) return;
+
+                  if (link.tagName === "A") {
+                    const href = link.getAttribute("href") || "";
+                    const dlName = link.getAttribute("download") || "";
+                    if (href.startsWith("blob:") || href.startsWith("data:") || dlName) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      saveBlobOrUrlToAndroid(href, dlName || ("WhatsappAU_" + Date.now()));
+                    }
+                  } else if (link.tagName === "BUTTON") {
+                    const txt = (link.innerText || link.title || link.getAttribute("aria-label") || "").toLowerCase();
+                    if (txt.includes("download") || txt.includes("unduh") || txt.includes("simpan")) {
+                      const container = link.closest("div");
+                      if (container) {
+                        const media = container.querySelector("img[src], video[src], audio[src], a[href]");
+                        if (media) {
+                          const src = media.getAttribute("src") || media.getAttribute("href");
+                          if (src && (src.startsWith("blob:") || src.startsWith("data:"))) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            saveBlobOrUrlToAndroid(src, "WhatsappAU_Media_" + Date.now());
+                          }
+                        }
+                      }
+                    }
+                  }
+                }, true);
+
+                // =========================================================================
+                // 2. LAYAR JAWAB PANGGILAN LANGSUNG (ANTI-NYANGKUT DI DAFTAR CHAT)
+                // =========================================================================
+                let activeCall = null;
+
+                function removeCallOverlay() {
+                  const el = document.getElementById("whatsappau-direct-call-overlay");
+                  if (el) el.remove();
+                  activeCall = null;
+                  try {
+                    if (window.AndroidBridge && window.AndroidBridge.dismissCallNotification) {
+                      window.AndroidBridge.dismissCallNotification();
+                    }
+                  } catch (e) {}
+                }
+
+                function triggerReactAnswerButton() {
+                  // Kirim event ke React & cari tombol Terima/Jawab jika modal React sudah muncul
+                  if (activeCall) {
+                    window.dispatchEvent(new CustomEvent("native-incoming-call", { detail: activeCall }));
+                    window.dispatchEvent(new CustomEvent("accept-incoming-call", { detail: activeCall }));
+                  }
+                  const buttons = Array.from(document.querySelectorAll("button"));
+                  for (const btn of buttons) {
+                    if (btn.closest("#whatsappau-direct-call-overlay")) continue;
+                    const label = (btn.innerText || btn.getAttribute("aria-label") || btn.title || "").toLowerCase();
+                    if (label.includes("terima") || label.includes("jawab") || label.includes("accept") || label.includes("answer")) {
+                      btn.click();
+                      return true;
+                    }
+                  }
+                  return false;
+                }
+
+                function triggerReactRejectButton() {
+                  const buttons = Array.from(document.querySelectorAll("button"));
+                  for (const btn of buttons) {
+                    if (btn.closest("#whatsappau-direct-call-overlay")) continue;
+                    const label = (btn.innerText || btn.getAttribute("aria-label") || btn.title || "").toLowerCase();
+                    if (label.includes("tolak") || label.includes("reject") || label.includes("decline") || label.includes("tutup")) {
+                      btn.click();
+                      break;
+                    }
+                  }
+                  removeCallOverlay();
+                }
+
+                function showDirectCallOverlay(data) {
+                  if (!data || (!data.callerName && !data.callerNrp)) return;
+                  activeCall = data;
+
+                  // Tetap kirim event ke aplikasi React di belakang layar
+                  window.dispatchEvent(new CustomEvent("native-incoming-call", { detail: data }));
+
+                  if (document.getElementById("whatsappau-direct-call-overlay")) return;
+
+                  const overlay = document.createElement("div");
+                  overlay.id = "whatsappau-direct-call-overlay";
+                  overlay.style.cssText = "position:fixed;inset:0;z-index:2147483647;background:linear-gradient(180deg,#061224 0%,#0b2239 100%);color:#fff;display:flex;flex-direction:column;justify-content:space-between;align-items:center;padding:64px 24px 56px;font-family:sans-serif;";
+
+                  const typeLabel = (data.callType === "video") ? "PANGGILAN VIDEO TAKTIS MASUK" : "PANGGILAN SUARA TAKTIS MASUK";
+                  const callerDisplay = data.callerName || "Rekan WhatsappAU";
+                  const nrpDisplay = data.callerNrp ? ("NRP: " + data.callerNrp) : "Saluran Terenkripsi";
+
+                  overlay.innerHTML = `
+                    <div style="text-align:center;margin-top:24px;">
+                      <div style="font-size:12px;letter-spacing:2px;color:#38bdf8;font-weight:700;margin-bottom:16px;">${typeLabel}</div>
+                      <div style="width:96px;height:96px;border-radius:50%;background:#1e3a5f;border:3px solid #f59e0b;display:flex;align-items:center;justify-content:center;margin:0 auto 20px;font-size:38px;font-weight:700;color:#fbbf24;">
+                        ${callerDisplay.charAt(0).toUpperCase()}
+                      </div>
+                      <div style="font-size:28px;font-weight:700;margin-bottom:8px;">${callerDisplay}</div>
+                      <div style="font-size:15px;color:#94a3b8;">${nrpDisplay}</div>
+                    </div>
+                    <div style="display:flex;gap:48px;align-items:center;margin-bottom:24px;">
+                      <button id="waau-btn-reject" style="width:74px;height:74px;border-radius:50%;border:none;background:#dc2626;color:#fff;font-size:14px;font-weight:700;box-shadow:0 8px 24px rgba(220,38,38,0.45);cursor:pointer;">
+                        TOLAK
+                      </button>
+                      <button id="waau-btn-accept" style="width:74px;height:74px;border-radius:50%;border:none;background:#16a34a;color:#fff;font-size:14px;font-weight:700;box-shadow:0 8px 24px rgba(22,163,74,0.45);cursor:pointer;">
+                        TERIMA
+                      </button>
+                    </div>
+                  `;
+
+                  document.body.appendChild(overlay);
+
+                  document.getElementById("waau-btn-accept").onclick = function() {
+                    let tries = 0;
+                    triggerReactAnswerButton();
+                    const retry = setInterval(() => {
+                      tries++;
+                      if (triggerReactAnswerButton() || tries >= 12) {
+                        clearInterval(retry);
+                        removeCallOverlay();
+                      }
+                    }, 350);
+                  };
+
+                  document.getElementById("waau-btn-reject").onclick = function() {
+                    triggerReactRejectButton();
+                  };
+                }
+
+                window.addEventListener("native-incoming-call", function(e) {
+                  if (e && e.detail) showDirectCallOverlay(e.detail);
+                });
+
+                function checkPendingCallFast() {
                   try {
                     if (!window.AndroidBridge || typeof window.AndroidBridge.consumePendingCall !== "function") return;
                     const raw = window.AndroidBridge.consumePendingCall();
                     if (!raw || raw.length <= 2) return;
-
                     const data = JSON.parse(raw);
-                    if (!data || (!data.callerName && !data.callerNrp)) return;
-
-                    const now = Date.now();
-                    if (now - handledCallTimestamp < 5000) return;
-                    handledCallTimestamp = now;
-
-                    // Beri jeda 1.5 detik agar PeerJS selesai steady hijau di jaringan, lalu munculkan layar jawab
-                    setTimeout(() => {
+                    if (data && (data.callerName || data.callerNrp)) {
                       if (typeof window.AndroidBridge.onCallConnectionReady === "function") {
                         window.AndroidBridge.onCallConnectionReady(
                           data.callerName || "Panggilan Masuk",
@@ -69,30 +234,26 @@ jobs:
                           data.callType || "audio"
                         );
                       }
-                      window.dispatchEvent(new CustomEvent("native-incoming-call", { detail: data }));
-                      setTimeout(() => {
-                        window.dispatchEvent(new CustomEvent("native-incoming-call", { detail: data }));
-                      }, 800);
-                    }, 1500);
+                      showDirectCallOverlay(data);
+                    }
                   } catch (e) {}
                 }
 
-                window.addEventListener("load", () => setTimeout(checkPendingCallOnce, 500));
+                window.addEventListener("DOMContentLoaded", () => setTimeout(checkPendingCallFast, 200));
+                window.addEventListener("load", () => setTimeout(checkPendingCallFast, 400));
                 document.addEventListener("visibilitychange", () => {
-                  if (document.visibilityState === "visible") {
-                    setTimeout(checkPendingCallOnce, 300);
-                  }
+                  if (document.visibilityState === "visible") setTimeout(checkPendingCallFast, 200);
                 });
               })();
               </script>
               """
-              if "checkPendingCallOnce" not in html:
+              if "whatsappau-direct-call-overlay" not in html:
                   html = html.replace("</head>", hook_script + "\n</head>")
                   with open(index_path, "w", encoding="utf-8") as f:
                       f.write(html)
           '
 
-      - name: 6. Setup Capacitor (JSON Config) & Generate Android Project
+      - name: 6. Setup Capacitor (JSON Config) & Generate Lightweight Android Project
         run: |
           npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
           rm -f capacitor.config.ts capacitor.config.js
@@ -109,7 +270,7 @@ jobs:
           rm -rf android
           npx cap add android
 
-      - name: 7. Copy google-services.json & Configure Gradle 8.11.1 + Firebase
+      - name: 7. Copy google-services.json & Configure Fast Lightweight Gradle
         run: |
           if [ -f "google-services.json" ]; then
             cp google-services.json android/app/google-services.json
@@ -183,6 +344,7 @@ jobs:
               "android.permission.ACCESS_COARSE_LOCATION",
               "android.permission.READ_MEDIA_IMAGES",
               "android.permission.READ_EXTERNAL_STORAGE",
+              "android.permission.WRITE_EXTERNAL_STORAGE",
           ]
 
           existing_perms = {el.get(ns + "name") for el in root.findall("uses-permission")}
@@ -193,6 +355,7 @@ jobs:
 
           app = root.find("application")
           if app is not None:
+              app.set(ns + "hardwareAccelerated", "true")
               for act in app.findall("activity"):
                   if act.get(ns + "name") in [".MainActivity", "id.mil.tniau.whatsappau.MainActivity"]:
                       act.set(ns + "showWhenLocked", "true")
@@ -219,7 +382,7 @@ jobs:
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           '
 
-      - name: 9. Write Native FCM Service & Direct Answer Screen Bridge
+      - name: 9. Write Fast Native FCM Service, Direct Answer Screen & Download Handler
         run: |
           PKG_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$PKG_DIR"
@@ -313,7 +476,7 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v6";
+              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v7";
 
               @Override
               public void onNewToken(String token) {
@@ -450,6 +613,7 @@ jobs:
 
           import android.Manifest;
           import android.app.Activity;
+          import android.app.DownloadManager;
           import android.app.KeyguardManager;
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
@@ -459,19 +623,25 @@ jobs:
           import android.content.Intent;
           import android.content.pm.PackageManager;
           import android.media.AudioAttributes;
+          import android.media.MediaScannerConnection;
           import android.media.RingtoneManager;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
+          import android.os.Environment;
           import android.os.PowerManager;
           import android.provider.Settings;
           import android.util.Base64;
           import android.view.WindowManager;
+          import android.webkit.DownloadListener;
           import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
+          import android.webkit.URLUtil;
           import android.webkit.ValueCallback;
           import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
           import android.webkit.WebView;
+          import android.widget.Toast;
           import androidx.core.app.ActivityCompat;
           import androidx.core.app.NotificationCompat;
           import androidx.core.content.ContextCompat;
@@ -486,8 +656,8 @@ jobs:
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
               private long pendingCallTimestamp = 0;
-              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_call_v6";
-              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v6";
+              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_call_v7";
+              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v7";
               private ValueCallback<Uri[]> fileUploadCallback;
               private static final int FILE_CHOOSER_REQ_CODE = 2002;
 
@@ -498,7 +668,47 @@ jobs:
                   try {
                       if (this.bridge != null && this.bridge.getWebView() != null) {
                           WebView webView = this.bridge.getWebView();
+                          WebSettings ws = webView.getSettings();
+                          ws.setCacheMode(WebSettings.LOAD_DEFAULT);
+                          ws.setDomStorageEnabled(true);
+                          ws.setAllowFileAccess(true);
+                          ws.setAllowContentAccess(true);
+
                           webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
+
+                          // Handler unduhan file/gambar standar HTTP/HTTPS
+                          webView.setDownloadListener(new DownloadListener() {
+                              @Override
+                              public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimeType, long contentLength) {
+                                  try {
+                                      String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
+                                      if (url.startsWith("data:")) {
+                                          new AndroidBridge().saveFile(url, fileName, mimeType);
+                                          return;
+                                      }
+                                      if (url.startsWith("blob:")) {
+                                          String js = "fetch('" + url + "').then(r=>r.blob()).then(b=>{const fr=new FileReader();fr.onloadend=()=>window.AndroidBridge.saveFile(fr.result,'" + fileName + "',b.type);fr.readAsDataURL(b);});";
+                                          webView.evaluateJavascript(js, null);
+                                          return;
+                                      }
+                                      DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                                      req.setMimeType(mimeType);
+                                      req.addRequestHeader("User-Agent", userAgent);
+                                      req.setTitle(fileName);
+                                      req.setDescription("Mengunduh file WhatsappAU...");
+                                      req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                                      req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+                                      DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                                      if (dm != null) {
+                                          dm.enqueue(req);
+                                          Toast.makeText(MainActivity.this, "Mengunduh: " + fileName, Toast.LENGTH_SHORT).show();
+                                      }
+                                  } catch (Exception e) {
+                                      Toast.makeText(MainActivity.this, "Gagal mengunduh file", Toast.LENGTH_SHORT).show();
+                                  }
+                              }
+                          });
+
                           webView.setWebChromeClient(new WebChromeClient() {
                               @Override
                               public void onPermissionRequest(final PermissionRequest request) {
@@ -574,39 +784,20 @@ jobs:
               private void handleIncomingIntent(Intent intent) {
                   if (intent == null) return;
                   try {
-                      if (intent.getBooleanExtra("silent_wake_call", false)) {
+                      if (intent.getBooleanExtra("silent_wake_call", false) || intent.getBooleanExtra("incoming_call", false)) {
                           String callerName = safeJson(intent.getStringExtra("callerName"));
                           String callerNrp = safeJson(intent.getStringExtra("callerNrp"));
                           String callType = safeJson(intent.getStringExtra("callType"));
                           pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\"}";
                           pendingCallTimestamp = System.currentTimeMillis();
 
-                          // Bangunkan layar & kirim sinyal panggilan ke React setelah 1.8 detik koneksi siap
                           if (this.bridge != null && this.bridge.getWebView() != null) {
                               final String js = "window.dispatchEvent(new CustomEvent('native-incoming-call', { detail: { callerName: '"
                                       + safeJs(callerName) + "', callerNrp: '" + safeJs(callerNrp) + "', callType: '" + safeJs(callType) + "' } }));";
                               this.bridge.getWebView().postDelayed(() -> {
                                   new AndroidBridge().onCallConnectionReady(callerName, callerNrp, callType);
                                   this.bridge.getWebView().evaluateJavascript(js, null);
-                              }, 1800);
-                              this.bridge.getWebView().postDelayed(() ->
-                                  this.bridge.getWebView().evaluateJavascript(js, null), 2800);
-                          }
-                      } else if (intent.getBooleanExtra("incoming_call", false)) {
-                          wakeAndUnlockScreen();
-                          String callerName = safeJson(intent.getStringExtra("callerName"));
-                          String callerNrp = safeJson(intent.getStringExtra("callerNrp"));
-                          String callType = safeJson(intent.getStringExtra("callType"));
-                          pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\"}";
-                          pendingCallTimestamp = System.currentTimeMillis();
-
-                          if (this.bridge != null && this.bridge.getWebView() != null) {
-                              final String js = "window.dispatchEvent(new CustomEvent('native-incoming-call', { detail: { callerName: '"
-                                      + safeJs(callerName) + "', callerNrp: '" + safeJs(callerNrp) + "', callType: '" + safeJs(callType) + "' } }));";
-                              this.bridge.getWebView().postDelayed(() ->
-                                  this.bridge.getWebView().evaluateJavascript(js, null), 500);
-                              this.bridge.getWebView().postDelayed(() ->
-                                  this.bridge.getWebView().evaluateJavascript(js, null), 1500);
+                              }, 900);
                           }
                       }
                   } catch (Exception ignored) {}
@@ -869,13 +1060,18 @@ jobs:
                       try {
                           String cleanBase64 = base64Data.contains(",") ? base64Data.split(",")[1] : base64Data;
                           byte[] bytes = Base64.decode(cleanBase64, Base64.DEFAULT);
-                          File downloadsDir = android.os.Environment.getExternalStoragePublicDirectory(
-                                  android.os.Environment.DIRECTORY_DOWNLOADS);
+                          File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
                           if (!downloadsDir.exists()) downloadsDir.mkdirs();
                           File outFile = new File(downloadsDir, fileName);
                           FileOutputStream fos = new FileOutputStream(outFile);
                           fos.write(bytes);
                           fos.close();
+
+                          // Daftarkan ke Galeri / File Manager Android agar langsung muncul
+                          MediaScannerConnection.scanFile(MainActivity.this, new String[]{outFile.getAbsolutePath()}, null, null);
+                          runOnUiThread(() ->
+                              Toast.makeText(MainActivity.this, "Tersimpan di Download: " + fileName, Toast.LENGTH_LONG).show()
+                          );
                           return outFile.getAbsolutePath();
                       } catch (Exception e) {
                           return "ERROR:" + e.getMessage();
@@ -912,11 +1108,11 @@ jobs:
       - name: 11. Sync Web Assets to Android
         run: npx cap sync android
 
-      - name: 12. Assemble Debug APK
+      - name: 12. Assemble Lightweight Debug APK
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --stacktrace
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: 13. Rename APK
         run: |
