@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build APK via Capacitor (Firebase FCM Push-to-Wake + KeepAlive)
+    name: Build APK via Capacitor (Firebase FCM Push-to-Wake + KeepAlive + Lockscreen Msg)
     runs-on: ubuntu-latest
 
     steps:
@@ -559,6 +559,7 @@ jobs:
 
           public class MainActivity extends BridgeActivity {
               private static final String CHANNEL_ID = "whatsappau_incoming_calls_alert_v6";
+              private static final String MSG_CHANNEL_ID = "whatsappau_messages_lockscreen_v1";
               private static final int PICK_PROFILE_IMAGE_REQ = 4041;
               private Ringtone activeRingtone;
               private final Handler ringtoneTimeoutHandler = new Handler(Looper.getMainLooper());
@@ -825,6 +826,9 @@ jobs:
               private void createNotificationChannel() {
                   try {
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          NotificationManager nm = getSystemService(NotificationManager.class);
+                          if (nm == null) return;
+
                           Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
                           AudioAttributes audioAttr = new AudioAttributes.Builder()
                               .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
@@ -841,9 +845,24 @@ jobs:
                           channel.setSound(ringtoneUri, audioAttr);
                           channel.setBypassDnd(true);
                           channel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
+                          nm.createNotificationChannel(channel);
 
-                          NotificationManager nm = getSystemService(NotificationManager.class);
-                          if (nm != null) nm.createNotificationChannel(channel);
+                          Uri msgSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                          AudioAttributes msgAudioAttr = new AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                              .build();
+
+                          NotificationChannel msgChannel = new NotificationChannel(
+                              MSG_CHANNEL_ID,
+                              "Pesan Masuk WhatsappAU",
+                              NotificationManager.IMPORTANCE_HIGH
+                          );
+                          msgChannel.setDescription("Notifikasi pesan masuk di layar kunci WhatsappAU");
+                          msgChannel.enableVibration(true);
+                          msgChannel.setSound(msgSoundUri, msgAudioAttr);
+                          msgChannel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
+                          nm.createNotificationChannel(msgChannel);
                       }
                   } catch (Exception ignored) {}
               }
@@ -879,6 +898,55 @@ jobs:
                           SharedPreferences prefs = getSharedPreferences("WhatsappAUPrefs", Context.MODE_PRIVATE);
                           prefs.edit().putString("peer_id", peerId).apply();
                       }
+                  }
+
+                  @JavascriptInterface
+                  public void onIncomingMessage(String senderName, String senderNrp, String messagePreview) {
+                      runOnUiThread(() -> {
+                          try {
+                              PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                              if (pm != null && !pm.isInteractive()) {
+                                  PowerManager.WakeLock wl = pm.newWakeLock(
+                                      PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                                      "WhatsappAU:IncomingMsgWakeLock"
+                                  );
+                                  wl.acquire(5000);
+                              }
+
+                              Intent openIntent = new Intent(mContext, MainActivity.class);
+                              openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                              PendingIntent contentPi = PendingIntent.getActivity(
+                                  mContext,
+                                  (senderNrp != null ? senderNrp.hashCode() : 2001),
+                                  openIntent,
+                                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                              );
+
+                              String title = (senderName != null && !senderName.isEmpty()) ? senderName : "Pesan Baru WhatsappAU";
+                              if (senderNrp != null && !senderNrp.isEmpty()) {
+                                  title = title + " (" + senderNrp + ")";
+                              }
+                              String body = (messagePreview != null && !messagePreview.isEmpty()) ? messagePreview : "Pesan baru diterima";
+
+                              NotificationCompat.Builder builder = new NotificationCompat.Builder(mContext, MSG_CHANNEL_ID)
+                                  .setSmallIcon(android.R.drawable.stat_notify_chat)
+                                  .setContentTitle(title)
+                                  .setContentText(body)
+                                  .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                                  .setPriority(NotificationCompat.PRIORITY_HIGH)
+                                  .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                                  .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                                  .setDefaults(NotificationCompat.DEFAULT_ALL)
+                                  .setContentIntent(contentPi)
+                                  .setAutoCancel(true);
+
+                              NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                              if (nm != null) {
+                                  int notifId = (senderNrp != null && !senderNrp.isEmpty()) ? Math.abs(senderNrp.hashCode()) + 3000 : 3001;
+                                  nm.notify(notifId, builder.build());
+                              }
+                          } catch (Exception ignored) {}
+                      });
                   }
 
                   @JavascriptInterface
@@ -987,5 +1055,5 @@ jobs:
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: WhatsappAU Build #${{ github.run_number }}
-          body: "Build APK otomatis WhatsappAU (Firebase FCM Push-to-Wake + KeepAlive)."
+          body: "Build APK otomatis WhatsappAU (Firebase FCM Push-to-Wake + KeepAlive + Lockscreen Msg)."
           files: WhatsappAU-v${{ github.run_number }}.apk
