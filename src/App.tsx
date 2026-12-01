@@ -732,6 +732,22 @@ export default function App() {
                 ),
               }));
             }}
+            onClearChat={(chatId) => {
+              setMessagesMap((prev) => ({ ...prev, [chatId]: [] }));
+              setChats((prev) =>
+                prev.map((c) => (c.id === chatId ? { ...c, lastMessage: 'Chat dibersihkan', lastMessageTime: Date.now() } : c))
+              );
+            }}
+            onDeleteContact={(contactId) => {
+              setContacts((prev) => prev.filter((c) => c.id !== contactId));
+              setChats((prev) => prev.filter((c) => c.id !== contactId));
+              setMessagesMap((prev) => {
+                const copy = { ...prev };
+                delete copy[contactId];
+                return copy;
+              });
+              setActiveChatId(null);
+            }}
           />
         ) : (
           <div className="flex-1 flex flex-col h-full overflow-hidden">

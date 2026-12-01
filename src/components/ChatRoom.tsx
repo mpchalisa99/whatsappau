@@ -19,7 +19,8 @@ import {
   Trash2,
   Download,
   ExternalLink,
-  X
+  X,
+  Users
 } from 'lucide-react';
 
 interface ChatRoomProps {
@@ -33,6 +34,8 @@ interface ChatRoomProps {
   onToggleStarMessage: (msgId: string) => void;
   onDeleteMessage: (msgId: string) => void;
   onAddReaction: (msgId: string, emoji: string) => void;
+  onClearChat: (chatId: string) => void;
+  onDeleteContact: (contactId: string) => void;
 }
 
 export const ChatRoom: React.FC<ChatRoomProps> = ({
@@ -46,6 +49,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   onToggleStarMessage,
   onDeleteMessage,
   onAddReaction,
+  onClearChat,
+  onDeleteContact,
 }) => {
   const [inputText, setInputText] = useState('');
   const [showAttachMenu, setShowAttachMenu] = useState(false);
@@ -53,6 +58,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [replyingTo, setReplyingTo] = useState<{ id: string; senderName: string; text: string } | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [showRoomMenu, setShowRoomMenu] = useState(false);
+  const [showContactInfo, setShowContactInfo] = useState(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
   // Hidden File Inputs
   const galleryInputRef = useRef<HTMLInputElement>(null);
@@ -344,7 +352,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 relative">
           <button
             onClick={() => onStartCall('video')}
             className="p-2 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-[#008069] dark:text-[#00A884]"
@@ -359,8 +367,112 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           >
             <Phone className="w-5 h-5" />
           </button>
+          <div className="relative">
+            <button
+              onClick={() => setShowRoomMenu(!showRoomMenu)}
+              className="p-2 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-500 dark:text-gray-300"
+              title="Opsi Chat"
+            >
+              <Smile className="w-5 h-5 hidden" />
+              <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></svg>
+            </button>
+
+            {showRoomMenu && (
+              <div className={`absolute right-0 mt-2 w-52 rounded-xl shadow-2xl py-2 z-50 border ${
+                darkMode ? 'bg-[#233138] border-[#374248] text-gray-200' : 'bg-white border-gray-100 text-gray-800'
+              }`}>
+                <button
+                  onClick={() => { setShowRoomMenu(false); setShowContactInfo(true); }}
+                  className="w-full text-left px-4 py-2.5 hover:bg-black/5 dark:hover:bg-white/5 text-xs font-semibold flex items-center gap-2.5"
+                >
+                  <Users className="w-4 h-4 text-[#00A884]" />
+                  <span>Info Kontak</span>
+                </button>
+                <button
+                  onClick={() => { setShowRoomMenu(false); onClearChat(chat.id); }}
+                  className="w-full text-left px-4 py-2.5 hover:bg-black/5 dark:hover:bg-white/5 text-xs font-semibold flex items-center gap-2.5 text-yellow-500"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>Bersihkan Chat</span>
+                </button>
+                {!chat.isGroup && (
+                  <button
+                    onClick={() => { setShowRoomMenu(false); setShowDeleteConfirm(true); }}
+                    className="w-full text-left px-4 py-2.5 hover:bg-black/5 dark:hover:bg-white/5 text-xs font-semibold flex items-center gap-2.5 text-red-500 border-t border-gray-200 dark:border-gray-700 mt-1 pt-2.5"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Hapus Kontak</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </header>
+
+      {/* Contact Info Modal */}
+      {showContactInfo && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className={`w-full max-w-sm rounded-2xl p-6 text-center shadow-2xl ${
+            darkMode ? 'bg-[#202C33] text-white border border-[#374248]' : 'bg-white text-gray-900'
+          }`}>
+            <img
+              src={chat.avatar}
+              alt={chat.name}
+              className="w-24 h-24 rounded-full object-cover mx-auto border-4 border-[#00A884] shadow-lg mb-4 bg-black"
+            />
+            <h3 className="text-lg font-bold">{chat.name}</h3>
+            <p className="text-xs text-[#00A884] font-semibold mt-1">NRP: {chat.id}</p>
+            <p className="text-xs text-gray-400 mt-0.5">{chat.unit || 'Satuan TNI AU'}</p>
+
+            <div className="mt-6 flex gap-3">
+              <button
+                onClick={() => setShowContactInfo(false)}
+                className="flex-1 py-2.5 bg-gray-600 hover:bg-gray-500 text-white rounded-xl text-xs font-bold"
+              >
+                Tutup
+              </button>
+              <button
+                onClick={() => { setShowContactInfo(false); setShowDeleteConfirm(true); }}
+                className="flex-1 py-2.5 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-bold"
+              >
+                Hapus Kontak
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Contact Confirmation Modal */}
+      {showDeleteConfirm && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className={`w-full max-w-sm rounded-2xl p-6 shadow-2xl ${
+            darkMode ? 'bg-[#202C33] text-white border border-[#374248]' : 'bg-white text-gray-900'
+          }`}>
+            <h3 className="text-base font-bold text-red-500 mb-2">Hapus Kontak & Chat?</h3>
+            <p className="text-xs text-gray-300 mb-6 leading-relaxed">
+              Tindakan ini akan menghapus kontak <span className="font-bold">{chat.name}</span> (NRP {chat.id}) beserta seluruh riwayat obrolan dari perangkat ini.
+            </p>
+            <div className="flex gap-3">
+              <button
+                onClick={() => setShowDeleteConfirm(false)}
+                className="flex-1 py-2.5 bg-gray-600 hover:bg-gray-500 text-white rounded-xl text-xs font-bold"
+              >
+                Batal
+              </button>
+              <button
+                onClick={() => {
+                  setShowDeleteConfirm(false);
+                  onDeleteContact(chat.id);
+                }}
+                className="flex-1 py-2.5 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-bold shadow"
+              >
+                Ya, Hapus
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Messages Scroll Area */}
       <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3 relative">

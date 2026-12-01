@@ -730,6 +730,17 @@ export class P2PManager {
         if (this.onMessageCallback) {
           this.onMessageCallback(peerNrp, msg);
         }
+
+        try {
+          let preview = decryptedText;
+          if (msg.type === 'image') preview = 'Mengirim gambar';
+          else if (msg.type === 'voice') preview = 'Mengirim pesan suara';
+          else if (msg.type === 'document') preview = `Mengirim file: ${msg.fileName || 'Dokumen'}`;
+          else if (msg.type === 'location') preview = 'Mengirim lokasi GPS';
+          else if (preview.length > 80) preview = preview.substring(0, 80) + '...';
+
+          (window as any).AndroidBridge?.onIncomingMessage?.(msg.senderName, peerNrp, preview);
+        } catch (err) {}
       } else if (data && data.type === 'CALL_SIGNAL') {
         if (data.action === 'ANSWERED') {
           this.isCallConnected = true;
