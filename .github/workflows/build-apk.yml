@@ -30,7 +30,7 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Persistent Call Screen + Fast WebRTC Hook
+      - name: 5. Build Web App & Inject Clean Non-Intrusive Call Bridge
         run: |
           npm run build
           python3 -c '
@@ -41,101 +41,52 @@ jobs:
               with open(index_path, "r", encoding="utf-8") as f:
                   html = f.read()
 
+              # Hook bersih: TIDAK membungkus RTCPeerConnection & TIDAK spam event online agar sinyal tetap steady hijau
               hook_script = """
               <script>
               (function() {
-                // 1. Percepat koneksi WebRTC/PeerJS dengan multi-STUN & candidate pool
-                const OrigRTCPeerConnection = window.RTCPeerConnection || window.webkitRTCPeerConnection;
-                let peerConnected = false;
+                let handledCallTimestamp = 0;
 
-                if (OrigRTCPeerConnection) {
-                  const fastIceServers = [
-                    { urls: "stun:stun.l.google.com:19302" },
-                    { urls: "stun:stun1.l.google.com:19302" },
-                    { urls: "stun:stun2.l.google.com:19302" },
-                    { urls: "stun:stun.cloudflare.com:3478" }
-                  ];
-                  window.RTCPeerConnection = function(config, constraints) {
-                    config = Object.assign({}, config || {});
-                    config.iceServers = fastIceServers.concat(config.iceServers || []);
-                    config.iceCandidatePoolSize = 6;
-                    const pc = new OrigRTCPeerConnection(config, constraints);
-                    pc.addEventListener("connectionstatechange", () => {
-                      if (pc.connectionState === "connected" || pc.connectionState === "connecting") {
-                        peerConnected = true;
-                        revealAnswerScreen();
-                      }
-                    });
-                    return pc;
-                  };
-                  window.RTCPeerConnection.prototype = OrigRTCPeerConnection.prototype;
-                }
+                function checkPendingCallOnce() {
+                  try {
+                    if (!window.AndroidBridge || typeof window.AndroidBridge.consumePendingCall !== "function") return;
+                    const raw = window.AndroidBridge.consumePendingCall();
+                    if (!raw || raw.length <= 2) return;
 
-                let activeCallPayload = null;
-                let screenRevealed = false;
-                let dispatchInterval = null;
+                    const data = JSON.parse(raw);
+                    if (!data || (!data.callerName && !data.callerNrp)) return;
 
-                function revealAnswerScreen() {
-                  if (!activeCallPayload) return;
-                  if (!screenRevealed) {
-                    screenRevealed = true;
-                    try {
-                      if (window.AndroidBridge && typeof window.AndroidBridge.onCallConnectionReady === "function") {
+                    const now = Date.now();
+                    if (now - handledCallTimestamp < 5000) return;
+                    handledCallTimestamp = now;
+
+                    // Beri jeda 1.5 detik agar PeerJS selesai steady hijau di jaringan, lalu munculkan layar jawab
+                    setTimeout(() => {
+                      if (typeof window.AndroidBridge.onCallConnectionReady === "function") {
                         window.AndroidBridge.onCallConnectionReady(
-                          activeCallPayload.callerName || "Panggilan Masuk",
-                          activeCallPayload.callerNrp || "",
-                          activeCallPayload.callType || "audio"
+                          data.callerName || "Panggilan Masuk",
+                          data.callerNrp || "",
+                          data.callType || "audio"
                         );
                       }
-                    } catch (e) {}
-                  }
-
-                  // Terus kirim event native-incoming-call sampai UI React menampilkan layar jawab (Gambar 3)
-                  if (!dispatchInterval) {
-                    let count = 0;
-                    dispatchInterval = setInterval(() => {
-                      window.dispatchEvent(new CustomEvent("native-incoming-call", { detail: activeCallPayload }));
-                      count++;
-                      if (count >= 25) {
-                        clearInterval(dispatchInterval);
-                        dispatchInterval = null;
-                      }
-                    }, 400);
-                  }
-                }
-
-                // 2. Bangunkan koneksi & tahan data panggilan sampai layar jawab terbuka
-                function syncIncomingCallState() {
-                  try {
-                    if (window.AndroidBridge && typeof window.AndroidBridge.peekPendingCall === "function") {
-                      const raw = window.AndroidBridge.peekPendingCall();
-                      if (raw && raw.length > 2) {
-                        const data = JSON.parse(raw);
-                        if (data && (data.callerName || data.callerNrp)) {
-                          activeCallPayload = data;
-                          window.dispatchEvent(new Event("online"));
-                          window.dispatchEvent(new Event("focus"));
-
-                          // Tunggu koneksi PeerJS/jaringan siap (maks 1.2 detik), lalu buka layar jawab
-                          setTimeout(() => {
-                            revealAnswerScreen();
-                          }, peerConnected ? 200 : 1200);
-                        }
-                      }
-                    }
+                      window.dispatchEvent(new CustomEvent("native-incoming-call", { detail: data }));
+                      setTimeout(() => {
+                        window.dispatchEvent(new CustomEvent("native-incoming-call", { detail: data }));
+                      }, 800);
+                    }, 1500);
                   } catch (e) {}
                 }
 
-                window.addEventListener("DOMContentLoaded", () => setTimeout(syncIncomingCallState, 300));
-                window.addEventListener("load", () => setTimeout(syncIncomingCallState, 600));
+                window.addEventListener("load", () => setTimeout(checkPendingCallOnce, 500));
                 document.addEventListener("visibilitychange", () => {
-                  if (document.visibilityState === "visible") syncIncomingCallState();
+                  if (document.visibilityState === "visible") {
+                    setTimeout(checkPendingCallOnce, 300);
+                  }
                 });
-                setInterval(syncIncomingCallState, 1500);
               })();
               </script>
               """
-              if "syncIncomingCallState" not in html:
+              if "checkPendingCallOnce" not in html:
                   html = html.replace("</head>", hook_script + "\n</head>")
                   with open(index_path, "w", encoding="utf-8") as f:
                       f.write(html)
@@ -362,7 +313,7 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v5";
+              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v6";
 
               @Override
               public void onNewToken(String token) {
@@ -535,8 +486,8 @@ jobs:
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
               private long pendingCallTimestamp = 0;
-              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_call_v5";
-              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v5";
+              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_call_v6";
+              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v6";
               private ValueCallback<Uri[]> fileUploadCallback;
               private static final int FILE_CHOOSER_REQ_CODE = 2002;
 
@@ -630,9 +581,16 @@ jobs:
                           pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\"}";
                           pendingCallTimestamp = System.currentTimeMillis();
 
+                          // Bangunkan layar & kirim sinyal panggilan ke React setelah 1.8 detik koneksi siap
                           if (this.bridge != null && this.bridge.getWebView() != null) {
+                              final String js = "window.dispatchEvent(new CustomEvent('native-incoming-call', { detail: { callerName: '"
+                                      + safeJs(callerName) + "', callerNrp: '" + safeJs(callerNrp) + "', callType: '" + safeJs(callType) + "' } }));";
+                              this.bridge.getWebView().postDelayed(() -> {
+                                  new AndroidBridge().onCallConnectionReady(callerName, callerNrp, callType);
+                                  this.bridge.getWebView().evaluateJavascript(js, null);
+                              }, 1800);
                               this.bridge.getWebView().postDelayed(() ->
-                                  this.bridge.getWebView().evaluateJavascript("window.dispatchEvent(new Event('online'));", null), 300);
+                                  this.bridge.getWebView().evaluateJavascript(js, null), 2800);
                           }
                       } else if (intent.getBooleanExtra("incoming_call", false)) {
                           wakeAndUnlockScreen();
@@ -646,7 +604,9 @@ jobs:
                               final String js = "window.dispatchEvent(new CustomEvent('native-incoming-call', { detail: { callerName: '"
                                       + safeJs(callerName) + "', callerNrp: '" + safeJs(callerNrp) + "', callType: '" + safeJs(callType) + "' } }));";
                               this.bridge.getWebView().postDelayed(() ->
-                                  this.bridge.getWebView().evaluateJavascript(js, null), 400);
+                                  this.bridge.getWebView().evaluateJavascript(js, null), 500);
+                              this.bridge.getWebView().postDelayed(() ->
+                                  this.bridge.getWebView().evaluateJavascript(js, null), 1500);
                           }
                       }
                   } catch (Exception ignored) {}
@@ -755,19 +715,6 @@ jobs:
                               startActivity(overlayIntent);
                           } catch (Exception ignored) {}
                       }
-
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-                          if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
-                              try {
-                                  Intent batIntent = new Intent(
-                                          Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                          Uri.parse("package:" + getPackageName())
-                                  );
-                                  startActivity(batIntent);
-                              } catch (Exception ignored) {}
-                          }
-                      }
                   } catch (Exception ignored) {}
               }
 
@@ -778,19 +725,15 @@ jobs:
                   }
 
                   @JavascriptInterface
-                  public String peekPendingCall() {
+                  public String consumePendingCall() {
                       if (pendingCallJson == null || pendingCallJson.isEmpty()) return "";
-                      // Berlaku selama 30 detik agar tidak hilang sebelum layar jawab muncul
-                      if (System.currentTimeMillis() - pendingCallTimestamp > 30000) {
+                      if (System.currentTimeMillis() - pendingCallTimestamp > 20000) {
                           pendingCallJson = "";
                           return "";
                       }
-                      return pendingCallJson;
-                  }
-
-                  @JavascriptInterface
-                  public String consumePendingCall() {
-                      return peekPendingCall();
+                      String data = pendingCallJson;
+                      pendingCallJson = "";
+                      return data;
                   }
 
                   @JavascriptInterface
