@@ -122,6 +122,8 @@ jobs:
               "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
               "android.permission.ACCESS_FINE_LOCATION",
               "android.permission.ACCESS_COARSE_LOCATION",
+              "android.permission.READ_MEDIA_IMAGES",
+              "android.permission.READ_EXTERNAL_STORAGE",
           ]
 
           existing_perms = {el.get(ns + "name") for el in root.findall("uses-permission")}
@@ -158,7 +160,7 @@ jobs:
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           '
 
-      - name: 9. Write Crash-Safe Native FCM Service, KeepAlive & Bridge
+      - name: 9. Write Native FCM Service (Lockscreen Call Launch) & MainActivity (Gallery Chooser)
         run: |
           PKG_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$PKG_DIR"
@@ -241,18 +243,20 @@ jobs:
           import android.app.PendingIntent;
           import android.content.Context;
           import android.content.Intent;
+          import android.media.AudioAttributes;
           import android.media.RingtoneManager;
           import android.net.Uri;
           import android.os.Build;
           import android.os.PowerManager;
+          import android.provider.Settings;
           import androidx.core.app.NotificationCompat;
           import com.google.firebase.messaging.FirebaseMessagingService;
           import com.google.firebase.messaging.RemoteMessage;
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_call";
-              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg";
+              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_call_v2";
+              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v2";
 
               @Override
               public void onNewToken(String token) {
@@ -279,7 +283,7 @@ jobs:
                       wakeScreen();
 
                       if ("incoming_call".equals(type)) {
-                          showFullScreenCallNotification(
+                          launchLockscreenCall(
                                   callerName != null ? callerName : "Panggilan Masuk",
                                   callerNrp != null ? callerNrp : "",
                                   callType != null ? callType : "audio"
@@ -302,13 +306,15 @@ jobs:
                                   PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
                                   "WhatsappAU:WakeLock"
                           );
-                          wl.acquire(10000);
+                          wl.acquire(15000);
                       }
                   } catch (Exception ignored) {}
               }
 
-              private void showFullScreenCallNotification(String callerName, String callerNrp, String callType) {
+              private void launchLockscreenCall(String callerName, String callerNrp, String callType) {
                   NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                  Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       NotificationChannel channel = new NotificationChannel(
                               CALL_CHANNEL_ID,
@@ -316,11 +322,23 @@ jobs:
                               NotificationManager.IMPORTANCE_HIGH
                       );
                       channel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
+                      channel.enableVibration(true);
+                      channel.setVibrationPattern(new long[]{0, 1000, 500, 1000});
+                      AudioAttributes audioAttr = new AudioAttributes.Builder()
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                              .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                              .build();
+                      channel.setSound(ringtoneUri, audioAttr);
                       if (manager != null) manager.createNotificationChannel(channel);
                   }
 
                   Intent fullScreenIntent = new Intent(this, MainActivity.class);
-                  fullScreenIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  fullScreenIntent.addFlags(
+                          Intent.FLAG_ACTIVITY_NEW_TASK |
+                          Intent.FLAG_ACTIVITY_CLEAR_TOP |
+                          Intent.FLAG_ACTIVITY_SINGLE_TOP |
+                          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                  );
                   fullScreenIntent.putExtra("incoming_call", true);
                   fullScreenIntent.putExtra("callerName", callerName);
                   fullScreenIntent.putExtra("callerNrp", callerNrp);
@@ -331,7 +349,6 @@ jobs:
                           PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                   );
 
-                  Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
                   String label = "video".equals(callType) ? "Panggilan Video Masuk" : "Panggilan Suara Masuk";
 
                   NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CALL_CHANNEL_ID)
@@ -342,6 +359,8 @@ jobs:
                           .setCategory(NotificationCompat.CATEGORY_CALL)
                           .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                           .setSound(ringtoneUri)
+                          .setVibrate(new long[]{0, 1000, 500, 1000})
+                          .setOngoing(true)
                           .setAutoCancel(true)
                           .setFullScreenIntent(fullScreenPendingIntent, true)
                           .setContentIntent(fullScreenPendingIntent);
@@ -349,6 +368,13 @@ jobs:
                   if (manager != null) {
                       manager.notify(202, builder.build());
                   }
+
+                  // Buka langsung layar panggilan jika izin tampil di atas aplikasi lain aktif
+                  try {
+                      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
+                          startActivity(fullScreenIntent);
+                      }
+                  } catch (Exception ignored) {}
               }
 
               private void showIncomingMessageNotification(String senderName, String senderNrp, String preview) {
@@ -397,10 +423,12 @@ jobs:
           package id.mil.tniau.whatsappau;
 
           import android.Manifest;
+          import android.app.Activity;
           import android.app.KeyguardManager;
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
           import android.app.PendingIntent;
+          import android.content.ClipData;
           import android.content.Context;
           import android.content.Intent;
           import android.content.pm.PackageManager;
@@ -414,6 +442,7 @@ jobs:
           import android.view.WindowManager;
           import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
+          import android.webkit.ValueCallback;
           import android.webkit.WebChromeClient;
           import android.webkit.WebView;
           import androidx.core.app.ActivityCompat;
@@ -428,7 +457,9 @@ jobs:
 
           public class MainActivity extends BridgeActivity {
               private String cachedFcmToken = "";
-              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg";
+              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v2";
+              private ValueCallback<Uri[]> fileUploadCallback;
+              private static final int FILE_CHOOSER_REQ_CODE = 2002;
 
               @Override
               public void onCreate(Bundle savedInstanceState) {
@@ -464,6 +495,30 @@ jobs:
                                       } catch (Exception ignored) {}
                                   });
                               }
+
+                              @Override
+                              public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback, FileChooserParams fileChooserParams) {
+                                  if (fileUploadCallback != null) {
+                                      fileUploadCallback.onReceiveValue(null);
+                                  }
+                                  fileUploadCallback = filePathCallback;
+                                  try {
+                                      Intent intent = fileChooserParams.createIntent();
+                                      startActivityForResult(intent, FILE_CHOOSER_REQ_CODE);
+                                      return true;
+                                  } catch (Exception e) {
+                                      try {
+                                          Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
+                                          fallback.addCategory(Intent.CATEGORY_OPENABLE);
+                                          fallback.setType("*/*");
+                                          startActivityForResult(Intent.createChooser(fallback, "Pilih File / Foto"), FILE_CHOOSER_REQ_CODE);
+                                          return true;
+                                      } catch (Exception ex) {
+                                          fileUploadCallback = null;
+                                          return false;
+                                      }
+                                  }
+                              }
                           });
                       }
                   } catch (Exception ignored) {}
@@ -472,6 +527,28 @@ jobs:
                   startKeepAliveServiceSafe();
                   fetchFcmTokenSafe();
                   handleIncomingIntent(getIntent());
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == FILE_CHOOSER_REQ_CODE && fileUploadCallback != null) {
+                      Uri[] results = null;
+                      if (resultCode == Activity.RESULT_OK && data != null) {
+                          String dataString = data.getDataString();
+                          ClipData clipData = data.getClipData();
+                          if (clipData != null) {
+                              results = new Uri[clipData.getItemCount()];
+                              for (int i = 0; i < clipData.getItemCount(); i++) {
+                                  results[i] = clipData.getItemAt(i).getUri();
+                              }
+                          } else if (dataString != null) {
+                              results = new Uri[]{Uri.parse(dataString)};
+                          }
+                      }
+                      fileUploadCallback.onReceiveValue(results);
+                      fileUploadCallback = null;
+                  }
               }
 
               @Override
@@ -557,6 +634,17 @@ jobs:
                       }
                       if (!needed.isEmpty()) {
                           ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 1001);
+                      }
+
+                      // Minta izin Tampil di Atas Aplikasi Lain agar panggilan layar kunci langsung muncul penuh
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+                          try {
+                              Intent overlayIntent = new Intent(
+                                      Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                      Uri.parse("package:" + getPackageName())
+                              );
+                              startActivity(overlayIntent);
+                          } catch (Exception ignored) {}
                       }
                   } catch (Exception ignored) {}
               }
