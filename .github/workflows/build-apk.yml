@@ -1,7 +1,3 @@
-Layar overlay #whatsappau-direct-call-overlay dihilangkan sepenuhnya dari penyuntikan dist/index.html, dan alur pemicuan modal panggilan bawaan aplikasi web dikembalikan agar membuka modal panggilan aslinya. Untuk mencegah modal panggilan bawaan tertutup daftar chat, suntikan CSS di dist/index.html menaikkan lapisan (z-index) elemen modal/dialog/panggilan pada aplikasi web ke lapisan teratas (z-index: 999999), sekaligus memastikan MainActivity dan MyFirebaseMessagingService langsung mengirim event native-incoming-call serta menyalakan layar saat panggilan masuk.
-Pembaruan .github/workflows/build-apk.yml di GitHub
- * Buka [https://github.com/mpchalisa99/whatsappau](https://github.com/mpchalisa99/whatsappau) → buka .github/workflows/build-apk.yml → ketuk ikon Pensil.
- * Ganti seluruh isi file dengan kode YML di bawah ini:
 name: Build WhatsappAU Android APK
 
 on:
@@ -964,6 +960,3 @@ jobs:
           prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
- * Ketuk Commit changes, tunggu build GitHub Actions selesai, lalu instal WhatsappAU-latest.apk dari Releases.
- * Verifikasi: Overlay buatan #whatsappau-direct-call-overlay sudah dihapus, sedangkan modal panggilan bawaan aplikasi web tampil di lapisan atas (z-index: 999999) saat panggilan masuk diterima.
