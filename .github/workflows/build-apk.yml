@@ -30,8 +30,72 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App (Vite)
-        run: npm run build
+      - name: 5. Build Web App & Inject Fast WebRTC + Direct Answer Hook
+        run: |
+          npm run build
+          python3 -c '
+          import glob, os
+
+          # Suntikkan skrip langsung ke dist/index.html agar panggilan layar kunci langsung membuka layar jawab
+          index_path = "dist/index.html"
+          if os.path.exists(index_path):
+              with open(index_path, "r", encoding="utf-8") as f:
+                  html = f.read()
+
+              hook_script = """
+              <script>
+              (function() {
+                // 1. Percepat koneksi WebRTC/PeerJS dengan multi-STUN & candidate pool
+                const OrigRTCPeerConnection = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+                if (OrigRTCPeerConnection) {
+                  const fastIceServers = [
+                    { urls: "stun:stun.l.google.com:19302" },
+                    { urls: "stun:stun1.l.google.com:19302" },
+                    { urls: "stun:stun2.l.google.com:19302" },
+                    { urls: "stun:stun.cloudflare.com:3478" }
+                  ];
+                  window.RTCPeerConnection = function(config, constraints) {
+                    config = Object.assign({}, config || {});
+                    config.iceServers = fastIceServers.concat(config.iceServers || []);
+                    config.iceCandidatePoolSize = 4;
+                    return new OrigRTCPeerConnection(config, constraints);
+                  };
+                  window.RTCPeerConnection.prototype = OrigRTCPeerConnection.prototype;
+                }
+
+                // 2. Tangkap panggilan masuk dari layar kunci & langsung buka layar jawab
+                function triggerPendingCall() {
+                  try {
+                    if (window.AndroidBridge && typeof window.AndroidBridge.consumePendingCall === "function") {
+                      const raw = window.AndroidBridge.consumePendingCall();
+                      if (raw && raw.length > 2) {
+                        const data = JSON.parse(raw);
+                        if (data && (data.callerName || data.callerNrp)) {
+                          let attempts = 0;
+                          const timer = setInterval(() => {
+                            window.dispatchEvent(new CustomEvent("native-incoming-call", { detail: data }));
+                            attempts++;
+                            if (attempts >= 8) clearInterval(timer);
+                          }, 500);
+                        }
+                      }
+                    }
+                  } catch (e) {}
+                }
+
+                window.addEventListener("DOMContentLoaded", () => setTimeout(triggerPendingCall, 400));
+                window.addEventListener("load", () => setTimeout(triggerPendingCall, 600));
+                document.addEventListener("visibilitychange", () => {
+                  if (document.visibilityState === "visible") triggerPendingCall();
+                });
+              })();
+              </script>
+              """
+              if "consumePendingCall" not in html:
+                  html = html.replace("</head>", hook_script + "\n</head>")
+                  with open(index_path, "w", encoding="utf-8") as f:
+                      f.write(html)
+          '
 
       - name: 6. Setup Capacitor (JSON Config) & Generate Android Project
         run: |
@@ -160,7 +224,7 @@ jobs:
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           '
 
-      - name: 9. Write Native FCM Service (Lockscreen Call Launch) & MainActivity (Gallery Chooser)
+      - name: 9. Write Native FCM Service & Direct Answer Screen Bridge
         run: |
           PKG_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$PKG_DIR"
@@ -469,6 +533,7 @@ jobs:
 
           public class MainActivity extends BridgeActivity {
               private String cachedFcmToken = "";
+              private String pendingCallJson = "";
               private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v3";
               private ValueCallback<Uri[]> fileUploadCallback;
               private static final int FILE_CHOOSER_REQ_CODE = 2002;
@@ -574,14 +639,21 @@ jobs:
                   if (intent == null) return;
                   try {
                       if (intent.getBooleanExtra("incoming_call", false)) {
-                          String callerName = intent.getStringExtra("callerName");
-                          String callerNrp = intent.getStringExtra("callerNrp");
-                          String callType = intent.getStringExtra("callType");
+                          String callerName = safeJson(intent.getStringExtra("callerName"));
+                          String callerNrp = safeJson(intent.getStringExtra("callerNrp"));
+                          String callType = safeJson(intent.getStringExtra("callType"));
+
+                          pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\"}";
+
                           if (this.bridge != null && this.bridge.getWebView() != null) {
                               final String js = "window.dispatchEvent(new CustomEvent('native-incoming-call', { detail: { callerName: '"
                                       + safeJs(callerName) + "', callerNrp: '" + safeJs(callerNrp) + "', callType: '" + safeJs(callType) + "' } }));";
                               this.bridge.getWebView().postDelayed(() ->
-                                  this.bridge.getWebView().evaluateJavascript(js, null), 1200);
+                                  this.bridge.getWebView().evaluateJavascript(js, null), 600);
+                              this.bridge.getWebView().postDelayed(() ->
+                                  this.bridge.getWebView().evaluateJavascript(js, null), 2000);
+                              this.bridge.getWebView().postDelayed(() ->
+                                  this.bridge.getWebView().evaluateJavascript(js, null), 3500);
                           }
                       }
                   } catch (Exception ignored) {}
@@ -589,6 +661,10 @@ jobs:
 
               private String safeJs(String s) {
                   return s == null ? "" : s.replace("'", "\\'");
+              }
+
+              private String safeJson(String s) {
+                  return s == null ? "" : s.replace("\"", "\\\"");
               }
 
               private void fetchFcmTokenSafe() {
@@ -667,8 +743,16 @@ jobs:
                   }
 
                   @JavascriptInterface
+                  public String consumePendingCall() {
+                      String data = pendingCallJson;
+                      pendingCallJson = "";
+                      return data != null ? data : "";
+                  }
+
+                  @JavascriptInterface
                   public void dismissCallNotification() {
                       try {
+                          pendingCallJson = "";
                           NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                           if (nm != null) {
                               nm.cancel(202);
