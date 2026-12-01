@@ -255,8 +255,8 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_call_v2";
-              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v2";
+              private static final String CALL_CHANNEL_ID = "whatsappau_incoming_call_v3";
+              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v3";
 
               @Override
               public void onNewToken(String token) {
@@ -275,14 +275,27 @@ jobs:
                   try {
                       Map<String, String> data = remoteMessage.getData();
                       String type = data.get("type");
+                      String action = data.get("action");
                       String callerName = data.get("callerName");
+                      if (callerName == null) callerName = data.get("name");
+                      if (callerName == null) callerName = data.get("senderName");
                       String callerNrp = data.get("callerNrp");
+                      if (callerNrp == null) callerNrp = data.get("nrp");
                       String callType = data.get("callType");
                       String messagePreview = data.get("message");
+                      if (messagePreview == null) messagePreview = data.get("body");
 
                       wakeScreen();
 
-                      if ("incoming_call".equals(type)) {
+                      boolean isMessage = "message".equalsIgnoreCase(type) || "chat".equalsIgnoreCase(type);
+                      boolean isCall = !isMessage && (
+                              (type != null && type.toLowerCase().contains("call")) ||
+                              (action != null && action.toLowerCase().contains("call")) ||
+                              (callType != null && !callType.isEmpty()) ||
+                              (type == null && messagePreview == null)
+                      );
+
+                      if (isCall) {
                           launchLockscreenCall(
                                   callerName != null ? callerName : "Panggilan Masuk",
                                   callerNrp != null ? callerNrp : "",
@@ -369,7 +382,6 @@ jobs:
                       manager.notify(202, builder.build());
                   }
 
-                  // Buka langsung layar panggilan jika izin tampil di atas aplikasi lain aktif
                   try {
                       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
                           startActivity(fullScreenIntent);
@@ -457,7 +469,7 @@ jobs:
 
           public class MainActivity extends BridgeActivity {
               private String cachedFcmToken = "";
-              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v2";
+              private static final String MSG_CHANNEL_ID = "whatsappau_incoming_msg_v3";
               private ValueCallback<Uri[]> fileUploadCallback;
               private static final int FILE_CHOOSER_REQ_CODE = 2002;
 
@@ -636,7 +648,6 @@ jobs:
                           ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 1001);
                       }
 
-                      // Minta izin Tampil di Atas Aplikasi Lain agar panggilan layar kunci langsung muncul penuh
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
                           try {
                               Intent overlayIntent = new Intent(
