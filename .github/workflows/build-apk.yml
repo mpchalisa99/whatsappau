@@ -58,7 +58,7 @@ jobs:
           rm -rf android
           npx cap add android
 
-      - name: 7. Copy google-services.json & Configure Firebase Gradle + Maven Mirror
+      - name: 7. Copy google-services.json & Configure Firebase Gradle + Mirror
         run: |
           if [ -f "google-services.json" ]; then
             cp google-services.json android/app/google-services.json
@@ -77,25 +77,24 @@ jobs:
               maven { url 'https://repo1.maven.org/maven2/' }
           """
 
-          for path in ["android/build.gradle", "android/settings.gradle"]:
-              if os.path.exists(path):
-                  with open(path, "r") as f:
-                      content = f.read()
-                  content = content.replace("mavenCentral()", mirror_block + "\n        mavenCentral()")
-                  with open(path, "w") as f:
-                      f.write(content)
-          EOF
+          if os.path.exists("android/settings.gradle"):
+              with open("android/settings.gradle", "r") as f:
+                  s_content = f.read()
+              s_content = s_content.replace("RepositoriesMode.FAIL_ON_PROJECT_REPOS", "RepositoriesMode.PREFER_SETTINGS")
+              s_content = s_content.replace("mavenCentral()", mirror_block + "\n        mavenCentral()")
+              with open("android/settings.gradle", "w") as f:
+                  f.write(s_content)
 
-          python3 - << 'EOF'
-          with open("android/build.gradle", "r") as f:
-              root_gradle = f.read()
-          if "com.google.gms:google-services" not in root_gradle:
-              root_gradle = root_gradle.replace(
-                  "dependencies {",
-                  "dependencies {\n        classpath 'com.google.gms:google-services:4.4.2'"
-              )
-          with open("android/build.gradle", "w") as f:
-              f.write(root_gradle)
+          if os.path.exists("android/build.gradle"):
+              with open("android/build.gradle", "r") as f:
+                  root_gradle = f.read()
+              if "com.google.gms:google-services" not in root_gradle:
+                  root_gradle = root_gradle.replace(
+                      "dependencies {",
+                      "dependencies {\n        classpath 'com.google.gms:google-services:4.4.2'"
+                  )
+              with open("android/build.gradle", "w") as f:
+                  f.write(root_gradle)
           EOF
 
           cat << 'EOF' >> android/app/build.gradle
@@ -971,7 +970,7 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --stacktrace
 
       - name: 13. Rename APK
         run: |
