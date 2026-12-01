@@ -95,55 +95,68 @@ jobs:
               f.write(ab)
           '
 
-      - name: 8. Inject Android Permissions, FCM Service & Lockscreen Support
+      - name: 8. Inject Android Permissions, FCM Service & Lockscreen Support (Safe XML)
         run: |
           python3 -c '
+          import xml.etree.ElementTree as ET
+
           manifest_path = "android/app/src/main/AndroidManifest.xml"
-          with open(manifest_path, "r") as f:
-              m = f.read()
+          ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
+          tree = ET.parse(manifest_path)
+          root = tree.getroot()
+          ns = "{http://schemas.android.com/apk/res/android}"
 
-          perms = """
-              <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-              <uses-permission android:name="android.permission.CAMERA" />
-              <uses-permission android:name="android.permission.RECORD_AUDIO" />
-              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
-              <uses-permission android:name="android.permission.WAKE_LOCK" />
-              <uses-permission android:name="android.permission.VIBRATE" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
-              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-          """
-          if "USE_FULL_SCREEN_INTENT" not in m:
-              m = m.replace("<application", perms + "\n    <application")
+          perms = [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.CAMERA",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+              "android.permission.WAKE_LOCK",
+              "android.permission.VIBRATE",
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
+              "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.USE_FULL_SCREEN_INTENT",
+              "android.permission.SYSTEM_ALERT_WINDOW",
+              "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+              "android.permission.ACCESS_FINE_LOCATION",
+              "android.permission.ACCESS_COARSE_LOCATION",
+          ]
 
-          m = m.replace("android:name=\".MainActivity\"", "android:name=\".MainActivity\" android:showWhenLocked=\"true\" android:turnScreenOn=\"true\" android:launchMode=\"singleTask\"")
+          existing_perms = {el.get(ns + "name") for el in root.findall("uses-permission")}
+          for p in perms:
+              if p not in existing_perms:
+                  el = ET.SubElement(root, "uses-permission")
+                  el.set(ns + "name", p)
 
-          services = """
-              <service
-                  android:name=".MyFirebaseMessagingService"
-                  android:exported="false">
-                  <intent-filter>
-                      <action android:name="com.google.firebase.MESSAGING_EVENT" />
-                  </intent-filter>
-              </service>
-              <service
-                  android:name=".KeepAliveService"
-                  android:enabled="true"
-                  android:exported="false"
-                  android:foregroundServiceType="dataSync|phoneCall" />
-          """
-          if "MyFirebaseMessagingService" not in m:
-              m = m.replace("</application>", services + "\n    </application>")
+          app = root.find("application")
+          if app is not None:
+              for act in app.findall("activity"):
+                  if act.get(ns + "name") in [".MainActivity", "id.mil.tniau.whatsappau.MainActivity"]:
+                      act.set(ns + "showWhenLocked", "true")
+                      act.set(ns + "turnScreenOn", "true")
+                      act.set(ns + "launchMode", "singleTask")
 
-          with open(manifest_path, "w") as f:
-              f.write(m)
+              existing_services = {srv.get(ns + "name") for srv in app.findall("service")}
+              if ".MyFirebaseMessagingService" not in existing_services:
+                  fcm_srv = ET.SubElement(app, "service")
+                  fcm_srv.set(ns + "name", ".MyFirebaseMessagingService")
+                  fcm_srv.set(ns + "exported", "false")
+                  intent_filter = ET.SubElement(fcm_srv, "intent-filter")
+                  action = ET.SubElement(intent_filter, "action")
+                  action.set(ns + "name", "com.google.firebase.MESSAGING_EVENT")
+
+              if ".KeepAliveService" not in existing_services:
+                  ka_srv = ET.SubElement(app, "service")
+                  ka_srv.set(ns + "name", ".KeepAliveService")
+                  ka_srv.set(ns + "enabled", "true")
+                  ka_srv.set(ns + "exported", "false")
+                  ka_srv.set(ns + "foregroundServiceType", "dataSync|phoneCall")
+
+          ET.indent(tree, space="    ")
+          tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           '
 
       - name: 9. Write Native FCM Service, KeepAlive & Lockscreen Message/Call Bridge
