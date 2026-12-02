@@ -30,7 +30,7 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Document Download + Call Modal z-index Fix
+      - name: 5. Build Web App & Inject GPS Fallback + Doc Save + Call Modal z-index
         run: |
           npm run build
           python3 -c '
@@ -67,33 +67,33 @@ jobs:
                   "image/webp": "webp"
                 };
 
-                function inferFileName(rawName, mime) {
-                  let clean = (rawName || "").trim();
+                function buildFileName(rawName, mime) {
+                  let base = (rawName || "").replace(/[\\\\/:*?"<>|]/g, "").trim();
                   const ext = mimeToExt[(mime || "").toLowerCase()];
-                  if (!clean) {
-                    clean = "WhatsappAU_Dokumen_" + Date.now() + (ext ? "." + ext : "");
-                  } else if (!clean.includes(".") && ext) {
-                    clean += "." + ext;
+                  if (!base) {
+                    base = "WhatsappAU_File_" + Date.now() + (ext ? "." + ext : "");
+                  } else if (!base.includes(".") && ext) {
+                    base += "." + ext;
                   }
-                  return clean;
+                  return base;
                 }
 
-                function saveDocUrl(url, suggestedName) {
+                function saveUrlPayload(url, suggestedName) {
                   try {
                     if (!window.AndroidBridge || typeof window.AndroidBridge.saveFile !== "function") return false;
-                    if (url.startsWith("data:")) {
+                    if (url && url.startsWith("data:")) {
                       const header = url.split(",")[0] || "";
                       const mime = header.replace("data:", "").split(";")[0] || "application/octet-stream";
-                      const fname = inferFileName(suggestedName, mime);
+                      const fname = buildFileName(suggestedName, mime);
                       window.AndroidBridge.saveFile(url, fname, mime);
                       return true;
                     }
-                    if (url.startsWith("blob:") || url.startsWith("http")) {
+                    if (url && (url.startsWith("blob:") || url.startsWith("http"))) {
                       fetch(url)
                         .then(r => r.blob())
                         .then(blob => {
                           const mime = blob.type || "application/octet-stream";
-                          const fname = inferFileName(suggestedName, mime);
+                          const fname = buildFileName(suggestedName, mime);
                           const reader = new FileReader();
                           reader.onloadend = function() {
                             window.AndroidBridge.saveFile(reader.result, fname, mime);
@@ -107,38 +107,88 @@ jobs:
                   return false;
                 }
 
+                // Tandai klik tombol kamera agar native membuka kamera langsung
                 document.addEventListener("click", function(e) {
-                  const target = e.target.closest("a, button, [role=button]");
-                  if (!target) return;
+                  const el = e.target.closest("button, [role=button], label, a");
+                  if (el) {
+                    const txt = (el.innerText || el.getAttribute("aria-label") || el.title || "").toLowerCase();
+                    if (txt.includes("kamera") || txt.includes("camera") || txt.includes("foto")) {
+                      window.__WAAU_WANT_CAMERA__ = true;
+                      setTimeout(() => { window.__WAAU_WANT_CAMERA__ = false; }, 4000);
+                    }
+                  }
 
-                  if (target.tagName === "A") {
-                    const href = target.getAttribute("href") || "";
-                    const dlAttr = target.getAttribute("download") || "";
-                    if (href.startsWith("blob:") || href.startsWith("data:") || dlAttr) {
+                  if (!el) return;
+                  if (el.tagName === "A") {
+                    const href = el.getAttribute("href") || "";
+                    const dlName = el.getAttribute("download") || el.getAttribute("data-filename") || el.innerText || "";
+                    if (href.startsWith("blob:") || href.startsWith("data:") || el.hasAttribute("download")) {
                       e.preventDefault();
                       e.stopPropagation();
-                      saveDocUrl(href, dlAttr || target.innerText);
+                      saveUrlPayload(href, dlName);
                       return;
                     }
                   }
 
-                  const txt = (target.innerText || target.getAttribute("aria-label") || target.title || "").toLowerCase();
-                  if (txt.includes("download") || txt.includes("unduh") || txt.includes("simpan") || txt.includes("save")) {
-                    const card = target.closest("[class*=\\"message\\"], [class*=\\"file\\"], [class*=\\"doc\\"], [class*=\\"attachment\\"], div");
-                    if (card) {
-                      const anchor = card.querySelector("a[href]");
-                      if (anchor) {
-                        const href = anchor.getAttribute("href") || "";
-                        const dlName = anchor.getAttribute("download") || anchor.innerText || "";
+                  const labelText = (el.innerText || el.getAttribute("aria-label") || el.title || "").toLowerCase();
+                  if (labelText.includes("download") || labelText.includes("unduh") || labelText.includes("simpan") || labelText.includes("save")) {
+                    const box = el.closest("[class*=\\"message\\"], [class*=\\"file\\"], [class*=\\"doc\\"], [class*=\\"attachment\\"], div");
+                    if (box) {
+                      const link = box.querySelector("a[href]");
+                      const nameCandidate = (link && (link.getAttribute("download") || link.getAttribute("data-filename") || link.innerText))
+                        || box.getAttribute("data-filename")
+                        || "";
+                      if (link) {
+                        const href = link.getAttribute("href") || "";
                         if (href.startsWith("blob:") || href.startsWith("data:") || href.startsWith("http")) {
                           e.preventDefault();
                           e.stopPropagation();
-                          saveDocUrl(href, dlName);
+                          saveUrlPayload(href, nameCandidate);
                         }
                       }
                     }
                   }
                 }, true);
+
+                // Fallback Geolocation agar tidak Timeout expired pada https://localhost
+                if (navigator.geolocation && typeof navigator.geolocation.getCurrentPosition === "function") {
+                  const origGetCurrentPosition = navigator.geolocation.getCurrentPosition.bind(navigator.geolocation);
+                  navigator.geolocation.getCurrentPosition = function(success, error, options) {
+                    const opts = Object.assign({ enableHighAccuracy: false, timeout: 15000, maximumAge: 600000 }, options || {});
+                    origGetCurrentPosition(
+                      success,
+                      function(err) {
+                        if (err && err.code === 3) {
+                          try {
+                            if (window.AndroidBridge && typeof window.AndroidBridge.getLastLocation === "function") {
+                              const rawLoc = window.AndroidBridge.getLastLocation();
+                              if (rawLoc) {
+                                const loc = JSON.parse(rawLoc);
+                                if (typeof loc.lat === "number" && typeof loc.lng === "number") {
+                                  success({
+                                    coords: {
+                                      latitude: loc.lat,
+                                      longitude: loc.lng,
+                                      accuracy: loc.accuracy || 50,
+                                      altitude: null,
+                                      altitudeAccuracy: null,
+                                      heading: null,
+                                      speed: null
+                                    },
+                                    timestamp: Date.now()
+                                  });
+                                  return;
+                                }
+                              }
+                            }
+                          } catch (ex) {}
+                        }
+                        if (typeof error === "function") error(err);
+                      },
+                      opts
+                    );
+                  };
+                }
 
                 function forwardPendingCallToApp() {
                   try {
@@ -235,7 +285,7 @@ jobs:
               f.write(ab)
           '
 
-      - name: 8. Inject Android Permissions, FCM Service & Lockscreen Support (Safe XML)
+      - name: 8. Inject Android Permissions, FileProvider, FCM Service & Lockscreen Support
         run: |
           python3 -c '
           import xml.etree.ElementTree as ET
@@ -302,7 +352,7 @@ jobs:
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           '
 
-      - name: 9. Write Native FCM Service, Lockscreen Bypass, Geolocation & Doc Handler
+      - name: 9. Write Native FCM Service, Camera Capture, Location Fallback & Download Handler
         run: |
           PKG_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$PKG_DIR"
@@ -397,8 +447,8 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v10";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v10";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v11";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v11";
 
               @Override
               public void onNewToken(String token) {
@@ -587,6 +637,9 @@ jobs:
           import android.content.Context;
           import android.content.Intent;
           import android.content.pm.PackageManager;
+          import android.graphics.Bitmap;
+          import android.location.Location;
+          import android.location.LocationManager;
           import android.media.AudioAttributes;
           import android.media.MediaScannerConnection;
           import android.media.RingtoneManager;
@@ -595,6 +648,7 @@ jobs:
           import android.os.Bundle;
           import android.os.Environment;
           import android.os.PowerManager;
+          import android.provider.MediaStore;
           import android.provider.Settings;
           import android.util.Base64;
           import android.view.WindowManager;
@@ -613,6 +667,7 @@ jobs:
           import androidx.core.content.ContextCompat;
           import com.getcapacitor.BridgeActivity;
           import com.google.firebase.messaging.FirebaseMessaging;
+          import java.io.ByteArrayOutputStream;
           import java.io.File;
           import java.io.FileOutputStream;
           import java.util.ArrayList;
@@ -622,10 +677,11 @@ jobs:
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
               private long pendingCallTimestamp = 0;
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v10";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v10";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v11";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v11";
               private ValueCallback<Uri[]> fileUploadCallback;
               private static final int FILE_CHOOSER_REQ_CODE = 2002;
+              private static final int CAMERA_CAPTURE_REQ_CODE = 2003;
 
               @Override
               public void onCreate(Bundle savedInstanceState) {
@@ -706,6 +762,30 @@ jobs:
                                       fileUploadCallback.onReceiveValue(null);
                                   }
                                   fileUploadCallback = filePathCallback;
+
+                                  boolean wantCamera = fileChooserParams != null && fileChooserParams.isCaptureEnabled();
+                                  if (!wantCamera && fileChooserParams != null && fileChooserParams.getAcceptTypes() != null) {
+                                      for (String acc : fileChooserParams.getAcceptTypes()) {
+                                          if (acc != null && acc.toLowerCase().contains("image/")) {
+                                              // Cek apakah flag kamera aktif di JS
+                                              break;
+                                          }
+                                      }
+                                  }
+
+                                  if (wantCamera) {
+                                      try {
+                                          if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                                              ActivityCompat.requestPermissions(MainActivity.this, new String[]{Manifest.permission.CAMERA}, 1006);
+                                          }
+                                          Intent camIntent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+                                          if (camIntent.resolveActivity(getPackageManager()) != null) {
+                                              startActivityForResult(camIntent, CAMERA_CAPTURE_REQ_CODE);
+                                              return true;
+                                          }
+                                      } catch (Exception ignored) {}
+                                  }
+
                                   try {
                                       Intent intent = fileChooserParams.createIntent();
                                       startActivityForResult(intent, FILE_CHOOSER_REQ_CODE);
@@ -759,6 +839,30 @@ jobs:
               @Override
               protected void onActivityResult(int requestCode, int resultCode, Intent data) {
                   super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == CAMERA_CAPTURE_REQ_CODE && fileUploadCallback != null) {
+                      Uri[] results = null;
+                      if (resultCode == Activity.RESULT_OK && data != null) {
+                          if (data.getData() != null) {
+                              results = new Uri[]{data.getData()};
+                          } else if (data.getExtras() != null && data.getExtras().get("data") instanceof Bitmap) {
+                              try {
+                                  Bitmap bmp = (Bitmap) data.getExtras().get("data");
+                                  File cacheDir = getExternalCacheDir();
+                                  if (cacheDir == null) cacheDir = getCacheDir();
+                                  File photoFile = new File(cacheDir, "WhatsappAU_Cam_" + System.currentTimeMillis() + ".jpg");
+                                  FileOutputStream fos = new FileOutputStream(photoFile);
+                                  bmp.compress(Bitmap.CompressFormat.JPEG, 92, fos);
+                                  fos.flush();
+                                  fos.close();
+                                  results = new Uri[]{Uri.fromFile(photoFile)};
+                              } catch (Exception ignored) {}
+                          }
+                      }
+                      fileUploadCallback.onReceiveValue(results);
+                      fileUploadCallback = null;
+                      return;
+                  }
+
                   if (requestCode == FILE_CHOOSER_REQ_CODE && fileUploadCallback != null) {
                       Uri[] results = null;
                       if (resultCode == Activity.RESULT_OK && data != null) {
@@ -909,6 +1013,29 @@ jobs:
                   @JavascriptInterface
                   public String getFcmToken() {
                       return cachedFcmToken != null ? cachedFcmToken : "";
+                  }
+
+                  @JavascriptInterface
+                  public String getLastLocation() {
+                      try {
+                          if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
+                                  && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                              return "";
+                          }
+                          LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+                          if (lm == null) return "";
+                          Location best = null;
+                          for (String provider : lm.getProviders(true)) {
+                              Location l = lm.getLastKnownLocation(provider);
+                              if (l != null && (best == null || l.getAccuracy() < best.getAccuracy())) {
+                                  best = l;
+                              }
+                          }
+                          if (best != null) {
+                              return "{\"lat\":" + best.getLatitude() + ",\"lng\":" + best.getLongitude() + ",\"accuracy\":" + best.getAccuracy() + "}";
+                          }
+                      } catch (Exception ignored) {}
+                      return "";
                   }
 
                   @JavascriptInterface
