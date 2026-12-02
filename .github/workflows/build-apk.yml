@@ -30,7 +30,7 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Keep-Alive Signal + Modal z-index Fix
+      - name: 5. Build Web App & Inject Keep-Alive Signal + Doc/GPS/Modal Fix
         run: |
           npm run build
           python3 -c '
@@ -75,7 +75,7 @@ jobs:
                   "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                   "xls": "application/vnd.ms-excel",
                   "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                  "ppt": "application/vnd.ms-powerpoint",
+                  "ppt": "application/vnd.powerpoint",
                   "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
                   "txt": "text/plain",
                   "csv": "text/csv",
@@ -260,7 +260,6 @@ jobs:
                   };
                 }
 
-                // Keep-Alive sinyal berkala agar status koneksi & server tetap sinkron
                 function pulseSignalKeepAlive() {
                   try {
                     if (navigator.onLine) {
@@ -960,7 +959,7 @@ jobs:
               }
 
               @Override
-              protected void onDestroy() {
+              public void onDestroy() {
                   try {
                       unregisterReceiver(heartbeatReceiver);
                   } catch (Exception ignored) {}
