@@ -1311,7 +1311,7 @@ jobs:
           }
           EOF
 
-      - name: 10. Apply App Icon from logo.png (Overwrite Adaptive Icons)
+      - name: 10. Apply App Icon from logo.png (Clean & Overwrite)
         run: |
           if [ -f "logo.png" ]; then
             ICON_SRC="logo.png"
@@ -1324,10 +1324,13 @@ jobs:
           if [ -n "$ICON_SRC" ]; then
             sudo apt-get update && sudo apt-get install -y imagemagick
             rm -rf android/app/src/main/res/mipmap-anydpi-v26
+            rm -f android/app/src/main/res/drawable/ic_launcher_background.xml \
+                  android/app/src/main/res/drawable-v24/ic_launcher_foreground.xml
             for density in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
               name="${density%%:*}"
               size="${density##*:}"
               dir="android/app/src/main/res/mipmap-${name}"
+              rm -rf "$dir"
               mkdir -p "$dir"
               convert "$ICON_SRC" -resize "${size}x${size}" "$dir/ic_launcher.png"
               convert "$ICON_SRC" -resize "${size}x${size}" "$dir/ic_launcher_round.png"
@@ -1342,7 +1345,7 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew clean assembleDebug --no-daemon --stacktrace
 
       - name: 13. Rename APK
         run: |
