@@ -30,7 +30,7 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Elevate App Call Modal z-index
+      - name: 5. Build Web App & Inject Document Download + Call Modal z-index Fix
         run: |
           npm run build
           python3 -c '
@@ -41,8 +41,7 @@ jobs:
               with open(index_path, "r", encoding="utf-8") as f:
                   html = f.read()
 
-              # Naikkan z-index modal/dialog panggilan milik aplikasi web agar tidak tertumpuk halaman chat
-              modal_fix = """
+              fix_block = """
               <style id="waau-call-modal-zindex-fix">
                 [class*="call"], [class*="Call"], [id*="call"], [id*="Call"],
                 [role="dialog"], [aria-modal="true"], .modal, .incoming-call, .call-modal {
@@ -51,6 +50,96 @@ jobs:
               </style>
               <script>
               (function() {
+                const mimeToExt = {
+                  "application/pdf": "pdf",
+                  "application/msword": "doc",
+                  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+                  "application/vnd.ms-excel": "xls",
+                  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+                  "application/vnd.ms-powerpoint": "ppt",
+                  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+                  "text/plain": "txt",
+                  "text/csv": "csv",
+                  "application/zip": "zip",
+                  "application/x-zip-compressed": "zip",
+                  "image/jpeg": "jpg",
+                  "image/png": "png",
+                  "image/webp": "webp"
+                };
+
+                function inferFileName(rawName, mime) {
+                  let clean = (rawName || "").trim();
+                  const ext = mimeToExt[(mime || "").toLowerCase()];
+                  if (!clean) {
+                    clean = "WhatsappAU_Dokumen_" + Date.now() + (ext ? "." + ext : "");
+                  } else if (!clean.includes(".") && ext) {
+                    clean += "." + ext;
+                  }
+                  return clean;
+                }
+
+                function saveDocUrl(url, suggestedName) {
+                  try {
+                    if (!window.AndroidBridge || typeof window.AndroidBridge.saveFile !== "function") return false;
+                    if (url.startsWith("data:")) {
+                      const header = url.split(",")[0] || "";
+                      const mime = header.replace("data:", "").split(";")[0] || "application/octet-stream";
+                      const fname = inferFileName(suggestedName, mime);
+                      window.AndroidBridge.saveFile(url, fname, mime);
+                      return true;
+                    }
+                    if (url.startsWith("blob:") || url.startsWith("http")) {
+                      fetch(url)
+                        .then(r => r.blob())
+                        .then(blob => {
+                          const mime = blob.type || "application/octet-stream";
+                          const fname = inferFileName(suggestedName, mime);
+                          const reader = new FileReader();
+                          reader.onloadend = function() {
+                            window.AndroidBridge.saveFile(reader.result, fname, mime);
+                          };
+                          reader.readAsDataURL(blob);
+                        })
+                        .catch(() => {});
+                      return true;
+                    }
+                  } catch (e) {}
+                  return false;
+                }
+
+                document.addEventListener("click", function(e) {
+                  const target = e.target.closest("a, button, [role=button]");
+                  if (!target) return;
+
+                  if (target.tagName === "A") {
+                    const href = target.getAttribute("href") || "";
+                    const dlAttr = target.getAttribute("download") || "";
+                    if (href.startsWith("blob:") || href.startsWith("data:") || dlAttr) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      saveDocUrl(href, dlAttr || target.innerText);
+                      return;
+                    }
+                  }
+
+                  const txt = (target.innerText || target.getAttribute("aria-label") || target.title || "").toLowerCase();
+                  if (txt.includes("download") || txt.includes("unduh") || txt.includes("simpan") || txt.includes("save")) {
+                    const card = target.closest("[class*=\\"message\\"], [class*=\\"file\\"], [class*=\\"doc\\"], [class*=\\"attachment\\"], div");
+                    if (card) {
+                      const anchor = card.querySelector("a[href]");
+                      if (anchor) {
+                        const href = anchor.getAttribute("href") || "";
+                        const dlName = anchor.getAttribute("download") || anchor.innerText || "";
+                        if (href.startsWith("blob:") || href.startsWith("data:") || href.startsWith("http")) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          saveDocUrl(href, dlName);
+                        }
+                      }
+                    }
+                  }
+                }, true);
+
                 function forwardPendingCallToApp() {
                   try {
                     if (!window.AndroidBridge || typeof window.AndroidBridge.consumePendingCall !== "function") return;
@@ -79,7 +168,7 @@ jobs:
               </script>
               """
               if "waau-call-modal-zindex-fix" not in html:
-                  html = html.replace("</head>", modal_fix + "\n</head>")
+                  html = html.replace("</head>", fix_block + "\n</head>")
                   with open(index_path, "w", encoding="utf-8") as f:
                       f.write(html)
           '
@@ -213,7 +302,7 @@ jobs:
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           '
 
-      - name: 9. Write Fast Native FCM Service & Download Handler
+      - name: 9. Write Native FCM Service, Lockscreen Bypass, Geolocation & Doc Handler
         run: |
           PKG_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$PKG_DIR"
@@ -308,8 +397,8 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v9";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v9";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v10";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v10";
 
               @Override
               public void onNewToken(String token) {
@@ -510,6 +599,7 @@ jobs:
           import android.util.Base64;
           import android.view.WindowManager;
           import android.webkit.DownloadListener;
+          import android.webkit.GeolocationPermissions;
           import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
           import android.webkit.URLUtil;
@@ -532,26 +622,15 @@ jobs:
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
               private long pendingCallTimestamp = 0;
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v9";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v9";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v10";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v10";
               private ValueCallback<Uri[]> fileUploadCallback;
               private static final int FILE_CHOOSER_REQ_CODE = 2002;
 
               @Override
               public void onCreate(Bundle savedInstanceState) {
+                  applyLockScreenFlags();
                   super.onCreate(savedInstanceState);
-
-                  try {
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                          setShowWhenLocked(true);
-                          setTurnScreenOn(true);
-                      } else {
-                          getWindow().addFlags(
-                              WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
-                              WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-                          );
-                      }
-                  } catch (Exception ignored) {}
 
                   try {
                       if (this.bridge != null && this.bridge.getWebView() != null) {
@@ -559,6 +638,7 @@ jobs:
                           WebSettings ws = webView.getSettings();
                           ws.setCacheMode(WebSettings.LOAD_DEFAULT);
                           ws.setDomStorageEnabled(true);
+                          ws.setGeolocationEnabled(true);
                           ws.setAllowFileAccess(true);
                           ws.setAllowContentAccess(true);
 
@@ -597,6 +677,20 @@ jobs:
                           });
 
                           webView.setWebChromeClient(new WebChromeClient() {
+                              @Override
+                              public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
+                                  try {
+                                      if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
+                                              && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                                          ActivityCompat.requestPermissions(MainActivity.this, new String[]{
+                                              Manifest.permission.ACCESS_FINE_LOCATION,
+                                              Manifest.permission.ACCESS_COARSE_LOCATION
+                                          }, 1005);
+                                      }
+                                      callback.invoke(origin, true, false);
+                                  } catch (Exception ignored) {}
+                              }
+
                               @Override
                               public void onPermissionRequest(final PermissionRequest request) {
                                   runOnUiThread(() -> {
@@ -637,6 +731,29 @@ jobs:
                   startKeepAliveServiceSafe();
                   fetchFcmTokenSafe();
                   handleIncomingIntent(getIntent());
+              }
+
+              private void applyLockScreenFlags() {
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                          setShowWhenLocked(true);
+                          setTurnScreenOn(true);
+                      }
+                      getWindow().addFlags(
+                          WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                          WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
+                          WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON |
+                          WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+                      );
+                  } catch (Exception ignored) {}
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) {
+                      applyLockScreenFlags();
+                  }
               }
 
               @Override
@@ -692,6 +809,7 @@ jobs:
               private void wakeAndUnlockScreen() {
                   runOnUiThread(() -> {
                       try {
+                          applyLockScreenFlags();
                           PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
                           if (pm != null && !pm.isInteractive()) {
                               PowerManager.WakeLock wl = pm.newWakeLock(
@@ -701,18 +819,10 @@ jobs:
                               wl.acquire(15000);
                           }
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                              setShowWhenLocked(true);
-                              setTurnScreenOn(true);
                               KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
                               if (km != null) {
                                   km.requestDismissKeyguard(this, null);
                               }
-                          } else {
-                              getWindow().addFlags(
-                                  WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
-                                  WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
-                                  WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
-                              );
                           }
                       } catch (Exception ignored) {}
                   });
