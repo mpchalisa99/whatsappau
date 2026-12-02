@@ -587,7 +587,14 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew clean assembleDebug --no-daemon --console=plain
+          set -o pipefail
+          ./gradlew clean assembleDebug --no-daemon --console=plain 2>&1 | tee /tmp/gradle.log
+          EXIT_CODE=${PIPESTATUS[0]}
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "=== RINGKASAN ERROR GRADLE ==="
+            grep -n -iE "(error:|> Task .* FAILED|Caused by:|cannot find symbol|Duplicate path)" /tmp/gradle.log | head -n 40 || true
+            exit "$EXIT_CODE"
+          fi
 
       - name: 13. Rename APK
         run: |
