@@ -30,7 +30,7 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Keep-Alive Signal + Doc/GPS/Modal Fix
+      - name: 5. Build Web App & Inject Media Fallback + Keep-Alive + Doc/GPS/Modal Fix
         run: |
           npm run build
           python3 -c '
@@ -50,6 +50,30 @@ jobs:
               </style>
               <script>
               (function() {
+                // Pastikan getUserMedia mendapat izin native sebelum menjawab panggilan
+                if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
+                  const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+                  navigator.mediaDevices.getUserMedia = async function(constraints) {
+                    try {
+                      if (window.AndroidBridge && typeof window.AndroidBridge.ensureMediaPermissions === "function") {
+                        const needVideo = !!(constraints && constraints.video);
+                        const needAudio = !!(constraints && constraints.audio !== false);
+                        window.AndroidBridge.ensureMediaPermissions(needAudio, needVideo);
+                      }
+                    } catch (e) {}
+                    try {
+                      return await origGetUserMedia(constraints);
+                    } catch (err) {
+                      if (constraints && constraints.video && constraints.audio !== false) {
+                        try {
+                          return await origGetUserMedia({ audio: true, video: false });
+                        } catch (e2) {}
+                      }
+                      throw err;
+                    }
+                  };
+                }
+
                 const mimeToExt = {
                   "application/pdf": "pdf",
                   "application/msword": "doc",
@@ -73,7 +97,7 @@ jobs:
                   "pdf": "application/pdf",
                   "doc": "application/msword",
                   "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                  "xls": "application/vnd.ms-excel",
+                  "xls": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                   "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                   "ppt": "application/vnd.powerpoint",
                   "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -440,7 +464,7 @@ jobs:
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           '
 
-      - name: 9. Write KeepAliveService, Fast Wake FCM & MainActivity (Server Compatible)
+      - name: 9. Write KeepAliveService, Fast Wake FCM & MainActivity (Mic/Cam Permission Fix)
         run: |
           PKG_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$PKG_DIR"
@@ -590,8 +614,8 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v14";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v14";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v15";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v15";
 
               @Override
               public void onNewToken(String token) {
@@ -821,11 +845,13 @@ jobs:
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
               private long pendingCallTimestamp = 0;
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v14";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v14";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v15";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v15";
               private ValueCallback<Uri[]> fileUploadCallback;
+              private PermissionRequest pendingWebPermissionRequest;
               private static final int FILE_CHOOSER_REQ_CODE = 2002;
               private static final int CAMERA_CAPTURE_REQ_CODE = 2003;
+              private static final int MEDIA_PERM_REQ_CODE = 2004;
 
               private final BroadcastReceiver heartbeatReceiver = new BroadcastReceiver() {
                   @Override
@@ -860,6 +886,7 @@ jobs:
                           ws.setCacheMode(WebSettings.LOAD_DEFAULT);
                           ws.setDomStorageEnabled(true);
                           ws.setGeolocationEnabled(true);
+                          ws.setMediaPlaybackRequiresUserGesture(false);
                           ws.setAllowFileAccess(true);
                           ws.setAllowContentAccess(true);
 
@@ -905,7 +932,35 @@ jobs:
                               public void onPermissionRequest(final PermissionRequest request) {
                                   runOnUiThread(() -> {
                                       try {
-                                          request.grant(request.getResources());
+                                          List<String> needed = new ArrayList<>();
+                                          boolean needsCam = false;
+                                          boolean needsMic = false;
+                                          for (String res : request.getResources()) {
+                                              if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
+                                                  needsCam = true;
+                                                  if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                                                      needed.add(Manifest.permission.CAMERA);
+                                                  }
+                                              }
+                                              if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                                                  needsMic = true;
+                                                  if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                                                      needed.add(Manifest.permission.RECORD_AUDIO);
+                                                  }
+                                              }
+                                          }
+
+                                          boolean camOk = !needsCam || ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+                                          boolean micOk = !needsMic || ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+
+                                          if (camOk && micOk) {
+                                              request.grant(request.getResources());
+                                          } else {
+                                              pendingWebPermissionRequest = request;
+                                              if (!needed.isEmpty()) {
+                                                  ActivityCompat.requestPermissions(MainActivity.this, needed.toArray(new String[0]), MEDIA_PERM_REQ_CODE);
+                                              }
+                                          }
                                       } catch (Exception ignored) {}
                                   });
                               }
@@ -956,6 +1011,28 @@ jobs:
                   startKeepAliveServiceSafe();
                   fetchFcmTokenSafe();
                   handleIncomingIntent(getIntent());
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  if (requestCode == MEDIA_PERM_REQ_CODE && pendingWebPermissionRequest != null) {
+                      try {
+                          boolean allGranted = true;
+                          for (int r : grantResults) {
+                              if (r != PackageManager.PERMISSION_GRANTED) {
+                                  allGranted = false;
+                                  break;
+                              }
+                          }
+                          if (allGranted) {
+                              pendingWebPermissionRequest.grant(pendingWebPermissionRequest.getResources());
+                          } else {
+                              pendingWebPermissionRequest.deny();
+                          }
+                      } catch (Exception ignored) {}
+                      pendingWebPermissionRequest = null;
+                  }
               }
 
               @Override
@@ -1163,6 +1240,24 @@ jobs:
               }
 
               public class AndroidBridge {
+                  @JavascriptInterface
+                  public void ensureMediaPermissions(boolean audio, boolean video) {
+                      runOnUiThread(() -> {
+                          try {
+                              List<String> needed = new ArrayList<>();
+                              if (audio && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                                  needed.add(Manifest.permission.RECORD_AUDIO);
+                              }
+                              if (video && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                                  needed.add(Manifest.permission.CAMERA);
+                              }
+                              if (!needed.isEmpty()) {
+                                  ActivityCompat.requestPermissions(MainActivity.this, needed.toArray(new String[0]), MEDIA_PERM_REQ_CODE);
+                              }
+                          } catch (Exception ignored) {}
+                      });
+                  }
+
                   @JavascriptInterface
                   public String getFcmToken() {
                       return cachedFcmToken != null ? cachedFcmToken : "";
