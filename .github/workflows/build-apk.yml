@@ -30,7 +30,7 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Wake-Up Bridge + Media/Doc/GPS Fix
+      - name: 5. Build Web App & Inject Wake-Up Bridge
         run: |
           npm run build
           python3 -c '
@@ -50,278 +50,6 @@ jobs:
               </style>
               <script>
               (function() {
-                function waitForNativeMediaPermission(timeoutMs) {
-                  return new Promise(resolve => {
-                    let done = false;
-                    const finish = (granted) => {
-                      if (done) return;
-                      done = true;
-                      window.removeEventListener("waau-media-permission-result", onRes);
-                      clearTimeout(timer);
-                      resolve(!!granted);
-                    };
-                    const onRes = (ev) => {
-                      finish(ev && ev.detail && ev.detail.granted);
-                    };
-                    const timer = setTimeout(() => finish(true), timeoutMs || 6000);
-                    window.addEventListener("waau-media-permission-result", onRes, { once: true });
-                  });
-                }
-
-                if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
-                  const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-                  navigator.mediaDevices.getUserMedia = async function(constraints) {
-                    const needVideo = !!(constraints && constraints.video);
-                    const needAudio = !(constraints && constraints.audio === false);
-
-                    let requestedNative = false;
-                    try {
-                      if (window.AndroidBridge && typeof window.AndroidBridge.ensureMediaPermissions === "function") {
-                        requestedNative = !!window.AndroidBridge.ensureMediaPermissions(needAudio, needVideo);
-                      }
-                    } catch (e) {}
-
-                    if (requestedNative) {
-                      await waitForNativeMediaPermission(6000);
-                      await new Promise(r => setTimeout(r, 250));
-                    }
-
-                    try {
-                      return await origGetUserMedia(constraints);
-                    } catch (err) {
-                      if (!requestedNative) {
-                        try {
-                          if (window.AndroidBridge && typeof window.AndroidBridge.ensureMediaPermissions === "function") {
-                            const didAsk = !!window.AndroidBridge.ensureMediaPermissions(needAudio, needVideo);
-                            if (didAsk) {
-                              await waitForNativeMediaPermission(6000);
-                              await new Promise(r => setTimeout(r, 250));
-                              return await origGetUserMedia(constraints);
-                            }
-                          }
-                        } catch (retryErr) {}
-                      }
-
-                      if (needVideo && needAudio) {
-                        try {
-                          return await origGetUserMedia({ audio: constraints.audio || true, video: false });
-                        } catch (audioOnlyErr) {}
-                      }
-                      throw err;
-                    }
-                  };
-                }
-
-                const mimeToExt = {
-                  "application/pdf": "pdf",
-                  "application/msword": "doc",
-                  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
-                  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
-                  "application/vnd.ms-excel": "xls",
-                  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
-                  "application/vnd.powerpoint": "ppt",
-                  "text/plain": "txt",
-                  "text/csv": "csv",
-                  "application/zip": "zip",
-                  "application/x-zip-compressed": "zip",
-                  "application/x-rar-compressed": "rar",
-                  "application/x-7z-compressed": "7z",
-                  "image/jpeg": "jpg",
-                  "image/png": "png",
-                  "image/webp": "webp"
-                };
-
-                const extToMime = {
-                  "pdf": "application/pdf",
-                  "doc": "application/msword",
-                  "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                  "xls": "application/vnd.ms-excel",
-                  "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                  "ppt": "application/vnd.powerpoint",
-                  "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                  "txt": "text/plain",
-                  "csv": "text/csv",
-                  "zip": "application/zip",
-                  "rar": "application/x-rar-compressed",
-                  "7z": "application/x-7z-compressed"
-                };
-
-                function normalizeFileName(rawName, mime) {
-                  let name = (rawName || "")
-                    .replace(/(download|unduh|simpan|save|buka|open)/gi, "")
-                    .replace(/[\\\\/:*?"<>|]/g, "_")
-                    .replace(/\\s+/g, " ")
-                    .trim();
-
-                  const matchExt = name.match(/\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip|rar|7z|jpg|jpeg|png|webp)$/i);
-                  if (matchExt) {
-                    return name;
-                  }
-
-                  const ext = mimeToExt[(mime || "").toLowerCase()] || "bin";
-                  if (!name || name.length < 2) {
-                    return "WhatsappAU_Dokumen_" + Date.now() + "." + ext;
-                  }
-                  return name + "." + ext;
-                }
-
-                function extractDocNameFromContainer(el) {
-                  const box = el.closest("[class*=\\"message\\"], [class*=\\"file\\"], [class*=\\"doc\\"], [class*=\\"attachment\\"], [class*=\\"bubble\\"], li, article, div");
-                  if (!box) return "";
-                  const candidates = Array.from(box.querySelectorAll("span, p, a, div, strong, b"));
-                  for (const node of candidates) {
-                    if (node.closest("button")) continue;
-                    const txt = (node.innerText || node.getAttribute("title") || node.getAttribute("data-filename") || "").trim();
-                    if (/\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip|rar|7z)$/i.test(txt)) {
-                      return txt;
-                    }
-                  }
-                  return box.getAttribute("data-filename") || "";
-                }
-
-                function sendDataUrlToNative(dataUrl, suggestedName, fallbackMime) {
-                  if (!window.AndroidBridge || typeof window.AndroidBridge.saveFile !== "function") return false;
-                  const header = dataUrl.split(",")[0] || "";
-                  const parsedMime = header.replace("data:", "").split(";")[0];
-                  const mime = (parsedMime && parsedMime !== "application/octet-stream")
-                    ? parsedMime
-                    : (fallbackMime || "application/octet-stream");
-                  const fileName = normalizeFileName(suggestedName, mime);
-                  window.AndroidBridge.saveFile(dataUrl, fileName, mime);
-                  return true;
-                }
-
-                function triggerNativeSaveFromUrl(url, suggestedName) {
-                  try {
-                    if (!url || !window.AndroidBridge || typeof window.AndroidBridge.saveFile !== "function") return false;
-
-                    if (url.startsWith("data:")) {
-                      return sendDataUrlToNative(url, suggestedName, "");
-                    }
-
-                    if (url.startsWith("blob:") || url.startsWith("http")) {
-                      fetch(url)
-                        .then(res => {
-                          if (!res.ok && url.startsWith("http")) throw new Error("HTTP error");
-                          return res.blob();
-                        })
-                        .then(blob => {
-                          const extMatch = (suggestedName || "").match(/\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip|rar|7z)$/i);
-                          const inferredMime = extMatch ? (extToMime[extMatch[1].toLowerCase()] || blob.type) : (blob.type || "application/octet-stream");
-                          const reader = new FileReader();
-                          reader.onloadend = function() {
-                            if (typeof reader.result === "string") {
-                              sendDataUrlToNative(reader.result, suggestedName, inferredMime);
-                            }
-                          };
-                          reader.readAsDataURL(blob);
-                        })
-                        .catch(() => {
-                          if (url.startsWith("http") && typeof window.AndroidBridge.downloadHttpUrl === "function") {
-                            window.AndroidBridge.downloadHttpUrl(url, normalizeFileName(suggestedName, "application/octet-stream"));
-                          }
-                        });
-                      return true;
-                    }
-                  } catch (e) {}
-                  return false;
-                }
-
-                document.addEventListener("click", function(e) {
-                  const target = e.target.closest("a, button, [role=button], [data-url], [data-href]");
-                  if (!target) return;
-
-                  const docNameFromBox = extractDocNameFromContainer(target);
-
-                  if (target.tagName === "A") {
-                    const href = target.getAttribute("href") || "";
-                    const dlAttr = target.getAttribute("download") || docNameFromBox || target.innerText || "";
-                    if (href.startsWith("blob:") || href.startsWith("data:") || target.hasAttribute("download") || /\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip|rar|7z)/i.test(dlAttr)) {
-                      if (href.startsWith("blob:") || href.startsWith("data:")) {
-                        e.preventDefault();
-                        e.stopPropagation();
-                      }
-                      triggerNativeSaveFromUrl(href, dlAttr);
-                      return;
-                    }
-                  }
-
-                  const dataUrl = target.getAttribute("data-url") || target.getAttribute("data-href") || "";
-                  if (dataUrl) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    triggerNativeSaveFromUrl(dataUrl, docNameFromBox || target.innerText);
-                    return;
-                  }
-
-                  const actionLabel = (target.innerText || target.getAttribute("aria-label") || target.title || "").toLowerCase();
-                  if (
-                    actionLabel.includes("download") ||
-                    actionLabel.includes("unduh") ||
-                    actionLabel.includes("simpan") ||
-                    actionLabel.includes("save") ||
-                    /\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip|rar|7z)/i.test(docNameFromBox)
-                  ) {
-                    const box = target.closest("[class*=\\"message\\"], [class*=\\"file\\"], [class*=\\"doc\\"], [class*=\\"attachment\\"], [class*=\\"bubble\\"], li, article, div");
-                    const link = box ? box.querySelector("a[href]") : null;
-                    const href = link ? (link.getAttribute("href") || "") : "";
-                    const chosenName = docNameFromBox || (link && (link.getAttribute("download") || link.innerText)) || target.innerText;
-
-                    if (href.startsWith("blob:") || href.startsWith("data:") || href.startsWith("http")) {
-                      if (href.startsWith("blob:") || href.startsWith("data:")) {
-                        e.preventDefault();
-                        e.stopPropagation();
-                      }
-                      triggerNativeSaveFromUrl(href, chosenName);
-                    } else if (chosenName) {
-                      const allLinks = Array.from(document.querySelectorAll("a[href^=\\"blob:\\"], a[href^=\\"data:\\"]"));
-                      if (allLinks.length > 0) {
-                        const lastLink = allLinks[allLinks.length - 1];
-                        triggerNativeSaveFromUrl(lastLink.getAttribute("href") || "", chosenName);
-                      }
-                    }
-                  }
-                }, true);
-
-                if (navigator.geolocation && typeof navigator.geolocation.getCurrentPosition === "function") {
-                  const origGetCurrentPosition = navigator.geolocation.getCurrentPosition.bind(navigator.geolocation);
-                  navigator.geolocation.getCurrentPosition = function(success, error, options) {
-                    const opts = Object.assign({ enableHighAccuracy: false, timeout: 15000, maximumAge: 600000 }, options || {});
-                    origGetCurrentPosition(
-                      success,
-                      function(err) {
-                        if (err && err.code === 3) {
-                          try {
-                            if (window.AndroidBridge && typeof window.AndroidBridge.getLastLocation === "function") {
-                              const rawLoc = window.AndroidBridge.getLastLocation();
-                              if (rawLoc) {
-                                const loc = JSON.parse(rawLoc);
-                                if (typeof loc.lat === "number" && typeof loc.lng === "number") {
-                                  success({
-                                    coords: {
-                                      latitude: loc.lat,
-                                      longitude: loc.lng,
-                                      accuracy: loc.accuracy || 50,
-                                      altitude: null,
-                                      altitudeAccuracy: null,
-                                      heading: null,
-                                      speed: null
-                                    },
-                                    timestamp: Date.now()
-                                  });
-                                  return;
-                                }
-                              }
-                            }
-                          } catch (ex) {}
-                        }
-                        if (typeof error === "function") error(err);
-                      },
-                      opts
-                    );
-                  };
-                }
-
                 window.waauTriggerIncomingWakeup = function(callerName, callerNrp, callType) {
                   try {
                     if (window.AndroidBridge && typeof window.AndroidBridge.wakeForIncomingCall === "function") {
@@ -395,7 +123,7 @@ jobs:
               f.write(ab)
           '
 
-      - name: 8. Inject Permissions, KeepAliveService, IncomingCallReceiver & FullScreenIntent (Safe XML)
+      - name: 8. Inject Permissions, KeepAliveService, IncomingCallReceiver & FullScreenIntent
         run: |
           python3 -c '
           import xml.etree.ElementTree as ET
@@ -410,7 +138,6 @@ jobs:
               "android.permission.INTERNET",
               "android.permission.ACCESS_NETWORK_STATE",
               "android.permission.ACCESS_WIFI_STATE",
-              "android.permission.CHANGE_WIFI_MULTICAST_STATE",
               "android.permission.CAMERA",
               "android.permission.RECORD_AUDIO",
               "android.permission.MODIFY_AUDIO_SETTINGS",
@@ -423,10 +150,7 @@ jobs:
               "android.permission.SYSTEM_ALERT_WINDOW",
               "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
               "android.permission.ACCESS_FINE_LOCATION",
-              "android.permission.ACCESS_COARSE_LOCATION",
-              "android.permission.READ_MEDIA_IMAGES",
-              "android.permission.READ_EXTERNAL_STORAGE",
-              "android.permission.WRITE_EXTERNAL_STORAGE",
+              "android.permission.ACCESS_COARSE_LOCATION"
           ]
 
           existing_perms = {el.get(ns + "name") for el in root.findall("uses-permission")}
@@ -466,7 +190,7 @@ jobs:
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           '
 
-      - name: 9. Write IncomingCallReceiver, KeepAliveService & MainActivity
+      - name: 9. Write Safe Java Classes (IncomingCallReceiver, KeepAliveService, MainActivity)
         run: |
           PKG_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$PKG_DIR"
@@ -505,26 +229,13 @@ jobs:
 
                   wakeDeviceScreen(context);
                   showFullScreenCallNotification(context, callerName, callerNrp, callType);
-
-                  try {
-                      Intent launchIntent = new Intent(context, MainActivity.class);
-                      launchIntent.addFlags(
-                              Intent.FLAG_ACTIVITY_NEW_TASK |
-                              Intent.FLAG_ACTIVITY_REORDER_TO_FRONT |
-                              Intent.FLAG_ACTIVITY_SINGLE_TOP
-                      );
-                      launchIntent.putExtra("incoming_call", true);
-                      launchIntent.putExtra("callerName", callerName);
-                      launchIntent.putExtra("callerNrp", callerNrp);
-                      launchIntent.putExtra("callType", callType);
-                      context.startActivity(launchIntent);
-                  } catch (Exception ignored) {}
               }
 
               private void wakeDeviceScreen(Context context) {
                   try {
                       PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
                       if (pm != null) {
+                          @SuppressWarnings("deprecation")
                           PowerManager.WakeLock wl = pm.newWakeLock(
                                   PowerManager.SCREEN_BRIGHT_WAKE_LOCK |
                                   PowerManager.ACQUIRE_CAUSES_WAKEUP |
@@ -657,8 +368,9 @@ jobs:
                   try {
                       createNotificationChannel();
                       Intent notificationIntent = new Intent(this, MainActivity.class);
+                      int piFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0;
                       PendingIntent pendingIntent = PendingIntent.getActivity(
-                              this, 0, notificationIntent, PendingIntent.FLAG_IMMUTABLE);
+                              this, 0, notificationIntent, piFlags);
 
                       Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
                               .setContentTitle("WhatsappAU Siaga")
@@ -683,6 +395,7 @@ jobs:
 
                       WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
                       if (wm != null) {
+                          @SuppressWarnings("deprecation")
                           int lockMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
                                   ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
                                   : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
@@ -739,57 +452,33 @@ jobs:
           package id.mil.tniau.whatsappau;
 
           import android.Manifest;
-          import android.app.Activity;
-          import android.app.DownloadManager;
           import android.app.KeyguardManager;
           import android.app.NotificationManager;
           import android.content.BroadcastReceiver;
-          import android.content.ClipData;
-          import android.content.ContentValues;
           import android.content.Context;
           import android.content.Intent;
           import android.content.IntentFilter;
           import android.content.pm.PackageManager;
-          import android.graphics.Bitmap;
-          import android.location.Location;
-          import android.location.LocationManager;
-          import android.media.MediaScannerConnection;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
-          import android.os.Environment;
           import android.os.PowerManager;
-          import android.provider.MediaStore;
           import android.provider.Settings;
-          import android.util.Base64;
           import android.view.WindowManager;
-          import android.webkit.DownloadListener;
-          import android.webkit.GeolocationPermissions;
           import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
-          import android.webkit.URLUtil;
-          import android.webkit.ValueCallback;
           import android.webkit.WebChromeClient;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
-          import android.widget.Toast;
           import androidx.core.app.ActivityCompat;
           import androidx.core.content.ContextCompat;
           import com.getcapacitor.BridgeActivity;
-          import java.io.File;
-          import java.io.FileOutputStream;
-          import java.io.OutputStream;
           import java.util.ArrayList;
           import java.util.List;
 
           public class MainActivity extends BridgeActivity {
               public static final String ACTION_PRESENCE_HEARTBEAT = "id.mil.tniau.whatsappau.ACTION_PRESENCE_HEARTBEAT";
-              public static final String ACTION_INCOMING_CALL_WAKEUP = "id.mil.tniau.whatsappau.ACTION_INCOMING_CALL_WAKEUP";
-              private ValueCallback<Uri[]> fileUploadCallback;
-              private PermissionRequest pendingWebPermissionRequest;
-              private static final int FILE_CHOOSER_REQ_CODE = 2002;
-              private static final int CAMERA_CAPTURE_REQ_CODE = 2003;
-              private static final int MEDIA_PERM_REQ_CODE = 2004;
+              private boolean receiverRegistered = false;
 
               private final BroadcastReceiver heartbeatReceiver = new BroadcastReceiver() {
                   @Override
@@ -815,131 +504,25 @@ jobs:
                       } else {
                           registerReceiver(heartbeatReceiver, filter);
                       }
+                      receiverRegistered = true;
                   } catch (Exception ignored) {}
 
                   try {
                       if (this.bridge != null && this.bridge.getWebView() != null) {
                           WebView webView = this.bridge.getWebView();
                           WebSettings ws = webView.getSettings();
-                          ws.setCacheMode(WebSettings.LOAD_DEFAULT);
                           ws.setDomStorageEnabled(true);
-                          ws.setGeolocationEnabled(true);
                           ws.setMediaPlaybackRequiresUserGesture(false);
-                          ws.setAllowFileAccess(true);
-                          ws.setAllowContentAccess(true);
-
                           webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
 
-                          webView.setDownloadListener(new DownloadListener() {
-                              @Override
-                              public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimeType, long contentLength) {
-                                  try {
-                                      String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
-                                      if (url.startsWith("data:")) {
-                                          new AndroidBridge().saveFile(url, fileName, mimeType);
-                                          return;
-                                      }
-                                      if (url.startsWith("blob:")) {
-                                          String js = "fetch('" + url + "').then(r=>r.blob()).then(b=>{const fr=new FileReader();fr.onloadend=()=>window.AndroidBridge.saveFile(fr.result,'" + fileName + "',b.type);fr.readAsDataURL(b);});";
-                                          webView.evaluateJavascript(js, null);
-                                          return;
-                                      }
-                                      new AndroidBridge().downloadHttpUrl(url, fileName);
-                                  } catch (Exception e) {
-                                      Toast.makeText(MainActivity.this, "Gagal mengunduh file", Toast.LENGTH_SHORT).show();
-                                  }
-                              }
-                          });
-
                           webView.setWebChromeClient(new WebChromeClient() {
-                              @Override
-                              public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
-                                  try {
-                                      if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
-                                              && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-                                          ActivityCompat.requestPermissions(MainActivity.this, new String[]{
-                                              Manifest.permission.ACCESS_FINE_LOCATION,
-                                              Manifest.permission.ACCESS_COARSE_LOCATION
-                                          }, 1005);
-                                      }
-                                      callback.invoke(origin, true, false);
-                                  } catch (Exception ignored) {}
-                              }
-
                               @Override
                               public void onPermissionRequest(final PermissionRequest request) {
                                   runOnUiThread(() -> {
                                       try {
-                                          List<String> needed = new ArrayList<>();
-                                          boolean needsCam = false;
-                                          boolean needsMic = false;
-                                          for (String res : request.getResources()) {
-                                              if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
-                                                  needsCam = true;
-                                                  if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                                                      needed.add(Manifest.permission.CAMERA);
-                                                  }
-                                              }
-                                              if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
-                                                  needsMic = true;
-                                                  if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                                                      needed.add(Manifest.permission.RECORD_AUDIO);
-                                                  }
-                                              }
-                                          }
-
-                                          boolean camOk = !needsCam || ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
-                                          boolean micOk = !needsMic || ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
-
-                                          if (camOk && micOk) {
-                                              request.grant(request.getResources());
-                                          } else {
-                                              pendingWebPermissionRequest = request;
-                                              if (!needed.isEmpty()) {
-                                                  ActivityCompat.requestPermissions(MainActivity.this, needed.toArray(new String[0]), MEDIA_PERM_REQ_CODE);
-                                              }
-                                          }
+                                          request.grant(request.getResources());
                                       } catch (Exception ignored) {}
                                   });
-                              }
-
-                              @Override
-                              public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback, FileChooserParams fileChooserParams) {
-                                  if (fileUploadCallback != null) {
-                                      fileUploadCallback.onReceiveValue(null);
-                                  }
-                                  fileUploadCallback = filePathCallback;
-
-                                  boolean wantCamera = fileChooserParams != null && fileChooserParams.isCaptureEnabled();
-                                  if (wantCamera) {
-                                      try {
-                                          if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                                              ActivityCompat.requestPermissions(MainActivity.this, new String[]{Manifest.permission.CAMERA}, 1006);
-                                          }
-                                          Intent camIntent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
-                                          if (camIntent.resolveActivity(getPackageManager()) != null) {
-                                              startActivityForResult(camIntent, CAMERA_CAPTURE_REQ_CODE);
-                                              return true;
-                                          }
-                                      } catch (Exception ignored) {}
-                                  }
-
-                                  try {
-                                      Intent intent = fileChooserParams.createIntent();
-                                      startActivityForResult(intent, FILE_CHOOSER_REQ_CODE);
-                                      return true;
-                                  } catch (Exception e) {
-                                      try {
-                                          Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
-                                          fallback.addCategory(Intent.CATEGORY_OPENABLE);
-                                          fallback.setType("*/*");
-                                          startActivityForResult(Intent.createChooser(fallback, "Pilih File / Foto"), FILE_CHOOSER_REQ_CODE);
-                                          return true;
-                                      } catch (Exception ex) {
-                                          fileUploadCallback = null;
-                                          return false;
-                                      }
-                                  }
                               }
                           });
                       }
@@ -993,55 +576,18 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
-              private void notifyWebMediaPermissionResult(boolean granted) {
-                  try {
-                      if (this.bridge != null && this.bridge.getWebView() != null) {
-                          final String js = "try{window.dispatchEvent(new CustomEvent('waau-media-permission-result',{detail:{granted:" + granted + "}}));}catch(e){}";
-                          this.bridge.getWebView().post(() -> this.bridge.getWebView().evaluateJavascript(js, null));
-                      }
-                  } catch (Exception ignored) {}
-              }
-
-              @Override
-              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-                  boolean allGranted = true;
-                  if (grantResults == null || grantResults.length == 0) {
-                      allGranted = false;
-                  } else {
-                      for (int r : grantResults) {
-                          if (r != PackageManager.PERMISSION_GRANTED) {
-                              allGranted = false;
-                              break;
-                          }
-                      }
-                  }
-
-                  if (requestCode == MEDIA_PERM_REQ_CODE) {
-                      if (pendingWebPermissionRequest != null) {
-                          try {
-                              if (allGranted) {
-                                  pendingWebPermissionRequest.grant(pendingWebPermissionRequest.getResources());
-                              } else {
-                                  pendingWebPermissionRequest.deny();
-                              }
-                          } catch (Exception ignored) {}
-                          pendingWebPermissionRequest = null;
-                      }
-                      notifyWebMediaPermissionResult(allGranted);
-                  } else if (requestCode == 1001) {
-                      notifyWebMediaPermissionResult(allGranted);
-                  }
-              }
-
               @Override
               public void onDestroy() {
-                  try {
-                      unregisterReceiver(heartbeatReceiver);
-                  } catch (Exception ignored) {}
+                  if (receiverRegistered) {
+                      try {
+                          unregisterReceiver(heartbeatReceiver);
+                      } catch (Exception ignored) {}
+                      receiverRegistered = false;
+                  }
                   super.onDestroy();
               }
 
+              @SuppressWarnings("deprecation")
               private void applyLockScreenFlags() {
                   try {
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -1057,60 +603,7 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
-              @Override
-              public void onWindowFocusChanged(boolean hasFocus) {
-                  super.onWindowFocusChanged(hasFocus);
-                  if (hasFocus) {
-                      applyLockScreenFlags();
-                  }
-              }
-
-              @Override
-              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-                  super.onActivityResult(requestCode, resultCode, data);
-                  if (requestCode == CAMERA_CAPTURE_REQ_CODE && fileUploadCallback != null) {
-                      Uri[] results = null;
-                      if (resultCode == Activity.RESULT_OK && data != null) {
-                          if (data.getData() != null) {
-                              results = new Uri[]{data.getData()};
-                          } else if (data.getExtras() != null && data.getExtras().get("data") instanceof Bitmap) {
-                              try {
-                                  Bitmap bmp = (Bitmap) data.getExtras().get("data");
-                                  File cacheDir = getExternalCacheDir();
-                                  if (cacheDir == null) cacheDir = getCacheDir();
-                                  File photoFile = new File(cacheDir, "WhatsappAU_Cam_" + System.currentTimeMillis() + ".jpg");
-                                  FileOutputStream fos = new FileOutputStream(photoFile);
-                                  bmp.compress(Bitmap.CompressFormat.JPEG, 92, fos);
-                                  fos.flush();
-                                  fos.close();
-                                  results = new Uri[]{Uri.fromFile(photoFile)};
-                              } catch (Exception ignored) {}
-                          }
-                      }
-                      fileUploadCallback.onReceiveValue(results);
-                      fileUploadCallback = null;
-                      return;
-                  }
-
-                  if (requestCode == FILE_CHOOSER_REQ_CODE && fileUploadCallback != null) {
-                      Uri[] results = null;
-                      if (resultCode == Activity.RESULT_OK && data != null) {
-                          String dataString = data.getDataString();
-                          ClipData clipData = data.getClipData();
-                          if (clipData != null) {
-                              results = new Uri[clipData.getItemCount()];
-                              for (int i = 0; i < clipData.getItemCount(); i++) {
-                                  results[i] = clipData.getItemAt(i).getUri();
-                              }
-                          } else if (dataString != null) {
-                              results = new Uri[]{Uri.parse(dataString)};
-                          }
-                      }
-                      fileUploadCallback.onReceiveValue(results);
-                      fileUploadCallback = null;
-                  }
-              }
-
+              @SuppressWarnings("deprecation")
               private void wakeAndUnlockScreen() {
                   runOnUiThread(() -> {
                       try {
@@ -1118,7 +611,9 @@ jobs:
                           PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
                           if (pm != null && !pm.isInteractive()) {
                               PowerManager.WakeLock wl = pm.newWakeLock(
-                                      PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                                      PowerManager.SCREEN_BRIGHT_WAKE_LOCK |
+                                      PowerManager.ACQUIRE_CAUSES_WAKEUP |
+                                      PowerManager.ON_AFTER_RELEASE,
                                       "WhatsappAU:CallScreenWakeLock"
                               );
                               wl.acquire(15000);
@@ -1129,9 +624,6 @@ jobs:
                                   km.requestDismissKeyguard(this, null);
                               }
                           }
-                          Intent bringToFront = new Intent(MainActivity.this, MainActivity.class);
-                          bringToFront.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                          startActivity(bringToFront);
                       } catch (Exception ignored) {}
                   });
               }
@@ -1152,9 +644,7 @@ jobs:
                       List<String> needed = new ArrayList<>();
                       String[] perms = {
                           Manifest.permission.CAMERA,
-                          Manifest.permission.RECORD_AUDIO,
-                          Manifest.permission.ACCESS_FINE_LOCATION,
-                          Manifest.permission.ACCESS_COARSE_LOCATION
+                          Manifest.permission.RECORD_AUDIO
                       };
                       for (String p : perms) {
                           if (ContextCompat.checkSelfPermission(this, p) != PackageManager.PERMISSION_GRANTED) {
@@ -1184,128 +674,9 @@ jobs:
 
               public class AndroidBridge {
                   @JavascriptInterface
-                  public boolean ensureMediaPermissions(boolean audio, boolean video) {
-                      final List<String> needed = new ArrayList<>();
-                      if (audio && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                          needed.add(Manifest.permission.RECORD_AUDIO);
-                      }
-                      if (video && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                          needed.add(Manifest.permission.CAMERA);
-                      }
-                      if (needed.isEmpty()) {
-                          notifyWebMediaPermissionResult(true);
-                          return false;
-                      }
-                      runOnUiThread(() -> {
-                          try {
-                              ActivityCompat.requestPermissions(MainActivity.this, needed.toArray(new String[0]), MEDIA_PERM_REQ_CODE);
-                          } catch (Exception e) {
-                              notifyWebMediaPermissionResult(false);
-                          }
-                      });
-                      return true;
-                  }
-
-                  @JavascriptInterface
-                  public String getLastLocation() {
-                      try {
-                          if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
-                                  && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-                              return "";
-                          }
-                          LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
-                          if (lm == null) return "";
-                          Location best = null;
-                          for (String provider : lm.getProviders(true)) {
-                              Location l = lm.getLastKnownLocation(provider);
-                              if (l != null && (best == null || l.getAccuracy() < best.getAccuracy())) {
-                                  best = l;
-                              }
-                          }
-                          if (best != null) {
-                              return "{\"lat\":" + best.getLatitude() + ",\"lng\":" + best.getLongitude() + ",\"accuracy\":" + best.getAccuracy() + "}";
-                          }
-                      } catch (Exception ignored) {}
-                      return "";
-                  }
-
-                  @JavascriptInterface
                   public void wakeForIncomingCall(String callerName, String callerNrp, String callType) {
                       wakeAndUnlockScreen();
                       dispatchIncomingCallToWebView(callerName, callerNrp, callType);
-                  }
-
-                  @JavascriptInterface
-                  public void downloadHttpUrl(String url, String fileName) {
-                      runOnUiThread(() -> {
-                          try {
-                              DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
-                              req.setTitle(fileName);
-                              req.setDescription("Mengunduh dokumen WhatsappAU...");
-                              req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                              req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
-                              DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-                              if (dm != null) {
-                                  dm.enqueue(req);
-                                  Toast.makeText(MainActivity.this, "Mengunduh: " + fileName, Toast.LENGTH_SHORT).show();
-                              }
-                          } catch (Exception e) {
-                              Toast.makeText(MainActivity.this, "Gagal mengunduh dokumen", Toast.LENGTH_SHORT).show();
-                          }
-                      });
-                  }
-
-                  @JavascriptInterface
-                  public String saveFile(String base64Data, String fileName, String mimeType) {
-                      try {
-                          String cleanBase64 = base64Data.contains(",") ? base64Data.split(",")[1] : base64Data;
-                          byte[] bytes = Base64.decode(cleanBase64, Base64.DEFAULT);
-                          String safeName = (fileName == null || fileName.trim().isEmpty())
-                                  ? ("WhatsappAU_Doc_" + System.currentTimeMillis())
-                                  : fileName.trim();
-                          String safeMime = (mimeType == null || mimeType.trim().isEmpty())
-                                  ? "application/octet-stream"
-                                  : mimeType.trim();
-
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                              ContentValues values = new ContentValues();
-                              values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
-                              values.put(MediaStore.Downloads.MIME_TYPE, safeMime);
-                              values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
-                              Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                              if (uri != null) {
-                                  OutputStream os = getContentResolver().openOutputStream(uri);
-                                  if (os != null) {
-                                      os.write(bytes);
-                                      os.flush();
-                                      os.close();
-                                  }
-                                  runOnUiThread(() ->
-                                      Toast.makeText(MainActivity.this, "Dokumen tersimpan di Download: " + safeName, Toast.LENGTH_LONG).show()
-                                  );
-                                  return uri.toString();
-                              }
-                          }
-
-                          File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                          if (!downloadsDir.exists()) downloadsDir.mkdirs();
-                          File outFile = new File(downloadsDir, safeName);
-                          FileOutputStream fos = new FileOutputStream(outFile);
-                          fos.write(bytes);
-                          fos.flush();
-                          fos.close();
-
-                          MediaScannerConnection.scanFile(MainActivity.this, new String[]{outFile.getAbsolutePath()}, null, null);
-                          runOnUiThread(() ->
-                              Toast.makeText(MainActivity.this, "Dokumen tersimpan di Download: " + safeName, Toast.LENGTH_LONG).show()
-                          );
-                          return outFile.getAbsolutePath();
-                      } catch (Exception e) {
-                          runOnUiThread(() ->
-                              Toast.makeText(MainActivity.this, "Gagal menyimpan dokumen: " + e.getMessage(), Toast.LENGTH_LONG).show()
-                          );
-                          return "ERROR:" + e.getMessage();
-                      }
                   }
               }
           }
