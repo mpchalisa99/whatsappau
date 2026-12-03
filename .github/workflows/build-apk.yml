@@ -30,7 +30,7 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Wake-Up Bridge
+      - name: 5. Build Web App & Inject Wake-Up + Media Guard Bridge
         run: |
           npm run build
           python3 -c '
@@ -50,21 +50,59 @@ jobs:
               </style>
               <script>
               (function() {
-                window.waauTriggerIncomingWakeup = function(callerName, callerNrp, callType) {
+                function callNativeBridge(methodName, args) {
                   try {
-                    if (window.AndroidBridge && typeof window.AndroidBridge.wakeForIncomingCall === "function") {
-                      window.AndroidBridge.wakeForIncomingCall(callerName || "", callerNrp || "", callType || "audio");
+                    if (window.AndroidBridge && typeof window.AndroidBridge[methodName] === "function") {
+                      return window.AndroidBridge[methodName].apply(window.AndroidBridge, args || []);
                     }
                   } catch (e) {}
+                  return null;
+                }
+
+                window.waauTriggerIncomingWakeup = function(callerName, callerNrp, callType) {
+                  callNativeBridge("wakeForIncomingCall", [callerName || "", callerNrp || "", callType || "audio"]);
                 };
 
                 window.waauRequestMediaPermissions = function() {
-                  try {
-                    if (window.AndroidBridge && typeof window.AndroidBridge.requestMediaPermissions === "function") {
-                      window.AndroidBridge.requestMediaPermissions();
-                    }
-                  } catch (e) {}
+                  callNativeBridge("requestMediaPermissions", []);
                 };
+
+                window.waauNotifyCallAnswered = function(peerId, callType) {
+                  callNativeBridge("onCallAnswered", [peerId || "", callType || "audio"]);
+                };
+
+                if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
+                  const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+                  navigator.mediaDevices.getUserMedia = async function(constraints) {
+                    try {
+                      return await origGetUserMedia(constraints);
+                    } catch (err) {
+                      window.waauRequestMediaPermissions();
+                      if (constraints && constraints.video) {
+                        try {
+                          const audioOnly = {
+                            audio: constraints.audio !== undefined ? constraints.audio : true,
+                            video: false
+                          };
+                          const fallbackStream = await origGetUserMedia(audioOnly);
+                          window.dispatchEvent(new CustomEvent("waau-media-fallback", {
+                            detail: { reason: err && err.name ? err.name : "MediaError", mode: "audio-only" }
+                          }));
+                          return fallbackStream;
+                        } catch (err2) {
+                          window.dispatchEvent(new CustomEvent("waau-media-error", {
+                            detail: { error: err2 && err2.message ? err2.message : String(err2 || err) }
+                          }));
+                          throw err2;
+                        }
+                      }
+                      window.dispatchEvent(new CustomEvent("waau-media-error", {
+                        detail: { error: err && err.message ? err.message : String(err) }
+                      }));
+                      throw err;
+                    }
+                  };
+                }
 
                 function pulseLocalKeepAlive() {
                   try {
@@ -75,9 +113,11 @@ jobs:
                   } catch (e) {}
                 }
 
-                setInterval(pulseLocalKeepAlive, 15000);
+                setInterval(pulseLocalKeepAlive, 10000);
                 window.addEventListener("load", pulseLocalKeepAlive);
-                document.addEventListener("visibilitychange", pulseLocalKeepAlive);
+                document.addEventListener("visibilitychange", function() {
+                  if (!document.hidden) pulseLocalKeepAlive();
+                });
               })();
               </script>
               """
@@ -218,18 +258,22 @@ jobs:
           cat << 'EOF' > "$PKG_DIR/IncomingCallReceiver.java"
           package id.mil.tniau.whatsappau;
 
+          import android.app.Notification;
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
           import android.app.PendingIntent;
           import android.content.BroadcastReceiver;
           import android.content.Context;
           import android.content.Intent;
+          import android.media.AudioAttributes;
+          import android.media.RingtoneManager;
+          import android.net.Uri;
           import android.os.Build;
           import android.os.PowerManager;
           import androidx.core.app.NotificationCompat;
 
           public class IncomingCallReceiver extends BroadcastReceiver {
-              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel";
+              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v2";
               public static final int CALL_NOTIF_ID = 2026;
 
               @Override
@@ -248,10 +292,10 @@ jobs:
                       if (pm != null) {
                           @SuppressWarnings("deprecation")
                           PowerManager.WakeLock wl = pm.newWakeLock(
-                                  PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                                  PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
                                   "WhatsappAU:CallWakeLock"
                           );
-                          wl.acquire(10000);
+                          wl.acquire(15000);
                       }
                   } catch (Exception ignored) {}
 
@@ -259,17 +303,33 @@ jobs:
                       NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
                       if (nm == null) return;
 
+                      Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                      if (ringtoneUri == null) {
+                          ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                      }
+
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                           NotificationChannel channel = new NotificationChannel(
                                   CHANNEL_ID,
                                   "WhatsappAU Panggilan Masuk",
                                   NotificationManager.IMPORTANCE_HIGH
                           );
+                          channel.setDescription("Notifikasi layar kunci dan dering panggilan masuk WhatsappAU");
+                          channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                          channel.enableVibration(true);
+                          channel.setVibrationPattern(new long[]{0, 600, 300, 600, 300, 800});
+                          if (ringtoneUri != null) {
+                              AudioAttributes attrs = new AudioAttributes.Builder()
+                                      .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                                      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                      .build();
+                              channel.setSound(ringtoneUri, attrs);
+                          }
                           nm.createNotificationChannel(channel);
                       }
 
                       Intent targetIntent = new Intent(context, MainActivity.class);
-                      targetIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                      targetIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                       targetIntent.putExtra("incoming_call", true);
                       targetIntent.putExtra("callerName", callerName);
                       targetIntent.putExtra("callerNrp", callerNrp);
@@ -281,20 +341,30 @@ jobs:
 
                       String title = callerName + (callerNrp.isEmpty() ? "" : " (" + callerNrp + ")");
                       String text = "video".equalsIgnoreCase(callType)
-                              ? "Panggilan video masuk"
-                              : "Panggilan suara masuk";
+                              ? "Panggilan video masuk — ketuk untuk membuka"
+                              : "Panggilan suara masuk — ketuk untuk membuka";
 
                       NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_ID)
                               .setSmallIcon(android.R.drawable.sym_call_incoming)
                               .setContentTitle(title)
                               .setContentText(text)
-                              .setPriority(NotificationCompat.PRIORITY_HIGH)
+                              .setPriority(NotificationCompat.PRIORITY_MAX)
                               .setCategory(NotificationCompat.CATEGORY_CALL)
+                              .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                              .setVibrate(new long[]{0, 600, 300, 600, 300, 800})
                               .setAutoCancel(true)
                               .setFullScreenIntent(pendingIntent, true)
                               .setContentIntent(pendingIntent);
 
+                      if (ringtoneUri != null) {
+                          builder.setSound(ringtoneUri);
+                      }
+
                       nm.notify(CALL_NOTIF_ID, builder.build());
+
+                      try {
+                          context.startActivity(targetIntent);
+                      } catch (Exception ignored) {}
                   } catch (Exception ignored) {}
               }
           }
@@ -332,7 +402,7 @@ jobs:
                           i.setPackage(getPackageName());
                           sendBroadcast(i);
                       } catch (Exception ignored) {}
-                      handler.postDelayed(this, 15000);
+                      handler.postDelayed(this, 10000);
                   }
               };
 
@@ -401,13 +471,16 @@ jobs:
           package id.mil.tniau.whatsappau;
 
           import android.Manifest;
+          import android.app.NotificationManager;
           import android.content.BroadcastReceiver;
           import android.content.Context;
           import android.content.Intent;
           import android.content.IntentFilter;
           import android.content.pm.PackageManager;
+          import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
+          import android.provider.Settings;
           import android.view.WindowManager;
           import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
@@ -463,7 +536,12 @@ jobs:
                               public void onPermissionRequest(final PermissionRequest request) {
                                   runOnUiThread(() -> {
                                       try {
-                                          request.grant(request.getResources());
+                                          if (hasCameraAndMicPermission()) {
+                                              request.grant(request.getResources());
+                                          } else {
+                                              requestBasicPermissions();
+                                              request.deny();
+                                          }
                                       } catch (Exception ignored) {}
                                   });
                               }
@@ -472,6 +550,7 @@ jobs:
                   } catch (Exception ignored) {}
 
                   requestBasicPermissions();
+                  ensureFullScreenIntentPermission();
                   startKeepAlive();
                   forwardCallIntent(getIntent());
               }
@@ -498,11 +577,12 @@ jobs:
               public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
                   super.onRequestPermissionsResult(requestCode, permissions, grantResults);
                   try {
+                      boolean granted = hasCameraAndMicPermission();
                       if (requestCode == 1001 && bridge != null && bridge.getWebView() != null) {
                           bridge.getWebView().post(() -> {
                               try {
                                   bridge.getWebView().evaluateJavascript(
-                                          "try{window.dispatchEvent(new CustomEvent('waau-permissions-updated',{detail:{granted:true}}));}catch(e){}",
+                                          "try{window.dispatchEvent(new CustomEvent('waau-permissions-updated',{detail:{granted:" + granted + "}}));}catch(e){}",
                                           null
                                   );
                               } catch (Exception ignored) {}
@@ -537,6 +617,12 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
+              private boolean hasCameraAndMicPermission() {
+                  boolean cam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+                  boolean mic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+                  return cam && mic;
+              }
+
               private void requestBasicPermissions() {
                   try {
                       List<String> perms = new ArrayList<>();
@@ -553,6 +639,20 @@ jobs:
                       }
                       if (!perms.isEmpty()) {
                           ActivityCompat.requestPermissions(this, perms.toArray(new String[0]), 1001);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void ensureFullScreenIntentPermission() {
+                  try {
+                      if (Build.VERSION.SDK_INT >= 34) {
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          if (nm != null && !nm.canUseFullScreenIntent()) {
+                              Intent intent = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                                      Uri.parse("package:" + getPackageName()));
+                              intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                              startActivity(intent);
+                          }
                       }
                   } catch (Exception ignored) {}
               }
@@ -590,6 +690,19 @@ jobs:
                   @JavascriptInterface
                   public void requestMediaPermissions() {
                       runOnUiThread(() -> requestBasicPermissions());
+                  }
+
+                  @JavascriptInterface
+                  public void onCallAnswered(String peerId, String callType) {
+                      runOnUiThread(() -> {
+                          applyWakeFlags();
+                          if (bridge != null && bridge.getWebView() != null) {
+                              String safePeer = (peerId == null ? "" : peerId).replace("'", "\\'");
+                              String safeType = (callType == null ? "audio" : callType).replace("'", "\\'");
+                              String js = "try{window.dispatchEvent(new CustomEvent('waau-call-answered',{detail:{peerId:'" + safePeer + "',callType:'" + safeType + "'}}));}catch(e){}";
+                              bridge.getWebView().post(() -> bridge.getWebView().evaluateJavascript(js, null));
+                          }
+                      });
                   }
               }
           }
