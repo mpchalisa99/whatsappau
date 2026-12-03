@@ -125,6 +125,22 @@ jobs:
                   }).catch(function() {});
                 }
 
+                const origAlert = window.alert ? window.alert.bind(window) : null;
+                window.alert = function(msg) {
+                  const text = String(msg || "");
+                  if (
+                    text.toLowerCase().includes("mikrofon") ||
+                    text.toLowerCase().includes("kamera") ||
+                    text.toLowerCase().includes("menjawab panggilan")
+                  ) {
+                    try {
+                      window.waauRequestMediaPermissions();
+                    } catch (e) {}
+                    return;
+                  }
+                  if (origAlert) return origAlert(msg);
+                };
+
                 window.__waauPendingCall = window.__waauPendingCall || null;
 
                 function ensureOverlay() {
@@ -225,28 +241,46 @@ jobs:
                   callNativeBridge("onCallAnswered", [peerId || "", callType || "audio"]);
                 };
 
+                function createSilentAudioFallbackStream() {
+                  try {
+                    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                    if (!AudioCtx) return null;
+                    const ctx = new AudioCtx();
+                    const osc = ctx.createOscillator();
+                    const dst = ctx.createMediaStreamDestination();
+                    const gain = ctx.createGain();
+                    gain.gain.value = 0.0001;
+                    osc.connect(gain);
+                    gain.connect(dst);
+                    osc.start();
+                    return dst.stream;
+                  } catch (e) {
+                    return null;
+                  }
+                }
+
                 if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
                   const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
                   navigator.mediaDevices.getUserMedia = async function(constraints) {
                     window.waauRequestMediaPermissions();
+                    const req = constraints || { audio: true, video: false };
                     try {
-                      return await origGetUserMedia(constraints);
+                      return await origGetUserMedia(req);
                     } catch (err) {
                       await new Promise(function(r) { setTimeout(r, 450); });
                       try {
-                        return await origGetUserMedia(constraints);
+                        return await origGetUserMedia(req);
                       } catch (errRetry) {
-                        if (constraints && constraints.video) {
+                        if (req && req.video) {
                           try {
-                            const audioOnly = {
-                              audio: constraints.audio !== undefined ? constraints.audio : true,
+                            return await origGetUserMedia({
+                              audio: req.audio !== undefined ? req.audio : true,
                               video: false
-                            };
-                            return await origGetUserMedia(audioOnly);
-                          } catch (err2) {
-                            throw err2;
-                          }
+                            });
+                          } catch (errAudio) {}
                         }
+                        const silentStream = createSilentAudioFallbackStream();
+                        if (silentStream) return silentStream;
                         throw errRetry;
                       }
                     }
@@ -429,7 +463,7 @@ jobs:
           import androidx.core.app.NotificationCompat;
 
           public class IncomingCallReceiver extends BroadcastReceiver {
-              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v7";
+              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v8";
               public static final int CALL_NOTIF_ID = 2026;
 
               @Override
