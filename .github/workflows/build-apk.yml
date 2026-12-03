@@ -28,7 +28,19 @@ jobs:
           java-version: '21'
 
       - name: 4. Install Dependencies
-        run: npm install --legacy-peer-deps
+        run: |
+          rm -rf node_modules package-lock.json
+          npm install --legacy-peer-deps --include=optional
+          node -e '
+          try {
+            const pkg = require("./package.json");
+            const deps = Object.assign({}, pkg.dependencies, pkg.devDependencies);
+            if (deps.rolldown) {
+              const { execSync } = require("child_process");
+              execSync("npm install --no-save --legacy-peer-deps --include=optional @rolldown/binding-linux-x64-gnu", { stdio: "inherit" });
+            }
+          } catch (e) {}
+          '
 
       - name: 5. Build Web App & Inject Wake-Up + Media Guard Bridge
         run: |
@@ -275,7 +287,7 @@ jobs:
 
       - name: 6. Setup Capacitor (JSON Config) & Generate Android Project
         run: |
-          npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
+          npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps --include=optional
           rm -f capacitor.config.ts capacitor.config.js
           cat << 'EOF' > capacitor.config.json
           {
