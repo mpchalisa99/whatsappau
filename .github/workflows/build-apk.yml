@@ -27,10 +27,35 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: 4. Install Dependencies & Build Web App
+      - name: 4. Install Dependencies & Build Optimized Web App
         run: |
           npm install --legacy-peer-deps --include=optional
           npm run build
+          python3 -c '
+          import os
+
+          index_path = "dist/index.html"
+          if os.path.exists(index_path):
+              with open(index_path, "r", encoding="utf-8") as f:
+                  html = f.read()
+
+              perf_head = """
+              <link rel="preconnect" href="https://0.peerjs.com" crossorigin>
+              <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
+              <link rel="preconnect" href="https://fcm.googleapis.com" crossorigin>
+              <style>
+                html, body {
+                  background-color: #090d16;
+                  overscroll-behavior: none;
+                  -webkit-tap-highlight-color: transparent;
+                }
+              </style>
+              """
+              if "0.peerjs.com" not in html:
+                  html = html.replace("<head>", "<head>\n" + perf_head)
+                  with open(index_path, "w", encoding="utf-8") as f:
+                      f.write(html)
+          '
 
       - name: 5. Setup Capacitor & Sync Android
         run: |
