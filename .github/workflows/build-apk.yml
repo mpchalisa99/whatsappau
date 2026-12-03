@@ -66,7 +66,7 @@ jobs:
                   display: none;
                   align-items: center;
                   justify-content: center;
-                  background: rgba(10, 15, 28, 0.92);
+                  background: rgba(10, 15, 28, 0.94);
                   color: #ffffff;
                   font-family: system-ui, -apple-system, sans-serif;
                   padding: 24px;
@@ -78,11 +78,11 @@ jobs:
                   width: 100%;
                   max-width: 380px;
                   background: #141c2f;
-                  border: 1px solid rgba(255,255,255,0.16);
+                  border: 1px solid rgba(255,255,255,0.18);
                   border-radius: 18px;
                   padding: 24px;
                   text-align: center;
-                  box-shadow: 0 20px 50px rgba(0,0,0,0.6);
+                  box-shadow: 0 20px 50px rgba(0,0,0,0.65);
                 }
                 .waau-overlay-title {
                   font-size: 20px;
@@ -119,6 +119,12 @@ jobs:
               </style>
               <script>
               (function() {
+                if ("serviceWorker" in navigator) {
+                  navigator.serviceWorker.getRegistrations().then(function(regs) {
+                    regs.forEach(function(r) { r.unregister(); });
+                  }).catch(function() {});
+                }
+
                 window.__waauPendingCall = window.__waauPendingCall || null;
 
                 function ensureOverlay() {
@@ -236,21 +242,11 @@ jobs:
                               audio: constraints.audio !== undefined ? constraints.audio : true,
                               video: false
                             };
-                            const fallbackStream = await origGetUserMedia(audioOnly);
-                            window.dispatchEvent(new CustomEvent("waau-media-fallback", {
-                              detail: { reason: errRetry && errRetry.name ? errRetry.name : "MediaError", mode: "audio-only" }
-                            }));
-                            return fallbackStream;
+                            return await origGetUserMedia(audioOnly);
                           } catch (err2) {
-                            window.dispatchEvent(new CustomEvent("waau-media-error", {
-                              detail: { error: err2 && err2.message ? err2.message : String(err2 || errRetry) }
-                            }));
                             throw err2;
                           }
                         }
-                        window.dispatchEvent(new CustomEvent("waau-media-error", {
-                          detail: { error: errRetry && errRetry.message ? errRetry.message : String(errRetry || err) }
-                        }));
                         throw errRetry;
                       }
                     }
@@ -433,7 +429,7 @@ jobs:
           import androidx.core.app.NotificationCompat;
 
           public class IncomingCallReceiver extends BroadcastReceiver {
-              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v6";
+              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v7";
               public static final int CALL_NOTIF_ID = 2026;
 
               @Override
