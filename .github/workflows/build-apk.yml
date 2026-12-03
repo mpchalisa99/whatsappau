@@ -50,6 +50,28 @@ jobs:
               </style>
               <script>
               (function() {
+                window.__waauPendingCall = window.__waauPendingCall || null;
+
+                function emitIncomingCallEvent(detail) {
+                  if (!detail) return;
+                  window.__waauPendingCall = detail;
+                  try {
+                    window.dispatchEvent(new CustomEvent("native-incoming-call", { detail: detail }));
+                  } catch (e) {}
+                }
+
+                window.addEventListener("native-incoming-call", function(ev) {
+                  if (ev && ev.detail) {
+                    window.__waauPendingCall = ev.detail;
+                  }
+                });
+
+                window.waauConsumePendingCall = function() {
+                  const cur = window.__waauPendingCall;
+                  window.__waauPendingCall = null;
+                  return cur;
+                };
+
                 function callNativeBridge(methodName, args) {
                   try {
                     if (window.AndroidBridge && typeof window.AndroidBridge[methodName] === "function") {
@@ -60,7 +82,13 @@ jobs:
                 }
 
                 window.waauTriggerIncomingWakeup = function(callerName, callerNrp, callType) {
-                  callNativeBridge("wakeForIncomingCall", [callerName || "", callerNrp || "", callType || "audio"]);
+                  const detail = {
+                    callerName: callerName || "Panggilan Masuk",
+                    callerNrp: callerNrp || "",
+                    callType: callType || "audio"
+                  };
+                  emitIncomingCallEvent(detail);
+                  callNativeBridge("wakeForIncomingCall", [detail.callerName, detail.callerNrp, detail.callType]);
                 };
 
                 window.waauRequestMediaPermissions = function() {
@@ -110,6 +138,9 @@ jobs:
                     window.dispatchEvent(new CustomEvent("waau-keepalive-tick", {
                       detail: { online: true, mode: "wakeup-ready", ts: Date.now() }
                     }));
+                    if (window.__waauPendingCall) {
+                      emitIncomingCallEvent(window.__waauPendingCall);
+                    }
                   } catch (e) {}
                 }
 
@@ -273,7 +304,7 @@ jobs:
           import androidx.core.app.NotificationCompat;
 
           public class IncomingCallReceiver extends BroadcastReceiver {
-              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v2";
+              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v3";
               public static final int CALL_NOTIF_ID = 2026;
 
               @Override
@@ -292,7 +323,7 @@ jobs:
                       if (pm != null) {
                           @SuppressWarnings("deprecation")
                           PowerManager.WakeLock wl = pm.newWakeLock(
-                                  PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                                  PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
                                   "WhatsappAU:CallWakeLock"
                           );
                           wl.acquire(15000);
@@ -314,7 +345,7 @@ jobs:
                                   "WhatsappAU Panggilan Masuk",
                                   NotificationManager.IMPORTANCE_HIGH
                           );
-                          channel.setDescription("Notifikasi layar kunci dan dering panggilan masuk WhatsappAU");
+                          channel.setDescription("Notifikasi panggilan masuk layar kunci WhatsappAU");
                           channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
                           channel.enableVibration(true);
                           channel.setVibrationPattern(new long[]{0, 600, 300, 600, 300, 800});
@@ -329,7 +360,7 @@ jobs:
                       }
 
                       Intent targetIntent = new Intent(context, MainActivity.class);
-                      targetIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                      targetIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                       targetIntent.putExtra("incoming_call", true);
                       targetIntent.putExtra("callerName", callerName);
                       targetIntent.putExtra("callerNrp", callerNrp);
@@ -361,10 +392,6 @@ jobs:
                       }
 
                       nm.notify(CALL_NOTIF_ID, builder.build());
-
-                      try {
-                          context.startActivity(targetIntent);
-                      } catch (Exception ignored) {}
                   } catch (Exception ignored) {}
               }
           }
@@ -471,22 +498,20 @@ jobs:
           package id.mil.tniau.whatsappau;
 
           import android.Manifest;
-          import android.app.NotificationManager;
           import android.content.BroadcastReceiver;
           import android.content.Context;
           import android.content.Intent;
           import android.content.IntentFilter;
           import android.content.pm.PackageManager;
-          import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
-          import android.provider.Settings;
           import android.view.WindowManager;
           import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
           import android.webkit.WebChromeClient;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
+          import android.webkit.WebViewClient;
           import androidx.core.app.ActivityCompat;
           import androidx.core.content.ContextCompat;
           import com.getcapacitor.BridgeActivity;
@@ -496,6 +521,9 @@ jobs:
           public class MainActivity extends BridgeActivity {
               public static final String ACTION_PRESENCE_HEARTBEAT = "id.mil.tniau.whatsappau.ACTION_PRESENCE_HEARTBEAT";
               private boolean isReceiverRegistered = false;
+              private String pendingCallerName = null;
+              private String pendingCallerNrp = null;
+              private String pendingCallType = null;
 
               private final BroadcastReceiver heartbeatReceiver = new BroadcastReceiver() {
                   @Override
@@ -546,20 +574,45 @@ jobs:
                                   });
                               }
                           });
+                          webView.setWebViewClient(new WebViewClient() {
+                              @Override
+                              public void onPageFinished(WebView view, String url) {
+                                  super.onPageFinished(view, url);
+                                  flushPendingCall();
+                              }
+                          });
                       }
                   } catch (Exception ignored) {}
 
-                  requestBasicPermissions();
-                  ensureFullScreenIntentPermission();
-                  startKeepAlive();
-                  forwardCallIntent(getIntent());
+                  try {
+                      requestBasicPermissions();
+                  } catch (Exception ignored) {}
+
+                  try {
+                      startKeepAlive();
+                  } catch (Exception ignored) {}
+
+                  try {
+                      forwardCallIntent(getIntent());
+                  } catch (Exception ignored) {}
               }
 
               @Override
               protected void onNewIntent(Intent intent) {
                   super.onNewIntent(intent);
-                  setIntent(intent);
-                  forwardCallIntent(intent);
+                  try {
+                      setIntent(intent);
+                      forwardCallIntent(intent);
+                  } catch (Exception ignored) {}
+              }
+
+              @Override
+              public void onResume() {
+                  super.onResume();
+                  try {
+                      applyWakeFlags();
+                      flushPendingCall();
+                  } catch (Exception ignored) {}
               }
 
               @Override
@@ -643,27 +696,18 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
-              private void ensureFullScreenIntentPermission() {
-                  try {
-                      if (Build.VERSION.SDK_INT >= 34) {
-                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                          if (nm != null && !nm.canUseFullScreenIntent()) {
-                              Intent intent = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
-                                      Uri.parse("package:" + getPackageName()));
-                              intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                              startActivity(intent);
-                          }
-                      }
-                  } catch (Exception ignored) {}
-              }
-
               private void forwardCallIntent(Intent intent) {
                   if (intent == null || !intent.getBooleanExtra("incoming_call", false)) return;
                   applyWakeFlags();
-                  String callerName = intent.getStringExtra("callerName");
-                  String callerNrp = intent.getStringExtra("callerNrp");
-                  String callType = intent.getStringExtra("callType");
-                  dispatchIncomingCall(callerName, callerNrp, callType);
+                  pendingCallerName = intent.getStringExtra("callerName");
+                  pendingCallerNrp = intent.getStringExtra("callerNrp");
+                  pendingCallType = intent.getStringExtra("callType");
+                  flushPendingCall();
+              }
+
+              private void flushPendingCall() {
+                  if (pendingCallerName == null && pendingCallerNrp == null && pendingCallType == null) return;
+                  dispatchIncomingCall(pendingCallerName, pendingCallerNrp, pendingCallType);
               }
 
               private void dispatchIncomingCall(String callerName, String callerNrp, String callType) {
@@ -672,7 +716,7 @@ jobs:
                           String safeName = (callerName == null ? "" : callerName).replace("'", "\\'");
                           String safeNrp = (callerNrp == null ? "" : callerNrp).replace("'", "\\'");
                           String safeType = (callType == null ? "audio" : callType).replace("'", "\\'");
-                          String js = "try{window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:{callerName:'" + safeName + "',callerNrp:'" + safeNrp + "',callType:'" + safeType + "'}}));}catch(e){}";
+                          String js = "try{window.__waauPendingCall={callerName:'" + safeName + "',callerNrp:'" + safeNrp + "',callType:'" + safeType + "'};window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:window.__waauPendingCall}));}catch(e){}";
                           bridge.getWebView().post(() -> bridge.getWebView().evaluateJavascript(js, null));
                       }
                   } catch (Exception ignored) {}
@@ -683,7 +727,10 @@ jobs:
                   public void wakeForIncomingCall(String callerName, String callerNrp, String callType) {
                       runOnUiThread(() -> {
                           applyWakeFlags();
-                          dispatchIncomingCall(callerName, callerNrp, callType);
+                          pendingCallerName = callerName;
+                          pendingCallerNrp = callerNrp;
+                          pendingCallType = callType;
+                          flushPendingCall();
                       });
                   }
 
@@ -696,10 +743,13 @@ jobs:
                   public void onCallAnswered(String peerId, String callType) {
                       runOnUiThread(() -> {
                           applyWakeFlags();
+                          pendingCallerName = null;
+                          pendingCallerNrp = null;
+                          pendingCallType = null;
                           if (bridge != null && bridge.getWebView() != null) {
                               String safePeer = (peerId == null ? "" : peerId).replace("'", "\\'");
                               String safeType = (callType == null ? "audio" : callType).replace("'", "\\'");
-                              String js = "try{window.dispatchEvent(new CustomEvent('waau-call-answered',{detail:{peerId:'" + safePeer + "',callType:'" + safeType + "'}}));}catch(e){}";
+                              String js = "try{window.__waauPendingCall=null;window.dispatchEvent(new CustomEvent('waau-call-answered',{detail:{peerId:'" + safePeer + "',callType:'" + safeType + "'}}));}catch(e){}";
                               bridge.getWebView().post(() -> bridge.getWebView().evaluateJavascript(js, null));
                           }
                       });
