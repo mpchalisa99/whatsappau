@@ -157,6 +157,7 @@ jobs:
                   with open(index_path, "w", encoding="utf-8") as f:
                       f.write(html)
           '
+          test -f dist/index.html || (echo "dist/index.html missing!" && exit 1)
 
       - name: 6. Setup Capacitor (JSON Config) & Generate Android Project
         run: |
@@ -253,6 +254,7 @@ jobs:
           app = root.find("application")
           if app is not None:
               app.set(ns + "hardwareAccelerated", "true")
+              app.set(ns + "usesCleartextTraffic", "true")
               for act in app.findall("activity"):
                   if act.get(ns + "name") in [".MainActivity", "id.mil.tniau.whatsappau.MainActivity"]:
                       act.set(ns + "showWhenLocked", "true")
@@ -304,7 +306,7 @@ jobs:
           import androidx.core.app.NotificationCompat;
 
           public class IncomingCallReceiver extends BroadcastReceiver {
-              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v3";
+              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v4";
               public static final int CALL_NOTIF_ID = 2026;
 
               @Override
@@ -505,13 +507,14 @@ jobs:
           import android.content.pm.PackageManager;
           import android.os.Build;
           import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.view.WindowManager;
           import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
           import android.webkit.WebChromeClient;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
-          import android.webkit.WebViewClient;
           import androidx.core.app.ActivityCompat;
           import androidx.core.content.ContextCompat;
           import com.getcapacitor.BridgeActivity;
@@ -524,6 +527,7 @@ jobs:
               private String pendingCallerName = null;
               private String pendingCallerNrp = null;
               private String pendingCallType = null;
+              private final Handler retryHandler = new Handler(Looper.getMainLooper());
 
               private final BroadcastReceiver heartbeatReceiver = new BroadcastReceiver() {
                   @Override
@@ -574,13 +578,6 @@ jobs:
                                   });
                               }
                           });
-                          webView.setWebViewClient(new WebViewClient() {
-                              @Override
-                              public void onPageFinished(WebView view, String url) {
-                                  super.onPageFinished(view, url);
-                                  flushPendingCall();
-                              }
-                          });
                       }
                   } catch (Exception ignored) {}
 
@@ -594,6 +591,8 @@ jobs:
 
                   try {
                       forwardCallIntent(getIntent());
+                      retryHandler.postDelayed(this::flushPendingCall, 1500);
+                      retryHandler.postDelayed(this::flushPendingCall, 3500);
                   } catch (Exception ignored) {}
               }
 
@@ -617,6 +616,7 @@ jobs:
 
               @Override
               public void onDestroy() {
+                  retryHandler.removeCallbacksAndMessages(null);
                   if (isReceiverRegistered) {
                       try {
                           unregisterReceiver(heartbeatReceiver);
@@ -786,7 +786,9 @@ jobs:
           fi
 
       - name: 11. Sync Web Assets to Android
-        run: npx cap sync android
+        run: |
+          npx cap sync android
+          test -f android/app/src/main/assets/public/index.html || (echo "Synced index.html missing!" && exit 1)
 
       - name: 12. Assemble Debug APK
         run: |
