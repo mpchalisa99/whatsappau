@@ -47,10 +47,114 @@ jobs:
                 [role="dialog"], [aria-modal="true"], .modal, .incoming-call, .call-modal {
                   z-index: 999999 !important;
                 }
+                #waau-native-call-overlay {
+                  position: fixed;
+                  inset: 0;
+                  z-index: 2147483647;
+                  display: none;
+                  align-items: center;
+                  justify-content: center;
+                  background: rgba(10, 15, 28, 0.92);
+                  color: #ffffff;
+                  font-family: system-ui, -apple-system, sans-serif;
+                  padding: 24px;
+                }
+                #waau-native-call-overlay.active {
+                  display: flex;
+                }
+                .waau-overlay-card {
+                  width: 100%;
+                  max-width: 380px;
+                  background: #141c2f;
+                  border: 1px solid rgba(255,255,255,0.16);
+                  border-radius: 18px;
+                  padding: 24px;
+                  text-align: center;
+                  box-shadow: 0 20px 50px rgba(0,0,0,0.6);
+                }
+                .waau-overlay-title {
+                  font-size: 20px;
+                  font-weight: 700;
+                  margin-bottom: 6px;
+                }
+                .waau-overlay-sub {
+                  font-size: 13px;
+                  color: #cbd5e1;
+                  margin-bottom: 20px;
+                }
+                .waau-overlay-actions {
+                  display: flex;
+                  gap: 12px;
+                  justify-content: center;
+                }
+                .waau-btn {
+                  flex: 1;
+                  padding: 12px 16px;
+                  border-radius: 12px;
+                  border: none;
+                  font-size: 14px;
+                  font-weight: 600;
+                  cursor: pointer;
+                }
+                .waau-btn-accept {
+                  background: #16a34a;
+                  color: #ffffff;
+                }
+                .waau-btn-dismiss {
+                  background: #334155;
+                  color: #f8fafc;
+                }
               </style>
               <script>
               (function() {
                 window.__waauPendingCall = window.__waauPendingCall || null;
+
+                function ensureOverlay() {
+                  let el = document.getElementById("waau-native-call-overlay");
+                  if (!el && document.body) {
+                    el = document.createElement("div");
+                    el.id = "waau-native-call-overlay";
+                    el.innerHTML =
+                      "<div class=\\"waau-overlay-card\\">" +
+                        "<div id=\\"waau-ov-caller\\" class=\\"waau-overlay-title\\">Panggilan Masuk</div>" +
+                        "<div id=\\"waau-ov-meta\\" class=\\"waau-overlay-sub\\">Menunggu respon...</div>" +
+                        "<div class=\\"waau-overlay-actions\\">" +
+                          "<button id=\\"waau-ov-accept\\" class=\\"waau-btn waau-btn-accept\\" type=\\"button\\">Jawab</button>" +
+                          "<button id=\\"waau-ov-dismiss\\" class=\\"waau-btn waau-btn-dismiss\\" type=\\"button\\">Tutup</button>" +
+                        "</div>" +
+                      "</div>";
+                    document.body.appendChild(el);
+
+                    document.getElementById("waau-ov-accept").addEventListener("click", function() {
+                      const detail = window.__waauPendingCall || { callerName: "Panggilan Masuk", callerNrp: "", callType: "audio" };
+                      window.waauRequestMediaPermissions();
+                      window.waauNotifyCallAnswered(detail.callerName || "", detail.callType || "audio");
+                      try {
+                        window.dispatchEvent(new CustomEvent("waau-accept-incoming-call", { detail: detail }));
+                      } catch (e) {}
+                      el.classList.remove("active");
+                    });
+
+                    document.getElementById("waau-ov-dismiss").addEventListener("click", function() {
+                      window.__waauPendingCall = null;
+                      el.classList.remove("active");
+                    });
+                  }
+                  return el;
+                }
+
+                function showOverlay(detail) {
+                  const el = ensureOverlay();
+                  if (!el || !detail) return;
+                  const callerEl = document.getElementById("waau-ov-caller");
+                  const metaEl = document.getElementById("waau-ov-meta");
+                  const namePart = detail.callerName || "Panggilan Masuk";
+                  const nrpPart = detail.callerNrp ? " (" + detail.callerNrp + ")" : "";
+                  const typePart = (detail.callType || "audio").toLowerCase() === "video" ? "Panggilan Video Masuk" : "Panggilan Suara Masuk";
+                  if (callerEl) callerEl.textContent = namePart + nrpPart;
+                  if (metaEl) metaEl.textContent = typePart;
+                  el.classList.add("active");
+                }
 
                 function emitIncomingCallEvent(detail) {
                   if (!detail) return;
@@ -58,17 +162,21 @@ jobs:
                   try {
                     window.dispatchEvent(new CustomEvent("native-incoming-call", { detail: detail }));
                   } catch (e) {}
+                  showOverlay(detail);
                 }
 
                 window.addEventListener("native-incoming-call", function(ev) {
                   if (ev && ev.detail) {
                     window.__waauPendingCall = ev.detail;
+                    showOverlay(ev.detail);
                   }
                 });
 
                 window.waauConsumePendingCall = function() {
                   const cur = window.__waauPendingCall;
                   window.__waauPendingCall = null;
+                  const el = document.getElementById("waau-native-call-overlay");
+                  if (el) el.classList.remove("active");
                   return cur;
                 };
 
@@ -106,7 +214,7 @@ jobs:
                     try {
                       return await origGetUserMedia(constraints);
                     } catch (err) {
-                      await new Promise(function(r) { setTimeout(r, 400); });
+                      await new Promise(function(r) { setTimeout(r, 450); });
                       try {
                         return await origGetUserMedia(constraints);
                       } catch (errRetry) {
@@ -139,12 +247,13 @@ jobs:
 
                 function pulseLocalKeepAlive() {
                   try {
+                    ensureOverlay();
                     window.dispatchEvent(new Event("online"));
                     window.dispatchEvent(new CustomEvent("waau-keepalive-tick", {
                       detail: { online: true, mode: "wakeup-ready", ts: Date.now() }
                     }));
                     if (window.__waauPendingCall) {
-                      emitIncomingCallEvent(window.__waauPendingCall);
+                      showOverlay(window.__waauPendingCall);
                     }
                   } catch (e) {}
                 }
@@ -312,7 +421,7 @@ jobs:
           import androidx.core.app.NotificationCompat;
 
           public class IncomingCallReceiver extends BroadcastReceiver {
-              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v5";
+              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v6";
               public static final int CALL_NOTIF_ID = 2026;
 
               @Override
