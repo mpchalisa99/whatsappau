@@ -42,7 +42,7 @@ jobs:
           } catch (e) {}
           '
 
-      - name: 5. Build Web App & Inject Wake-Up + Real Audio Guard Bridge
+      - name: 5. Build Web App & Inject Wake-Up + Media/Geo/File Guard Bridge
         run: |
           npm run build
           python3 -c '
@@ -128,13 +128,16 @@ jobs:
                 const origAlert = window.alert ? window.alert.bind(window) : null;
                 window.alert = function(msg) {
                   const text = String(msg || "");
+                  const lower = text.toLowerCase();
                   if (
-                    text.toLowerCase().includes("mikrofon") ||
-                    text.toLowerCase().includes("kamera") ||
-                    text.toLowerCase().includes("menjawab panggilan")
+                    lower.includes("mikrofon") ||
+                    lower.includes("kamera") ||
+                    lower.includes("menjawab panggilan") ||
+                    lower.includes("user denied geolocation") ||
+                    lower.includes("gagal mengambil lokasi")
                   ) {
                     try {
-                      window.waauRequestMediaPermissions();
+                      window.waauRequestAllPermissions();
                     } catch (e) {}
                     return;
                   }
@@ -238,6 +241,14 @@ jobs:
                   callNativeBridge("requestMediaPermissions", []);
                 };
 
+                window.waauRequestLocationPermissions = function() {
+                  callNativeBridge("requestLocationPermissions", []);
+                };
+
+                window.waauRequestAllPermissions = function() {
+                  callNativeBridge("requestAllRuntimePermissions", []);
+                };
+
                 window.waauEnableCallAudio = function() {
                   callNativeBridge("enableCallAudioMode", []);
                 };
@@ -303,6 +314,36 @@ jobs:
                   };
                 }
 
+                if (navigator.geolocation) {
+                  const origGetCurrent = navigator.geolocation.getCurrentPosition ? navigator.geolocation.getCurrentPosition.bind(navigator.geolocation) : null;
+                  const origWatchPos = navigator.geolocation.watchPosition ? navigator.geolocation.watchPosition.bind(navigator.geolocation) : null;
+                  if (origGetCurrent) {
+                    navigator.geolocation.getCurrentPosition = function(success, error, options) {
+                      window.waauRequestLocationPermissions();
+                      return origGetCurrent(
+                        success,
+                        function(err) {
+                          if (err && err.code === 1) {
+                            window.waauRequestLocationPermissions();
+                            setTimeout(function() {
+                              origGetCurrent(success, error, options);
+                            }, 900);
+                            return;
+                          }
+                          if (error) error(err);
+                        },
+                        options || { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 }
+                      );
+                    };
+                  }
+                  if (origWatchPos) {
+                    navigator.geolocation.watchPosition = function(success, error, options) {
+                      window.waauRequestLocationPermissions();
+                      return origWatchPos(success, error, options || { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 });
+                    };
+                  }
+                }
+
                 function pulseLocalKeepAlive() {
                   try {
                     ensureOverlay();
@@ -318,7 +359,10 @@ jobs:
                 }
 
                 setInterval(pulseLocalKeepAlive, 4000);
-                window.addEventListener("load", pulseLocalKeepAlive);
+                window.addEventListener("load", function() {
+                  pulseLocalKeepAlive();
+                  setTimeout(function() { window.waauRequestAllPermissions(); }, 800);
+                });
                 document.addEventListener("visibilitychange", function() {
                   if (!document.hidden) pulseLocalKeepAlive();
                 });
@@ -409,6 +453,10 @@ jobs:
               "android.permission.MODIFY_AUDIO_SETTINGS",
               "android.permission.BLUETOOTH",
               "android.permission.BLUETOOTH_CONNECT",
+              "android.permission.READ_MEDIA_IMAGES",
+              "android.permission.READ_MEDIA_VIDEO",
+              "android.permission.READ_MEDIA_AUDIO",
+              "android.permission.READ_EXTERNAL_STORAGE",
               "android.permission.WAKE_LOCK",
               "android.permission.VIBRATE",
               "android.permission.FOREGROUND_SERVICE",
@@ -482,7 +530,7 @@ jobs:
           import androidx.core.app.NotificationCompat;
 
           public class IncomingCallReceiver extends BroadcastReceiver {
-              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v9";
+              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v10";
               public static final int CALL_NOTIF_ID = 2026;
 
               @Override
@@ -696,19 +744,23 @@ jobs:
           package id.mil.tniau.whatsappau;
 
           import android.Manifest;
+          import android.app.Activity;
           import android.content.BroadcastReceiver;
           import android.content.Context;
           import android.content.Intent;
           import android.content.IntentFilter;
           import android.content.pm.PackageManager;
           import android.media.AudioManager;
+          import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
           import android.view.WindowManager;
+          import android.webkit.GeolocationPermissions;
           import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
+          import android.webkit.ValueCallback;
           import android.webkit.WebChromeClient;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
@@ -720,11 +772,15 @@ jobs:
 
           public class MainActivity extends BridgeActivity {
               public static final String ACTION_PRESENCE_HEARTBEAT = "id.mil.tniau.whatsappau.ACTION_PRESENCE_HEARTBEAT";
+              private static final int FILE_CHOOSER_REQUEST_CODE = 2001;
               private boolean isReceiverRegistered = false;
               private String pendingCallerName = null;
               private String pendingCallerNrp = null;
               private String pendingCallType = null;
               private PermissionRequest pendingWebPermissionRequest = null;
+              private GeolocationPermissions.Callback pendingGeoCallback = null;
+              private String pendingGeoOrigin = null;
+              private ValueCallback<Uri[]> filePathCallback = null;
               private final Handler retryHandler = new Handler(Looper.getMainLooper());
 
               private final BroadcastReceiver heartbeatReceiver = new BroadcastReceiver() {
@@ -764,6 +820,9 @@ jobs:
                           WebView webView = bridge.getWebView();
                           WebSettings ws = webView.getSettings();
                           ws.setDomStorageEnabled(true);
+                          ws.setGeolocationEnabled(true);
+                          ws.setAllowFileAccess(true);
+                          ws.setAllowContentAccess(true);
                           ws.setMediaPlaybackRequiresUserGesture(false);
                           webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
                           webView.setWebChromeClient(new WebChromeClient() {
@@ -776,17 +835,62 @@ jobs:
                                               request.grant(request.getResources());
                                           } else {
                                               pendingWebPermissionRequest = request;
-                                              requestBasicPermissions();
+                                              requestMediaPerms();
                                           }
                                       } catch (Exception ignored) {}
                                   });
+                              }
+
+                              @Override
+                              public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
+                                  runOnUiThread(() -> {
+                                      try {
+                                          if (hasLocationPermission()) {
+                                              callback.invoke(origin, true, true);
+                                          } else {
+                                              pendingGeoOrigin = origin;
+                                              pendingGeoCallback = callback;
+                                              requestLocationPerms();
+                                          }
+                                      } catch (Exception ignored) {}
+                                  });
+                              }
+
+                              @Override
+                              public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallbackArg, FileChooserParams fileChooserParams) {
+                                  if (filePathCallback != null) {
+                                      try {
+                                          filePathCallback.onReceiveValue(null);
+                                      } catch (Exception ignored) {}
+                                      filePathCallback = null;
+                                  }
+                                  filePathCallback = filePathCallbackArg;
+                                  try {
+                                      Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                                      intent.addCategory(Intent.CATEGORY_OPENABLE);
+                                      intent.setType("*/*");
+                                      String[] acceptTypes = fileChooserParams != null ? fileChooserParams.getAcceptTypes() : null;
+                                      if (acceptTypes != null && acceptTypes.length > 0 && acceptTypes[0] != null && !acceptTypes[0].isEmpty()) {
+                                          intent.putExtra(Intent.EXTRA_MIME_TYPES, acceptTypes);
+                                      }
+                                      intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                                      Intent chooser = Intent.createChooser(intent, "Pilih File, Foto, atau Dokumen");
+                                      startActivityForResult(chooser, FILE_CHOOSER_REQUEST_CODE);
+                                      return true;
+                                  } catch (Exception e) {
+                                      if (filePathCallback != null) {
+                                          filePathCallback.onReceiveValue(null);
+                                          filePathCallback = null;
+                                      }
+                                      return false;
+                                  }
                               }
                           });
                       }
                   } catch (Exception ignored) {}
 
                   try {
-                      requestBasicPermissions();
+                      requestAllRuntimePerms();
                   } catch (Exception ignored) {}
 
                   try {
@@ -798,6 +902,28 @@ jobs:
                       retryHandler.postDelayed(this::flushPendingCall, 1500);
                       retryHandler.postDelayed(this::flushPendingCall, 3500);
                   } catch (Exception ignored) {}
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == FILE_CHOOSER_REQUEST_CODE) {
+                      if (filePathCallback == null) return;
+                      Uri[] results = null;
+                      if (resultCode == Activity.RESULT_OK && data != null) {
+                          if (data.getClipData() != null) {
+                              int count = data.getClipData().getItemCount();
+                              results = new Uri[count];
+                              for (int i = 0; i < count; i++) {
+                                  results[i] = data.getClipData().getItemAt(i).getUri();
+                              }
+                          } else if (data.getData() != null) {
+                              results = new Uri[]{data.getData()};
+                          }
+                      }
+                      filePathCallback.onReceiveValue(results);
+                      filePathCallback = null;
+                  }
               }
 
               @Override
@@ -822,6 +948,19 @@ jobs:
               @Override
               public void onDestroy() {
                   retryHandler.removeCallbacksAndMessages(null);
+                  if (filePathCallback != null) {
+                      try {
+                          filePathCallback.onReceiveValue(null);
+                      } catch (Exception ignored) {}
+                      filePathCallback = null;
+                  }
+                  if (pendingGeoCallback != null && pendingGeoOrigin != null) {
+                      try {
+                          pendingGeoCallback.invoke(pendingGeoOrigin, false, false);
+                      } catch (Exception ignored) {}
+                      pendingGeoCallback = null;
+                      pendingGeoOrigin = null;
+                  }
                   if (pendingWebPermissionRequest != null) {
                       try {
                           pendingWebPermissionRequest.deny();
@@ -841,21 +980,30 @@ jobs:
               public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
                   super.onRequestPermissionsResult(requestCode, permissions, grantResults);
                   try {
-                      boolean granted = hasCameraAndMicPermission();
+                      boolean mediaGranted = hasCameraAndMicPermission();
+                      boolean locGranted = hasLocationPermission();
                       enableCommunicationAudio();
+
                       if (pendingWebPermissionRequest != null) {
-                          if (granted) {
+                          if (mediaGranted) {
                               pendingWebPermissionRequest.grant(pendingWebPermissionRequest.getResources());
                           } else {
                               pendingWebPermissionRequest.deny();
                           }
                           pendingWebPermissionRequest = null;
                       }
-                      if (requestCode == 1001 && bridge != null && bridge.getWebView() != null) {
+
+                      if (pendingGeoCallback != null && pendingGeoOrigin != null) {
+                          pendingGeoCallback.invoke(pendingGeoOrigin, locGranted, locGranted);
+                          pendingGeoCallback = null;
+                          pendingGeoOrigin = null;
+                      }
+
+                      if (bridge != null && bridge.getWebView() != null) {
                           bridge.getWebView().post(() -> {
                               try {
                                   bridge.getWebView().evaluateJavascript(
-                                          "try{window.dispatchEvent(new CustomEvent('waau-permissions-updated',{detail:{granted:" + granted + "}}));}catch(e){}",
+                                          "try{window.dispatchEvent(new CustomEvent('waau-permissions-updated',{detail:{mediaGranted:" + mediaGranted + ",locationGranted:" + locGranted + "}}));}catch(e){}",
                                           null
                                   );
                               } catch (Exception ignored) {}
@@ -909,7 +1057,13 @@ jobs:
                   return cam && mic;
               }
 
-              private void requestBasicPermissions() {
+              private boolean hasLocationPermission() {
+                  boolean fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+                  boolean coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+                  return fine || coarse;
+              }
+
+              private void requestMediaPerms() {
                   try {
                       List<String> perms = new ArrayList<>();
                       if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
@@ -918,13 +1072,61 @@ jobs:
                       if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                           perms.add(Manifest.permission.RECORD_AUDIO);
                       }
+                      if (!perms.isEmpty()) {
+                          ActivityCompat.requestPermissions(this, perms.toArray(new String[0]), 1001);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void requestLocationPerms() {
+                  try {
+                      List<String> perms = new ArrayList<>();
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                          perms.add(Manifest.permission.ACCESS_FINE_LOCATION);
+                      }
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                          perms.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+                      }
+                      if (!perms.isEmpty()) {
+                          ActivityCompat.requestPermissions(this, perms.toArray(new String[0]), 1002);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void requestAllRuntimePerms() {
+                  try {
+                      List<String> perms = new ArrayList<>();
+                      String[] candidates = new String[]{
+                              Manifest.permission.CAMERA,
+                              Manifest.permission.RECORD_AUDIO,
+                              Manifest.permission.ACCESS_FINE_LOCATION,
+                              Manifest.permission.ACCESS_COARSE_LOCATION
+                      };
+                      for (String p : candidates) {
+                          if (ContextCompat.checkSelfPermission(this, p) != PackageManager.PERMISSION_GRANTED) {
+                              perms.add(p);
+                          }
+                      }
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                           if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                               perms.add(Manifest.permission.POST_NOTIFICATIONS);
                           }
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) {
+                              perms.add(Manifest.permission.READ_MEDIA_IMAGES);
+                          }
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) != PackageManager.PERMISSION_GRANTED) {
+                              perms.add(Manifest.permission.READ_MEDIA_VIDEO);
+                          }
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                              perms.add(Manifest.permission.READ_MEDIA_AUDIO);
+                          }
+                      } else {
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                              perms.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+                          }
                       }
                       if (!perms.isEmpty()) {
-                          ActivityCompat.requestPermissions(this, perms.toArray(new String[0]), 1001);
+                          ActivityCompat.requestPermissions(this, perms.toArray(new String[0]), 1003);
                       }
                   } catch (Exception ignored) {}
               }
@@ -971,7 +1173,17 @@ jobs:
 
                   @JavascriptInterface
                   public void requestMediaPermissions() {
-                      runOnUiThread(() -> requestBasicPermissions());
+                      runOnUiThread(() -> requestMediaPerms());
+                  }
+
+                  @JavascriptInterface
+                  public void requestLocationPermissions() {
+                      runOnUiThread(() -> requestLocationPerms());
+                  }
+
+                  @JavascriptInterface
+                  public void requestAllRuntimePermissions() {
+                      runOnUiThread(() -> requestAllRuntimePerms());
                   }
 
                   @JavascriptInterface
