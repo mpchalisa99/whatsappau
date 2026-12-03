@@ -104,7 +104,7 @@ jobs:
           rm -rf android
           npx cap add android
 
-      - name: 7. Configure Gradle 8.11.1
+      - name: 7. Configure Gradle Wrapper & Repositories
         run: |
           cat << 'EOF' > android/gradle/wrapper/gradle-wrapper.properties
           distributionBase=GRADLE_USER_HOME
@@ -122,13 +122,6 @@ jobs:
           s = s.replace("RepositoriesMode.FAIL_ON_PROJECT_REPOS", "RepositoriesMode.PREFER_SETTINGS")
           with open("android/settings.gradle", "w", encoding="utf-8") as f:
               f.write(s)
-
-          with open("android/app/build.gradle", "r", encoding="utf-8") as f:
-              ab = f.read()
-          if "androidx.core:core" not in ab and "dependencies {" in ab:
-              ab = ab.replace("dependencies {", "dependencies {\n    implementation \"androidx.core:core:1.15.0\"", 1)
-          with open("android/app/build.gradle", "w", encoding="utf-8") as f:
-              f.write(ab)
           '
 
       - name: 8. Inject Permissions, KeepAliveService, IncomingCallReceiver & FullScreenIntent
@@ -617,14 +610,7 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          set -o pipefail
-          ./gradlew clean assembleDebug --no-daemon --console=plain 2>&1 | tee /tmp/gradle.log
-          EXIT_CODE=${PIPESTATUS[0]}
-          if [ "$EXIT_CODE" -ne 0 ]; then
-            echo "=== RINGKASAN ERROR GRADLE ==="
-            grep -n -iE "(error:|> Task .* FAILED|Caused by:|cannot find symbol|Duplicate path)" /tmp/gradle.log | head -n 40 || true
-            exit "$EXIT_CODE"
-          fi
+          ./gradlew clean assembleDebug --no-daemon --console=plain
 
       - name: 13. Rename APK
         run: |
