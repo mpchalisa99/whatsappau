@@ -104,7 +104,7 @@ jobs:
           rm -rf android
           npx cap add android
 
-      - name: 7. Configure Gradle Wrapper & Repositories
+      - name: 7. Configure Gradle Wrapper & Resolve Kotlin Duplicates
         run: |
           cat << 'EOF' > android/gradle/wrapper/gradle-wrapper.properties
           distributionBase=GRADLE_USER_HOME
@@ -122,6 +122,25 @@ jobs:
           s = s.replace("RepositoriesMode.FAIL_ON_PROJECT_REPOS", "RepositoriesMode.PREFER_SETTINGS")
           with open("android/settings.gradle", "w", encoding="utf-8") as f:
               f.write(s)
+
+          app_gradle_path = "android/app/build.gradle"
+          with open(app_gradle_path, "r", encoding="utf-8") as f:
+              ab = f.read()
+
+          kotlin_fix = """
+          configurations.all {
+              resolutionStrategy {
+                  force "org.jetbrains.kotlin:kotlin-stdlib:1.8.22"
+                  force "org.jetbrains.kotlin:kotlin-stdlib-common:1.8.22"
+              }
+              exclude group: "org.jetbrains.kotlin", module: "kotlin-stdlib-jdk7"
+              exclude group: "org.jetbrains.kotlin", module: "kotlin-stdlib-jdk8"
+          }
+          """
+          if "kotlin-stdlib-jdk8" not in ab:
+              ab = ab + "\n" + kotlin_fix
+              with open(app_gradle_path, "w", encoding="utf-8") as f:
+                  f.write(ab)
           '
 
       - name: 8. Inject Permissions, KeepAliveService, IncomingCallReceiver & FullScreenIntent
