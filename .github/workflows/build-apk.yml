@@ -465,7 +465,7 @@ jobs:
               }
 
               @Override
-              protected void onDestroy() {
+              public void onDestroy() {
                   if (isReceiverRegistered) {
                       try {
                           unregisterReceiver(heartbeatReceiver);
