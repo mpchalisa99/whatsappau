@@ -42,7 +42,7 @@ jobs:
           } catch (e) {}
           '
 
-      - name: 5. Build Web App & Inject Wake-Up + Media Guard Bridge
+      - name: 5. Build Web App & Inject Wake-Up + Real Audio Guard Bridge
         run: |
           npm run build
           python3 -c '
@@ -162,6 +162,7 @@ jobs:
                     document.getElementById("waau-ov-accept").addEventListener("click", function() {
                       const detail = window.__waauPendingCall || { callerName: "Panggilan Masuk", callerNrp: "", callType: "audio" };
                       window.waauRequestMediaPermissions();
+                      window.waauEnableCallAudio();
                       window.waauNotifyCallAnswered(detail.callerName || "", detail.callType || "audio");
                       try {
                         window.dispatchEvent(new CustomEvent("waau-accept-incoming-call", { detail: detail }));
@@ -237,52 +238,67 @@ jobs:
                   callNativeBridge("requestMediaPermissions", []);
                 };
 
+                window.waauEnableCallAudio = function() {
+                  callNativeBridge("enableCallAudioMode", []);
+                };
+
                 window.waauNotifyCallAnswered = function(peerId, callType) {
+                  window.waauEnableCallAudio();
                   callNativeBridge("onCallAnswered", [peerId || "", callType || "audio"]);
                 };
 
-                function createSilentAudioFallbackStream() {
+                function unmuteRemoteMediaElements() {
                   try {
-                    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-                    if (!AudioCtx) return null;
-                    const ctx = new AudioCtx();
-                    const osc = ctx.createOscillator();
-                    const dst = ctx.createMediaStreamDestination();
-                    const gain = ctx.createGain();
-                    gain.gain.value = 0.0001;
-                    osc.connect(gain);
-                    gain.connect(dst);
-                    osc.start();
-                    return dst.stream;
-                  } catch (e) {
-                    return null;
-                  }
+                    document.querySelectorAll("audio, video").forEach(function(mediaEl) {
+                      const isLocalPreview = mediaEl.hasAttribute("data-local") ||
+                        (mediaEl.id && mediaEl.id.toLowerCase().includes("local")) ||
+                        (mediaEl.className && String(mediaEl.className).toLowerCase().includes("local"));
+                      if (!isLocalPreview && mediaEl.srcObject) {
+                        mediaEl.muted = false;
+                        mediaEl.volume = 1.0;
+                        if (mediaEl.paused) {
+                          mediaEl.play().catch(function() {});
+                        }
+                      }
+                    });
+                  } catch (e) {}
                 }
 
                 if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
                   const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
                   navigator.mediaDevices.getUserMedia = async function(constraints) {
                     window.waauRequestMediaPermissions();
+                    window.waauEnableCallAudio();
                     const req = constraints || { audio: true, video: false };
+                    const wantsVideo = Boolean(req.video);
+                    const wantsAudio = req.audio !== false;
+
                     try {
-                      return await origGetUserMedia(req);
-                    } catch (err) {
-                      await new Promise(function(r) { setTimeout(r, 450); });
-                      try {
-                        return await origGetUserMedia(req);
-                      } catch (errRetry) {
-                        if (req && req.video) {
-                          try {
-                            return await origGetUserMedia({
-                              audio: req.audio !== undefined ? req.audio : true,
-                              video: false
-                            });
-                          } catch (errAudio) {}
-                        }
-                        const silentStream = createSilentAudioFallbackStream();
-                        if (silentStream) return silentStream;
-                        throw errRetry;
+                      const stream = await origGetUserMedia(req);
+                      stream.getAudioTracks().forEach(function(t) { t.enabled = true; });
+                      setTimeout(unmuteRemoteMediaElements, 300);
+                      return stream;
+                    } catch (err1) {
+                      await new Promise(function(r) { setTimeout(r, 350); });
+                      if (wantsVideo && wantsAudio) {
+                        try {
+                          const simpleAv = await origGetUserMedia({ audio: true, video: true });
+                          simpleAv.getAudioTracks().forEach(function(t) { t.enabled = true; });
+                          setTimeout(unmuteRemoteMediaElements, 300);
+                          return simpleAv;
+                        } catch (errAv) {}
                       }
+                      if (wantsAudio) {
+                        try {
+                          const realAudioOnly = await origGetUserMedia({ audio: true, video: false });
+                          realAudioOnly.getAudioTracks().forEach(function(t) { t.enabled = true; });
+                          setTimeout(unmuteRemoteMediaElements, 300);
+                          return realAudioOnly;
+                        } catch (errAudio) {
+                          throw errAudio;
+                        }
+                      }
+                      throw err1;
                     }
                   };
                 }
@@ -290,6 +306,7 @@ jobs:
                 function pulseLocalKeepAlive() {
                   try {
                     ensureOverlay();
+                    unmuteRemoteMediaElements();
                     window.dispatchEvent(new Event("online"));
                     window.dispatchEvent(new CustomEvent("waau-keepalive-tick", {
                       detail: { online: true, mode: "wakeup-ready", ts: Date.now() }
@@ -300,7 +317,7 @@ jobs:
                   } catch (e) {}
                 }
 
-                setInterval(pulseLocalKeepAlive, 8000);
+                setInterval(pulseLocalKeepAlive, 4000);
                 window.addEventListener("load", pulseLocalKeepAlive);
                 document.addEventListener("visibilitychange", function() {
                   if (!document.hidden) pulseLocalKeepAlive();
@@ -390,6 +407,8 @@ jobs:
               "android.permission.CAMERA",
               "android.permission.RECORD_AUDIO",
               "android.permission.MODIFY_AUDIO_SETTINGS",
+              "android.permission.BLUETOOTH",
+              "android.permission.BLUETOOTH_CONNECT",
               "android.permission.WAKE_LOCK",
               "android.permission.VIBRATE",
               "android.permission.FOREGROUND_SERVICE",
@@ -463,7 +482,7 @@ jobs:
           import androidx.core.app.NotificationCompat;
 
           public class IncomingCallReceiver extends BroadcastReceiver {
-              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v8";
+              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v9";
               public static final int CALL_NOTIF_ID = 2026;
 
               @Override
@@ -682,6 +701,7 @@ jobs:
           import android.content.Intent;
           import android.content.IntentFilter;
           import android.content.pm.PackageManager;
+          import android.media.AudioManager;
           import android.os.Build;
           import android.os.Bundle;
           import android.os.Handler;
@@ -725,6 +745,11 @@ jobs:
                   super.onCreate(savedInstanceState);
 
                   try {
+                      setVolumeControlStream(AudioManager.STREAM_VOICE_CALL);
+                      enableCommunicationAudio();
+                  } catch (Exception ignored) {}
+
+                  try {
                       IntentFilter filter = new IntentFilter(ACTION_PRESENCE_HEARTBEAT);
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                           registerReceiver(heartbeatReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
@@ -746,6 +771,7 @@ jobs:
                               public void onPermissionRequest(final PermissionRequest request) {
                                   runOnUiThread(() -> {
                                       try {
+                                          enableCommunicationAudio();
                                           if (hasCameraAndMicPermission()) {
                                               request.grant(request.getResources());
                                           } else {
@@ -788,6 +814,7 @@ jobs:
                   super.onResume();
                   try {
                       applyWakeFlags();
+                      enableCommunicationAudio();
                       flushPendingCall();
                   } catch (Exception ignored) {}
               }
@@ -815,6 +842,7 @@ jobs:
                   super.onRequestPermissionsResult(requestCode, permissions, grantResults);
                   try {
                       boolean granted = hasCameraAndMicPermission();
+                      enableCommunicationAudio();
                       if (pendingWebPermissionRequest != null) {
                           if (granted) {
                               pendingWebPermissionRequest.grant(pendingWebPermissionRequest.getResources());
@@ -832,6 +860,19 @@ jobs:
                                   );
                               } catch (Exception ignored) {}
                           });
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              @SuppressWarnings("deprecation")
+              private void enableCommunicationAudio() {
+                  try {
+                      AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                      if (am != null) {
+                          am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                          am.setMicrophoneMute(false);
+                          am.setSpeakerphoneOn(true);
+                          am.requestAudioFocus(null, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT);
                       }
                   } catch (Exception ignored) {}
               }
@@ -891,6 +932,7 @@ jobs:
               private void forwardCallIntent(Intent intent) {
                   if (intent == null || !intent.getBooleanExtra("incoming_call", false)) return;
                   applyWakeFlags();
+                  enableCommunicationAudio();
                   pendingCallerName = intent.getStringExtra("callerName");
                   pendingCallerNrp = intent.getStringExtra("callerNrp");
                   pendingCallType = intent.getStringExtra("callType");
@@ -919,6 +961,7 @@ jobs:
                   public void wakeForIncomingCall(String callerName, String callerNrp, String callType) {
                       runOnUiThread(() -> {
                           applyWakeFlags();
+                          enableCommunicationAudio();
                           pendingCallerName = callerName;
                           pendingCallerNrp = callerNrp;
                           pendingCallType = callType;
@@ -932,9 +975,15 @@ jobs:
                   }
 
                   @JavascriptInterface
+                  public void enableCallAudioMode() {
+                      runOnUiThread(() -> enableCommunicationAudio());
+                  }
+
+                  @JavascriptInterface
                   public void onCallAnswered(String peerId, String callType) {
                       runOnUiThread(() -> {
                           applyWakeFlags();
+                          enableCommunicationAudio();
                           pendingCallerName = null;
                           pendingCallerNrp = null;
                           pendingCallType = null;
