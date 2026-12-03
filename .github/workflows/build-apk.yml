@@ -102,32 +102,37 @@ jobs:
                 if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
                   const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
                   navigator.mediaDevices.getUserMedia = async function(constraints) {
+                    window.waauRequestMediaPermissions();
                     try {
                       return await origGetUserMedia(constraints);
                     } catch (err) {
-                      window.waauRequestMediaPermissions();
-                      if (constraints && constraints.video) {
-                        try {
-                          const audioOnly = {
-                            audio: constraints.audio !== undefined ? constraints.audio : true,
-                            video: false
-                          };
-                          const fallbackStream = await origGetUserMedia(audioOnly);
-                          window.dispatchEvent(new CustomEvent("waau-media-fallback", {
-                            detail: { reason: err && err.name ? err.name : "MediaError", mode: "audio-only" }
-                          }));
-                          return fallbackStream;
-                        } catch (err2) {
-                          window.dispatchEvent(new CustomEvent("waau-media-error", {
-                            detail: { error: err2 && err2.message ? err2.message : String(err2 || err) }
-                          }));
-                          throw err2;
+                      await new Promise(function(r) { setTimeout(r, 400); });
+                      try {
+                        return await origGetUserMedia(constraints);
+                      } catch (errRetry) {
+                        if (constraints && constraints.video) {
+                          try {
+                            const audioOnly = {
+                              audio: constraints.audio !== undefined ? constraints.audio : true,
+                              video: false
+                            };
+                            const fallbackStream = await origGetUserMedia(audioOnly);
+                            window.dispatchEvent(new CustomEvent("waau-media-fallback", {
+                              detail: { reason: errRetry && errRetry.name ? errRetry.name : "MediaError", mode: "audio-only" }
+                            }));
+                            return fallbackStream;
+                          } catch (err2) {
+                            window.dispatchEvent(new CustomEvent("waau-media-error", {
+                              detail: { error: err2 && err2.message ? err2.message : String(err2 || errRetry) }
+                            }));
+                            throw err2;
+                          }
                         }
+                        window.dispatchEvent(new CustomEvent("waau-media-error", {
+                          detail: { error: errRetry && errRetry.message ? errRetry.message : String(errRetry || err) }
+                        }));
+                        throw errRetry;
                       }
-                      window.dispatchEvent(new CustomEvent("waau-media-error", {
-                        detail: { error: err && err.message ? err.message : String(err) }
-                      }));
-                      throw err;
                     }
                   };
                 }
@@ -144,7 +149,7 @@ jobs:
                   } catch (e) {}
                 }
 
-                setInterval(pulseLocalKeepAlive, 10000);
+                setInterval(pulseLocalKeepAlive, 8000);
                 window.addEventListener("load", pulseLocalKeepAlive);
                 document.addEventListener("visibilitychange", function() {
                   if (!document.hidden) pulseLocalKeepAlive();
@@ -230,6 +235,7 @@ jobs:
               "android.permission.INTERNET",
               "android.permission.ACCESS_NETWORK_STATE",
               "android.permission.ACCESS_WIFI_STATE",
+              "android.permission.CHANGE_WIFI_STATE",
               "android.permission.CAMERA",
               "android.permission.RECORD_AUDIO",
               "android.permission.MODIFY_AUDIO_SETTINGS",
@@ -306,7 +312,7 @@ jobs:
           import androidx.core.app.NotificationCompat;
 
           public class IncomingCallReceiver extends BroadcastReceiver {
-              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v4";
+              public static final String CHANNEL_ID = "whatsappau_incoming_call_channel_v5";
               public static final int CALL_NOTIF_ID = 2026;
 
               @Override
@@ -406,8 +412,10 @@ jobs:
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
           import android.app.Service;
+          import android.content.Context;
           import android.content.Intent;
           import android.content.pm.ServiceInfo;
+          import android.net.wifi.WifiManager;
           import android.os.Build;
           import android.os.Handler;
           import android.os.IBinder;
@@ -419,19 +427,23 @@ jobs:
               public static final String CHANNEL_ID = "whatsappau_keepalive";
               private final Handler handler = new Handler(Looper.getMainLooper());
               private PowerManager.WakeLock wakeLock;
+              private WifiManager.WifiLock wifiLock;
 
               private final Runnable pulseRunnable = new Runnable() {
                   @Override
                   public void run() {
                       try {
                           if (wakeLock != null && !wakeLock.isHeld()) {
-                              wakeLock.acquire(20000);
+                              wakeLock.acquire(25000);
+                          }
+                          if (wifiLock != null && !wifiLock.isHeld()) {
+                              wifiLock.acquire();
                           }
                           Intent i = new Intent(MainActivity.ACTION_PRESENCE_HEARTBEAT);
                           i.setPackage(getPackageName());
                           sendBroadcast(i);
                       } catch (Exception ignored) {}
-                      handler.postDelayed(this, 10000);
+                      handler.postDelayed(this, 8000);
                   }
               };
 
@@ -466,7 +478,18 @@ jobs:
                       if (pm != null) {
                           wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WhatsappAU:KeepAliveLock");
                           wakeLock.setReferenceCounted(false);
-                          wakeLock.acquire(20000);
+                          wakeLock.acquire(25000);
+                      }
+
+                      WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                      if (wm != null) {
+                          @SuppressWarnings("deprecation")
+                          int lockMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                                  ? WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                                  : WifiManager.WIFI_MODE_FULL;
+                          wifiLock = wm.createWifiLock(lockMode, "WhatsappAU:HotspotWifiLock");
+                          wifiLock.setReferenceCounted(false);
+                          wifiLock.acquire();
                       }
 
                       handler.post(pulseRunnable);
@@ -483,6 +506,9 @@ jobs:
               @Override
               public void onDestroy() {
                   handler.removeCallbacks(pulseRunnable);
+                  try {
+                      if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+                  } catch (Exception ignored) {}
                   try {
                       if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
                   } catch (Exception ignored) {}
@@ -527,6 +553,7 @@ jobs:
               private String pendingCallerName = null;
               private String pendingCallerNrp = null;
               private String pendingCallType = null;
+              private PermissionRequest pendingWebPermissionRequest = null;
               private final Handler retryHandler = new Handler(Looper.getMainLooper());
 
               private final BroadcastReceiver heartbeatReceiver = new BroadcastReceiver() {
@@ -571,8 +598,8 @@ jobs:
                                           if (hasCameraAndMicPermission()) {
                                               request.grant(request.getResources());
                                           } else {
+                                              pendingWebPermissionRequest = request;
                                               requestBasicPermissions();
-                                              request.deny();
                                           }
                                       } catch (Exception ignored) {}
                                   });
@@ -617,6 +644,12 @@ jobs:
               @Override
               public void onDestroy() {
                   retryHandler.removeCallbacksAndMessages(null);
+                  if (pendingWebPermissionRequest != null) {
+                      try {
+                          pendingWebPermissionRequest.deny();
+                      } catch (Exception ignored) {}
+                      pendingWebPermissionRequest = null;
+                  }
                   if (isReceiverRegistered) {
                       try {
                           unregisterReceiver(heartbeatReceiver);
@@ -631,6 +664,14 @@ jobs:
                   super.onRequestPermissionsResult(requestCode, permissions, grantResults);
                   try {
                       boolean granted = hasCameraAndMicPermission();
+                      if (pendingWebPermissionRequest != null) {
+                          if (granted) {
+                              pendingWebPermissionRequest.grant(pendingWebPermissionRequest.getResources());
+                          } else {
+                              pendingWebPermissionRequest.deny();
+                          }
+                          pendingWebPermissionRequest = null;
+                      }
                       if (requestCode == 1001 && bridge != null && bridge.getWebView() != null) {
                           bridge.getWebView().post(() -> {
                               try {
