@@ -27,10 +27,12 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: 4. Install Dependencies & Build Optimized Web App
+      - name: 4. Install Dependencies & Build Lightweight Web App
         run: |
           npm install --legacy-peer-deps --include=optional
           npm run build
+          # Hapus source map (.map) agar ukuran APK ringan dan ekstrak aset WebView lebih cepat
+          find dist -name "*.map" -type f -delete
           python3 -c '
           import os
 
@@ -40,7 +42,9 @@ jobs:
                   html = f.read()
 
               perf_head = """
+              <link rel="dns-prefetch" href="https://0.peerjs.com">
               <link rel="preconnect" href="https://0.peerjs.com" crossorigin>
+              <link rel="dns-prefetch" href="https://firestore.googleapis.com">
               <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
               <link rel="preconnect" href="https://fcm.googleapis.com" crossorigin>
               <style>
@@ -48,25 +52,54 @@ jobs:
                   background-color: #090d16;
                   overscroll-behavior: none;
                   -webkit-tap-highlight-color: transparent;
+                  text-rendering: optimizeSpeed;
+                }
+                .boot-fast * {
+                  animation-duration: 0.01ms !important;
+                  transition-duration: 0.01ms !important;
                 }
               </style>
+              <script>
+                document.documentElement.classList.add("boot-fast");
+                window.addEventListener("load", function() {
+                  setTimeout(function() {
+                    document.documentElement.classList.remove("boot-fast");
+                  }, 800);
+                });
+              </script>
               """
-              if "0.peerjs.com" not in html:
+              if "boot-fast" not in html:
                   html = html.replace("<head>", "<head>\n" + perf_head)
                   with open(index_path, "w", encoding="utf-8") as f:
                       f.write(html)
           '
 
-      - name: 5. Setup Capacitor & Sync Android
+      - name: 5. Setup Capacitor, Hardware Acceleration & Sync Android
         run: |
           npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps --include=optional
+          python3 -c '
+          import os, xml.etree.ElementTree as ET
+
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          if os.path.exists(manifest_path):
+              ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
+              tree = ET.parse(manifest_path)
+              root = tree.getroot()
+              ns = "{http://schemas.android.com/apk/res/android}"
+              app = root.find("application")
+              if app is not None:
+                  app.set(ns + "hardwareAccelerated", "true")
+                  app.set(ns + "largeHeap", "true")
+              ET.indent(tree, space="    ")
+              tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+          '
           npx cap sync android
 
-      - name: 6. Assemble Debug APK
+      - name: 6. Assemble Optimized Debug APK
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew clean assembleDebug --no-daemon --console=plain
+          ./gradlew assembleDebug --parallel --build-cache --no-daemon --console=plain
 
       - name: 7. Rename APK
         run: |
