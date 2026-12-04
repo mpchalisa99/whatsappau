@@ -16,10 +16,11 @@ jobs:
       - name: 1. Checkout Repository
         uses: actions/checkout@v4
 
-      - name: 2. Setup Node.js 20
+      - name: 2. Setup Node.js 20 (with NPM Cache for Faster Build)
         uses: actions/setup-node@v4
         with:
           node-version: '20'
+          cache: 'npm'
 
       - name: 3. Setup Java 21
         uses: actions/setup-java@v4
@@ -30,85 +31,27 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Watermark + Native Hooks
+      - name: 5. Build Web App & Inject Fast-Load + QR NRP Scanner + GPS + Doc Save
         run: |
           npm run build
-          find dist -name "*.map" -type f -delete
-          sudo apt-get update && sudo apt-get install -y imagemagick
-
           python3 -c '
-          import os, base64, subprocess
-
-          watermark_b64 = ""
-          logo_candidates = ["swabhuwana.png", "public/swabhuwana.png", "logo.png", "public/logo.png"]
-          logo_src = next((p for p in logo_candidates if os.path.exists(p)), "")
-
-          if logo_src:
-              wm_out = "/tmp/waau_watermark.png"
-              cmd = [
-                  "convert", logo_src,
-                  "-resize", "420x420",
-                  "-fuzz", "18%",
-                  "-transparent", "white",
-                  "-fill", "#3b565e",
-                  "-colorize", "100%",
-                  "-strip",
-                  "PNG8:" + wm_out
-              ]
-              subprocess.run(cmd, check=False)
-              if os.path.exists(wm_out):
-                  with open(wm_out, "rb") as img_f:
-                      watermark_b64 = "data:image/png;base64," + base64.b64encode(img_f.read()).decode("ascii")
+          import os
 
           index_path = "dist/index.html"
           if os.path.exists(index_path):
               with open(index_path, "r", encoding="utf-8") as f:
                   html = f.read()
 
-              wm_css = ""
-              if watermark_b64:
-                  wm_css = f"""
-                  body::before {{
-                    content: "";
-                    position: fixed;
-                    inset: 0;
-                    margin: auto;
-                    width: min(74vw, 340px);
-                    height: min(74vw, 340px);
-                    background-image: url("{watermark_b64}");
-                    background-repeat: no-repeat;
-                    background-position: center 54%;
-                    background-size: contain;
-                    opacity: 0.22;
-                    pointer-events: none;
-                    z-index: 0;
-                  }}
-                  #root {{
-                    position: relative;
-                    z-index: 1;
-                    background-color: transparent !important;
-                  }}
-                  #root > div {{
-                    background-color: rgba(11, 20, 26, 0.84) !important;
-                  }}
-                  """
-
-              fix_block = f"""
+              fix_block = """
               <style id="waau-call-modal-zindex-fix">
-                .incoming-call, .call-modal, [role="dialog"][aria-modal="true"] {{
+                [class*="call"], [class*="Call"], [id*="call"], [id*="Call"],
+                [role="dialog"], [aria-modal="true"], .modal, .incoming-call, .call-modal {
                   z-index: 999999 !important;
-                }}
-                body.waau-bypass-splash div[class*="splash" i],
-                body.waau-bypass-splash div[id*="splash" i] {{
-                  display: none !important;
-                  opacity: 0 !important;
-                  pointer-events: none !important;
-                }}
-                {wm_css}
+                }
               </style>
               <script>
-              (function() {{
-                const mimeToExt = {{
+              (function() {
+                const mimeToExt = {
                   "application/pdf": "pdf",
                   "application/msword": "doc",
                   "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
@@ -123,188 +66,198 @@ jobs:
                   "image/jpeg": "jpg",
                   "image/png": "png",
                   "image/webp": "webp"
-                }};
+                };
 
-                function buildFileName(rawName, mime) {{
+                function buildFileName(rawName, mime) {
                   let base = (rawName || "").replace(/[\\\\/:*?"<>|]/g, "").trim();
                   const ext = mimeToExt[(mime || "").toLowerCase()];
-                  if (!base) {{
+                  if (!base) {
                     base = "WhatsappAU_File_" + Date.now() + (ext ? "." + ext : "");
-                  }} else if (!base.includes(".") && ext) {{
+                  } else if (!base.includes(".") && ext) {
                     base += "." + ext;
-                  }}
+                  }
                   return base;
-                }}
+                }
 
-                function saveUrlPayload(url, suggestedName) {{
-                  try {{
+                function saveUrlPayload(url, suggestedName) {
+                  try {
                     if (!window.AndroidBridge || typeof window.AndroidBridge.saveFile !== "function") return false;
-                    if (url && url.startsWith("data:")) {{
+                    if (url && url.startsWith("data:")) {
                       const header = url.split(",")[0] || "";
                       const mime = header.replace("data:", "").split(";")[0] || "application/octet-stream";
-                      window.AndroidBridge.saveFile(url, buildFileName(suggestedName, mime), mime);
+                      const fname = buildFileName(suggestedName, mime);
+                      window.AndroidBridge.saveFile(url, fname, mime);
                       return true;
-                    }}
-                    if (url && (url.startsWith("blob:") || url.startsWith("http"))) {{
+                    }
+                    if (url && (url.startsWith("blob:") || url.startsWith("http"))) {
                       fetch(url)
                         .then(r => r.blob())
-                        .then(blob => {{
+                        .then(blob => {
                           const mime = blob.type || "application/octet-stream";
                           const fname = buildFileName(suggestedName, mime);
                           const reader = new FileReader();
-                          reader.onloadend = () => window.AndroidBridge.saveFile(reader.result, fname, mime);
+                          reader.onloadend = function() {
+                            window.AndroidBridge.saveFile(reader.result, fname, mime);
+                          };
                           reader.readAsDataURL(blob);
-                        }})
-                        .catch(() => {{}});
+                        })
+                        .catch(() => {});
                       return true;
-                    }}
-                  }} catch (e) {{}}
+                    }
+                  } catch (e) {}
                   return false;
-                }}
+                }
 
-                document.addEventListener("click", function(e) {{
-                  const target = e.target;
-                  if (!target || !target.closest) return;
-                  const el = target.closest("a, button, [role=button], label");
-                  if (!el) return;
+                // Helper untuk mengisi hasil Scan QR NRP Prajurit ke form React secara otomatis
+                window.__WAAU_ON_QR_SCANNED__ = function(rawQrText) {
+                  try {
+                    if (!rawQrText) return;
+                    let nrpValue = rawQrText.trim();
+                    try {
+                      const parsed = JSON.parse(nrpValue);
+                      nrpValue = parsed.nrp || parsed.id || parsed.callerNrp || nrpValue;
+                    } catch (e) {
+                      const match = nrpValue.match(/\\b\\d{5,12}\\b/);
+                      if (match) nrpValue = match[0];
+                    }
 
-                  const rawLabel = el.innerText || el.getAttribute("aria-label") || el.title || "";
-                  if (rawLabel) {{
-                    const txt = rawLabel.toLowerCase();
-                    if (txt.includes("kamera") || txt.includes("camera") || txt.includes("foto")) {{
+                    window.dispatchEvent(new CustomEvent("native-qr-scanned", { detail: { raw: rawQrText, nrp: nrpValue } }));
+
+                    const inputs = Array.from(document.querySelectorAll("input"));
+                    const targetInput = inputs.find(inp => {
+                      const ph = (inp.placeholder || "").toLowerCase();
+                      const nm = (inp.name || "").toLowerCase();
+                      const ar = (inp.getAttribute("aria-label") || "").toLowerCase();
+                      return ph.includes("nrp") || ph.includes("id") || ph.includes("prajurit") || nm.includes("nrp") || ar.includes("nrp");
+                    }) || inputs.find(inp => inp.type === "text" || inp.type === "number" || inp.type === "search");
+
+                    if (targetInput) {
+                      const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+                      nativeSetter.call(targetInput, nrpValue);
+                      targetInput.dispatchEvent(new Event("input", { bubbles: true }));
+                      targetInput.dispatchEvent(new Event("change", { bubbles: true }));
+                    }
+                  } catch (err) {}
+                };
+
+                document.addEventListener("click", function(e) {
+                  const el = e.target.closest("button, [role=button], label, a, div");
+                  if (el) {
+                    const txt = (el.innerText || el.getAttribute("aria-label") || el.title || "").toLowerCase();
+
+                    // Deteksi klik tombol Scan QR NRP Prajurit / Pindai kartu identitas QR rekan
+                    if ((txt.includes("scan qr") || txt.includes("pindai") || txt.includes("qr nrp") || txt.includes("kartu identitas")) && txt.length < 120) {
+                      if (window.AndroidBridge && typeof window.AndroidBridge.startNativeQrScanner === "function") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        window.AndroidBridge.startNativeQrScanner();
+                        return;
+                      }
+                    }
+
+                    if (txt.includes("kamera") || txt.includes("camera") || txt.includes("foto")) {
                       window.__WAAU_WANT_CAMERA__ = true;
-                      setTimeout(() => {{ window.__WAAU_WANT_CAMERA__ = false; }}, 4000);
-                    }}
-                    if (txt.includes("download") || txt.includes("unduh") || txt.includes("simpan") || txt.includes("save")) {{
-                      const box = el.closest("[data-filename], div");
-                      const link = box ? box.querySelector("a[href]") : null;
-                      if (link) {{
-                        const href = link.getAttribute("href") || "";
-                        if (href.startsWith("blob:") || href.startsWith("data:") || href.startsWith("http")) {{
-                          e.preventDefault();
-                          e.stopPropagation();
-                          const nameCandidate = link.getAttribute("download") || link.getAttribute("data-filename") || link.innerText || "";
-                          saveUrlPayload(href, nameCandidate);
-                          return;
-                        }}
-                      }}
-                    }}
-                  }}
+                      setTimeout(() => { window.__WAAU_WANT_CAMERA__ = false; }, 4000);
+                    }
+                  }
 
-                  if (el.tagName === "A") {{
-                    const href = el.getAttribute("href") || "";
-                    if (href.startsWith("blob:") || href.startsWith("data:") || el.hasAttribute("download")) {{
+                  const btn = e.target.closest("button, [role=button], label, a");
+                  if (!btn) return;
+
+                  if (btn.tagName === "A") {
+                    const href = btn.getAttribute("href") || "";
+                    const dlName = btn.getAttribute("download") || btn.getAttribute("data-filename") || btn.innerText || "";
+                    if (href.startsWith("blob:") || href.startsWith("data:") || btn.hasAttribute("download")) {
                       e.preventDefault();
                       e.stopPropagation();
-                      const dlName = el.getAttribute("download") || el.getAttribute("data-filename") || rawLabel;
                       saveUrlPayload(href, dlName);
-                    }}
-                  }}
-                }}, true);
+                      return;
+                    }
+                  }
 
-                if (navigator.geolocation && typeof navigator.geolocation.getCurrentPosition === "function") {{
+                  const labelText = (btn.innerText || btn.getAttribute("aria-label") || btn.title || "").toLowerCase();
+                  if (labelText.includes("download") || labelText.includes("unduh") || labelText.includes("simpan") || labelText.includes("save")) {
+                    const box = btn.closest("[class*=\\"message\\"], [class*=\\"file\\"], [class*=\\"doc\\"], [class*=\\"attachment\\"], div");
+                    if (box) {
+                      const link = box.querySelector("a[href]");
+                      const nameCandidate = (link && (link.getAttribute("download") || link.getAttribute("data-filename") || link.innerText)) || box.getAttribute("data-filename") || "";
+                      if (link) {
+                        const href = link.getAttribute("href") || "";
+                        if (href.startsWith("blob:") || href.startsWith("data:") || href.startsWith("http")) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          saveUrlPayload(href, nameCandidate);
+                        }
+                      }
+                    }
+                  }
+                }, true);
+
+                // Fallback Geolocation agar tidak Timeout expired pada https://localhost
+                if (navigator.geolocation && typeof navigator.geolocation.getCurrentPosition === "function") {
                   const origGetCurrentPosition = navigator.geolocation.getCurrentPosition.bind(navigator.geolocation);
-                  navigator.geolocation.getCurrentPosition = function(success, error, options) {{
-                    const opts = Object.assign({{ enableHighAccuracy: false, timeout: 12000, maximumAge: 600000 }}, options || {{}});
+                  navigator.geolocation.getCurrentPosition = function(success, error, options) {
+                    const opts = Object.assign({ enableHighAccuracy: false, timeout: 15000, maximumAge: 600000 }, options || {});
                     origGetCurrentPosition(
                       success,
-                      function(err) {{
-                        if (err && err.code === 3 && window.AndroidBridge && typeof window.AndroidBridge.getLastLocation === "function") {{
-                          try {{
-                            const rawLoc = window.AndroidBridge.getLastLocation();
-                            if (rawLoc) {{
-                              const loc = JSON.parse(rawLoc);
-                              if (typeof loc.lat === "number" && typeof loc.lng === "number") {{
-                                success({{
-                                  coords: {{
-                                    latitude: loc.lat,
-                                    longitude: loc.lng,
-                                    accuracy: loc.accuracy || 50,
-                                    altitude: null,
-                                    altitudeAccuracy: null,
-                                    heading: null,
-                                    speed: null
-                                  }},
-                                  timestamp: Date.now()
-                                }});
-                                return;
-                              }}
-                            }}
-                          }} catch (ex) {{}}
-                        }}
+                      function(err) {
+                        if (err && err.code === 3) {
+                          try {
+                            if (window.AndroidBridge && typeof window.AndroidBridge.getLastLocation === "function") {
+                              const rawLoc = window.AndroidBridge.getLastLocation();
+                              if (rawLoc) {
+                                const loc = JSON.parse(rawLoc);
+                                if (typeof loc.lat === "number" && typeof loc.lng === "number") {
+                                  success({
+                                    coords: {
+                                      latitude: loc.lat,
+                                      longitude: loc.lng,
+                                      accuracy: loc.accuracy || 50,
+                                      altitude: null,
+                                      altitudeAccuracy: null,
+                                      heading: null,
+                                      speed: null
+                                    },
+                                    timestamp: Date.now()
+                                  });
+                                  return;
+                                }
+                              }
+                            }
+                          } catch (ex) {}
+                        }
                         if (typeof error === "function") error(err);
-                      }},
+                      },
                       opts
                     );
-                  }};
-                }}
+                  };
+                }
 
-                function hideWebSplashImmediately() {{
-                  try {{
-                    if (document.body) document.body.classList.add("waau-bypass-splash");
-                    const candidates = document.querySelectorAll("div");
-                    for (let i = 0; i < candidates.length; i++) {{
-                      const d = candidates[i];
-                      const txt = d.innerText || "";
-                      if ((txt.includes("AES-256-GCM") || txt.includes("Secure Peer-to-Peer Communication")) && d.offsetHeight >= window.innerHeight * 0.8) {{
-                        d.style.display = "none";
-                      }}
-                    }}
-                  }} catch (e) {{}}
-                }}
-
-                function tryAutoClickWebAnswer() {{
-                  let attempts = 0;
-                  const timer = setInterval(() => {{
-                    attempts++;
-                    hideWebSplashImmediately();
-                    const btns = document.querySelectorAll("button, [role=button]");
-                    for (let i = 0; i < btns.length; i++) {{
-                      const b = btns[i];
-                      const t = (b.innerText || b.getAttribute("aria-label") || "").toLowerCase();
-                      if (t.includes("jawab") || t.includes("terima") || t.includes("answer") || t.includes("accept")) {{
-                        b.click();
-                        clearInterval(timer);
-                        return;
-                      }}
-                    }}
-                    if (attempts > 30) clearInterval(timer);
-                  }}, 250);
-                }}
-
-                function forwardPendingCallToApp() {{
-                  try {{
+                function forwardPendingCallToApp() {
+                  try {
                     if (!window.AndroidBridge || typeof window.AndroidBridge.consumePendingCall !== "function") return;
                     const raw = window.AndroidBridge.consumePendingCall();
                     if (!raw || raw.length <= 2) return;
                     const detail = JSON.parse(raw);
-                    if (detail && (detail.callerName || detail.callerNrp)) {{
-                      hideWebSplashImmediately();
-                      window.dispatchEvent(new CustomEvent("native-incoming-call", {{ detail }}));
-                      setTimeout(() => window.dispatchEvent(new CustomEvent("native-incoming-call", {{ detail }})), 450);
-                      if (detail.autoAnswer) {{
-                        tryAutoClickWebAnswer();
-                      }}
-                    }}
-                  }} catch (e) {{}}
-                }}
+                    if (detail && (detail.callerName || detail.callerNrp)) {
+                      let count = 0;
+                      const fire = () => {
+                        window.dispatchEvent(new CustomEvent("native-incoming-call", { detail }));
+                        count++;
+                        if (count < 6) setTimeout(fire, 450);
+                      };
+                      fire();
+                    }
+                  } catch (e) {}
+                }
 
-                window.addEventListener("native-incoming-call", function(ev) {{
-                  hideWebSplashImmediately();
-                  if (ev && ev.detail && ev.detail.autoAnswer) {{
-                    tryAutoClickWebAnswer();
-                  }}
-                }});
-
-                if (document.readyState === "complete") {{
-                  forwardPendingCallToApp();
-                }} else {{
-                  window.addEventListener("load", forwardPendingCallToApp, {{ once: true }});
-                }}
-                document.addEventListener("visibilitychange", () => {{
-                  if (document.visibilityState === "visible") forwardPendingCallToApp();
-                }});
-              }})();
+                window.addEventListener("load", () => setTimeout(forwardPendingCallToApp, 300));
+                document.addEventListener("visibilitychange", () => {
+                  if (document.visibilityState === "visible") {
+                    setTimeout(forwardPendingCallToApp, 200);
+                  }
+                });
+              })();
               </script>
               """
               if "waau-call-modal-zindex-fix" not in html:
@@ -313,7 +266,7 @@ jobs:
                       f.write(html)
           '
 
-      - name: 6. Setup Capacitor (Zero-Delay Splash Config) & Generate Android Project
+      - name: 6. Setup Capacitor (JSON Config) & Generate Android Project
         run: |
           npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
           rm -f capacitor.config.ts capacitor.config.js
@@ -324,21 +277,13 @@ jobs:
             "webDir": "dist",
             "server": {
               "androidScheme": "https"
-            },
-            "plugins": {
-              "SplashScreen": {
-                "launchShowDuration": 0,
-                "launchAutoHide": true,
-                "showSpinner": false,
-                "backgroundColor": "#0b141a"
-              }
             }
           }
           EOF
           rm -rf android
           npx cap add android
 
-      - name: 7. Copy google-services.json & Configure Gradle 8.11.1 + Firebase
+      - name: 7. Copy google-services.json & Configure Gradle 8.11.1 + Firebase + MLKit Barcode
         run: |
           if [ -f "google-services.json" ]; then
             cp google-services.json android/app/google-services.json
@@ -378,37 +323,13 @@ jobs:
           if "com.google.gms.google-services" not in ab:
               ab += "\napply plugin: \"com.google.gms.google-services\"\n"
           if "firebase-messaging" not in ab:
-              ab = ab.replace("dependencies {", "dependencies {\n    implementation platform(\"com.google.firebase:firebase-bom:33.7.0\")\n    implementation \"com.google.firebase:firebase-messaging\"\n    implementation \"androidx.core:core:1.15.0\"")
+              ab = ab.replace("dependencies {", "dependencies {\n    implementation platform(\"com.google.firebase:firebase-bom:33.7.0\")\n    implementation \"com.google.firebase:firebase-messaging\"\n    implementation \"androidx.core:core:1.15.0\"\n    implementation \"com.google.android.gms:play-services-code-scanner:16.1.0\"\n    implementation \"com.google.mlkit:barcode-scanning:17.3.0\"")
           with open("android/app/build.gradle", "w") as f:
               f.write(ab)
           '
 
-      - name: 8. Disable White Android 12 Splash Screen & Inject Permissions
+      - name: 8. Inject Android Permissions, FCM Service & Lockscreen Support
         run: |
-          cat << 'EOF' > android/app/src/main/res/values/styles.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <style name="AppTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
-                  <item name="colorPrimary">#0B141A</item>
-                  <item name="colorPrimaryDark">#0B141A</item>
-                  <item name="colorAccent">#25D366</item>
-                  <item name="android:windowBackground">#0B141A</item>
-              </style>
-
-              <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
-                  <item name="windowActionBar">false</item>
-                  <item name="windowNoTitle">true</item>
-                  <item name="android:windowBackground">#0B141A</item>
-                  <item name="android:windowIsTranslucent">true</item>
-              </style>
-
-              <style name="AppTheme.NoActionBarLaunch" parent="AppTheme.NoActionBar">
-                  <item name="android:windowBackground">#0B141A</item>
-                  <item name="android:windowIsTranslucent">true</item>
-              </style>
-          </resources>
-          EOF
-
           python3 -c '
           import xml.etree.ElementTree as ET
 
@@ -474,7 +395,7 @@ jobs:
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           '
 
-      - name: 9. Write Native Overlay Answer UI in MainActivity & FCM Service
+      - name: 9. Write Native FCM Service, Native QR NRP Scanner, Camera, Location & Download Handler
         run: |
           PKG_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$PKG_DIR"
@@ -569,8 +490,8 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v14";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v14";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v11";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v11";
 
               @Override
               public void onNewToken(String token) {
@@ -681,7 +602,7 @@ jobs:
                   NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CALL_CHANNEL_ID)
                           .setSmallIcon(android.R.drawable.sym_call_incoming)
                           .setContentTitle(callerName)
-                          .setContentText(label + " • Ketuk untuk menjawab")
+                          .setContentText(label + " • Ketuk untuk membuka layar jawab")
                           .setPriority(NotificationCompat.PRIORITY_MAX)
                           .setCategory(NotificationCompat.CATEGORY_CALL)
                           .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -760,13 +681,10 @@ jobs:
           import android.content.Intent;
           import android.content.pm.PackageManager;
           import android.graphics.Bitmap;
-          import android.graphics.Color;
-          import android.graphics.Typeface;
-          import android.graphics.drawable.GradientDrawable;
           import android.location.Location;
           import android.location.LocationManager;
+          import android.media.AudioAttributes;
           import android.media.MediaScannerConnection;
-          import android.media.Ringtone;
           import android.media.RingtoneManager;
           import android.net.Uri;
           import android.os.Build;
@@ -776,9 +694,6 @@ jobs:
           import android.provider.MediaStore;
           import android.provider.Settings;
           import android.util.Base64;
-          import android.view.Gravity;
-          import android.view.View;
-          import android.view.ViewGroup;
           import android.view.WindowManager;
           import android.webkit.DownloadListener;
           import android.webkit.GeolocationPermissions;
@@ -789,16 +704,19 @@ jobs:
           import android.webkit.WebChromeClient;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
-          import android.widget.Button;
-          import android.widget.FrameLayout;
-          import android.widget.LinearLayout;
-          import android.widget.TextView;
           import android.widget.Toast;
           import androidx.core.app.ActivityCompat;
           import androidx.core.app.NotificationCompat;
           import androidx.core.content.ContextCompat;
           import com.getcapacitor.BridgeActivity;
           import com.google.firebase.messaging.FirebaseMessaging;
+          import com.google.mlkit.vision.barcode.BarcodeScanner;
+          import com.google.mlkit.vision.barcode.BarcodeScanning;
+          import com.google.mlkit.vision.barcode.common.Barcode;
+          import com.google.mlkit.vision.codescanner.GmsBarcodeScanner;
+          import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions;
+          import com.google.mlkit.vision.codescanner.GmsBarcodeScanning;
+          import com.google.mlkit.vision.common.InputImage;
           import java.io.File;
           import java.io.FileOutputStream;
           import java.util.ArrayList;
@@ -808,17 +726,16 @@ jobs:
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
               private long pendingCallTimestamp = 0;
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v14";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v11";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v11";
               private ValueCallback<Uri[]> fileUploadCallback;
               private static final int FILE_CHOOSER_REQ_CODE = 2002;
               private static final int CAMERA_CAPTURE_REQ_CODE = 2003;
-              private LinearLayout instantCallOverlay;
-              private Ringtone activeRingtone;
+              private static final int QR_FALLBACK_CAMERA_REQ_CODE = 2004;
 
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   applyLockScreenFlags();
-                  WebView.setWebContentsDebuggingEnabled(false);
                   super.onCreate(savedInstanceState);
 
                   try {
@@ -827,9 +744,11 @@ jobs:
                           WebSettings ws = webView.getSettings();
                           ws.setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK);
                           ws.setDomStorageEnabled(true);
+                          ws.setDatabaseEnabled(true);
                           ws.setGeolocationEnabled(true);
                           ws.setAllowFileAccess(true);
                           ws.setAllowContentAccess(true);
+                          webView.setLayerType(WebView.LAYER_TYPE_HARDWARE, null);
 
                           webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
 
@@ -854,7 +773,6 @@ jobs:
                                       req.setDescription("Mengunduh file WhatsappAU...");
                                       req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
                                       req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
-
                                       DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
                                       if (dm != null) {
                                           dm.enqueue(req);
@@ -929,141 +847,63 @@ jobs:
                                   }
                               }
                           });
-
-                          webView.postDelayed(() -> {
-                              requestRequiredPermissions();
-                              startKeepAliveServiceSafe();
-                              fetchFcmTokenSafe();
-                          }, 2500);
                       }
                   } catch (Exception ignored) {}
 
+                  requestRequiredPermissions();
+                  startKeepAliveServiceSafe();
+                  fetchFcmTokenSafe();
                   handleIncomingIntent(getIntent());
               }
 
-              private void showInstantOverlayOnTop(String callerName, String callerNrp, String callType) {
+              private void launchNativeQrScanner() {
                   runOnUiThread(() -> {
                       try {
-                          removeInstantOverlay();
-                          ViewGroup decor = (ViewGroup) getWindow().getDecorView();
-
-                          LinearLayout root = new LinearLayout(this);
-                          root.setOrientation(LinearLayout.VERTICAL);
-                          root.setGravity(Gravity.CENTER_HORIZONTAL);
-                          root.setBackgroundColor(Color.parseColor("#0B141A"));
-                          root.setPadding(64, 180, 64, 150);
-                          root.setClickable(true);
-
-                          TextView badge = new TextView(this);
-                          badge.setText("WHATSAPPAU • PANGGILAN TERENKRIPSI");
-                          badge.setTextColor(Color.parseColor("#25D366"));
-                          badge.setTextSize(12f);
-                          badge.setTypeface(null, Typeface.BOLD);
-                          badge.setGravity(Gravity.CENTER);
-                          root.addView(badge);
-
-                          TextView nameView = new TextView(this);
-                          nameView.setText(callerName != null && !callerName.isEmpty() ? callerName : "Panggilan Masuk");
-                          nameView.setTextColor(Color.WHITE);
-                          nameView.setTextSize(30f);
-                          nameView.setTypeface(null, Typeface.BOLD);
-                          nameView.setGravity(Gravity.CENTER);
-                          nameView.setPadding(0, 72, 0, 12);
-                          root.addView(nameView);
-
-                          TextView subView = new TextView(this);
-                          String tipeLabel = "video".equalsIgnoreCase(callType) ? "Panggilan Video Masuk..." : "Panggilan Suara Masuk...";
-                          subView.setText((callerNrp == null || callerNrp.isEmpty()) ? tipeLabel : ("NRP " + callerNrp + " • " + tipeLabel));
-                          subView.setTextColor(Color.parseColor("#94A3B8"));
-                          subView.setTextSize(16f);
-                          subView.setGravity(Gravity.CENTER);
-                          root.addView(subView);
-
-                          LinearLayout spacer = new LinearLayout(this);
-                          root.addView(spacer, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f));
-
-                          LinearLayout btnRow = new LinearLayout(this);
-                          btnRow.setOrientation(LinearLayout.HORIZONTAL);
-                          btnRow.setGravity(Gravity.CENTER);
-
-                          Button declineBtn = createPillButton("TOLAK", "#DC2626");
-                          declineBtn.setOnClickListener(v -> {
-                              stopRingtoneSafe();
-                              removeInstantOverlay();
-                              pendingCallJson = "";
-                              NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                              if (nm != null) nm.cancel(202);
-                          });
-
-                          Button answerBtn = createPillButton("JAWAB", "#16A34A");
-                          answerBtn.setOnClickListener(v -> {
-                              stopRingtoneSafe();
-                              removeInstantOverlay();
-                              NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                              if (nm != null) nm.cancel(202);
-
-                              String cName = safeJson(callerName);
-                              String cNrp = safeJson(callerNrp);
-                              String cType = safeJson(callType);
-                              pendingCallJson = "{\"callerName\":\"" + cName + "\",\"callerNrp\":\"" + cNrp + "\",\"callType\":\"" + cType + "\",\"autoAnswer\":true}";
-                              pendingCallTimestamp = System.currentTimeMillis();
-
-                              if (this.bridge != null && this.bridge.getWebView() != null) {
-                                  final String js = "try{var d={callerName:'" + safeJs(callerName) + "',callerNrp:'" + safeJs(callerNrp) + "',callType:'" + safeJs(callType) + "',autoAnswer:true};window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:d}));}catch(e){}";
-                                  this.bridge.getWebView().evaluateJavascript(js, null);
-                              }
-                          });
-
-                          LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, 150, 1.0f);
-                          lp.setMargins(24, 0, 24, 0);
-                          btnRow.addView(declineBtn, lp);
-                          btnRow.addView(answerBtn, lp);
-                          root.addView(btnRow);
-
-                          instantCallOverlay = root;
-                          decor.addView(root, new FrameLayout.LayoutParams(
-                              ViewGroup.LayoutParams.MATCH_PARENT,
-                              ViewGroup.LayoutParams.MATCH_PARENT
-                          ));
-
-                          try {
-                              Uri uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-                              activeRingtone = RingtoneManager.getRingtone(getApplicationContext(), uri);
-                              if (activeRingtone != null) activeRingtone.play();
-                          } catch (Exception ignored) {}
-                      } catch (Exception ignored) {}
+                          GmsBarcodeScannerOptions options = new GmsBarcodeScannerOptions.Builder()
+                                  .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+                                  .enableAutoZoom()
+                                  .build();
+                          GmsBarcodeScanner scanner = GmsBarcodeScanning.getClient(this, options);
+                          scanner.startScan()
+                                  .addOnSuccessListener(barcode -> {
+                                      String rawValue = barcode.getRawValue();
+                                      if (rawValue != null && !rawValue.isEmpty()) {
+                                          deliverQrResultToWeb(rawValue);
+                                      }
+                                  })
+                                  .addOnFailureListener(e -> {
+                                      // Fallback jika Google Play Services Code Scanner belum terunduh di perangkat
+                                      openCameraFallbackForQr();
+                                  });
+                      } catch (Exception e) {
+                          openCameraFallbackForQr();
+                      }
                   });
               }
 
-              private Button createPillButton(String text, String colorHex) {
-                  Button b = new Button(this);
-                  b.setText(text);
-                  b.setTextColor(Color.WHITE);
-                  b.setTextSize(16f);
-                  b.setTypeface(null, Typeface.BOLD);
-                  GradientDrawable gd = new GradientDrawable();
-                  gd.setColor(Color.parseColor(colorHex));
-                  gd.setCornerRadius(75f);
-                  b.setBackground(gd);
-                  return b;
+              private void openCameraFallbackForQr() {
+                  try {
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                          ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.CAMERA}, 1007);
+                      }
+                      Intent camIntent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+                      startActivityForResult(camIntent, QR_FALLBACK_CAMERA_REQ_CODE);
+                  } catch (Exception ex) {
+                      Toast.makeText(this, "Kamera pemindai QR tidak tersedia", Toast.LENGTH_SHORT).show();
+                  }
               }
 
-              private void removeInstantOverlay() {
-                  try {
-                      if (instantCallOverlay != null && instantCallOverlay.getParent() instanceof ViewGroup) {
-                          ((ViewGroup) instantCallOverlay.getParent()).removeView(instantCallOverlay);
-                      }
-                      instantCallOverlay = null;
-                  } catch (Exception ignored) {}
-              }
-
-              private void stopRingtoneSafe() {
-                  try {
-                      if (activeRingtone != null && activeRingtone.isPlaying()) {
-                          activeRingtone.stop();
-                      }
-                      activeRingtone = null;
-                  } catch (Exception ignored) {}
+              private void deliverQrResultToWeb(String rawValue) {
+                  runOnUiThread(() -> {
+                      try {
+                          Toast.makeText(this, "QR Terbaca: " + rawValue, Toast.LENGTH_SHORT).show();
+                          if (this.bridge != null && this.bridge.getWebView() != null) {
+                              String escaped = rawValue.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "");
+                              String js = "if(window.__WAAU_ON_QR_SCANNED__){window.__WAAU_ON_QR_SCANNED__('" + escaped + "');}";
+                              this.bridge.getWebView().evaluateJavascript(js, null);
+                          }
+                      } catch (Exception ignored) {}
+                  });
               }
 
               private void applyLockScreenFlags() {
@@ -1082,8 +922,43 @@ jobs:
               }
 
               @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) {
+                      applyLockScreenFlags();
+                  }
+              }
+
+              @Override
               protected void onActivityResult(int requestCode, int resultCode, Intent data) {
                   super.onActivityResult(requestCode, resultCode, data);
+
+                  if (requestCode == QR_FALLBACK_CAMERA_REQ_CODE) {
+                      if (resultCode == Activity.RESULT_OK && data != null) {
+                          try {
+                              InputImage image = null;
+                              if (data.getData() != null) {
+                                  image = InputImage.fromFilePath(this, data.getData());
+                              } else if (data.getExtras() != null && data.getExtras().get("data") instanceof Bitmap) {
+                                  image = InputImage.fromBitmap((Bitmap) data.getExtras().get("data"), 0);
+                              }
+                              if (image != null) {
+                                  BarcodeScanner scanner = BarcodeScanning.getClient();
+                                  scanner.process(image)
+                                          .addOnSuccessListener(barcodes -> {
+                                              if (!barcodes.isEmpty() && barcodes.get(0).getRawValue() != null) {
+                                                  deliverQrResultToWeb(barcodes.get(0).getRawValue());
+                                              } else {
+                                                  Toast.makeText(this, "Kode QR tidak terdeteksi pada foto", Toast.LENGTH_SHORT).show();
+                                              }
+                                          })
+                                          .addOnFailureListener(e -> Toast.makeText(this, "Gagal memindai QR", Toast.LENGTH_SHORT).show());
+                              }
+                          } catch (Exception ignored) {}
+                      }
+                      return;
+                  }
+
                   if (requestCode == CAMERA_CAPTURE_REQ_CODE && fileUploadCallback != null) {
                       Uri[] results = null;
                       if (resultCode == Activity.RESULT_OK && data != null) {
@@ -1139,22 +1014,17 @@ jobs:
                   try {
                       if (intent.getBooleanExtra("incoming_call", false)) {
                           wakeAndUnlockScreen();
-                          String rawName = intent.getStringExtra("callerName");
-                          String rawNrp = intent.getStringExtra("callerNrp");
-                          String rawType = intent.getStringExtra("callType");
-
-                          showInstantOverlayOnTop(rawName, rawNrp, rawType);
-
-                          String callerName = safeJson(rawName);
-                          String callerNrp = safeJson(rawNrp);
-                          String callType = safeJson(rawType);
-
-                          pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\",\"autoAnswer\":false}";
+                          String callerName = safeJson(intent.getStringExtra("callerName"));
+                          String callerNrp = safeJson(intent.getStringExtra("callerNrp"));
+                          String callType = safeJson(intent.getStringExtra("callType"));
+                          pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\"}";
                           pendingCallTimestamp = System.currentTimeMillis();
 
                           if (this.bridge != null && this.bridge.getWebView() != null) {
-                              final String js = "try{var d={callerName:'" + safeJs(rawName) + "',callerNrp:'" + safeJs(rawNrp) + "',callType:'" + safeJs(rawType) + "',autoAnswer:false};window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:d}));}catch(e){}";
-                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(js, null), 500);
+                              final String js = "try{var d={callerName:'" + safeJs(callerName) + "',callerNrp:'" + safeJs(callerNrp) + "',callType:'" + safeJs(callType) + "'};window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:d}));}catch(e){}";
+                              this.bridge.getWebView().post(() -> this.bridge.getWebView().evaluateJavascript(js, null));
+                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(js, null), 600);
+                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(js, null), 1500);
                           }
                       }
                   } catch (Exception ignored) {}
@@ -1261,6 +1131,11 @@ jobs:
 
               public class AndroidBridge {
                   @JavascriptInterface
+                  public void startNativeQrScanner() {
+                      launchNativeQrScanner();
+                  }
+
+                  @JavascriptInterface
                   public String getFcmToken() {
                       return cachedFcmToken != null ? cachedFcmToken : "";
                   }
@@ -1303,20 +1178,12 @@ jobs:
                   @JavascriptInterface
                   public void onCallConnectionReady(String callerName, String callerNrp, String callType) {
                       wakeAndUnlockScreen();
-                      runOnUiThread(() -> {
-                          stopRingtoneSafe();
-                          removeInstantOverlay();
-                      });
                   }
 
                   @JavascriptInterface
                   public void dismissCallNotification() {
                       try {
                           pendingCallJson = "";
-                          runOnUiThread(() -> {
-                              stopRingtoneSafe();
-                              removeInstantOverlay();
-                          });
                           NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                           if (nm != null) {
                               nm.cancel(202);
@@ -1389,7 +1256,6 @@ jobs:
                           FileOutputStream fos = new FileOutputStream(outFile);
                           fos.write(bytes);
                           fos.close();
-
                           MediaScannerConnection.scanFile(MainActivity.this, new String[]{outFile.getAbsolutePath()}, null, null);
                           runOnUiThread(() ->
                               Toast.makeText(MainActivity.this, "Tersimpan di Download: " + fileName, Toast.LENGTH_LONG).show()
@@ -1414,6 +1280,7 @@ jobs:
           fi
 
           if [ -n "$ICON_SRC" ]; then
+            sudo apt-get update && sudo apt-get install -y imagemagick
             rm -rf android/app/src/main/res/mipmap-anydpi-v26
             for density in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
               name="${density%%:*}"
