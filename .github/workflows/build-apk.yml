@@ -31,12 +31,19 @@ jobs:
         run: |
           npm install --legacy-peer-deps --include=optional
           npm run build
-          # Hapus file .map (source maps) dari folder dist agar ukuran APK jauh lebih kecil dan cepat dimuat WebView
           find dist -name "*.map" -type f -delete
 
-      - name: 5. Setup Capacitor & Optimize WebView Hardware Acceleration
+      - name: 5. Setup Capacitor, Ensure Android Platform & Optimize WebView
         run: |
           npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps --include=optional
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          if [ -f "google-services.json" ]; then
+            cp google-services.json android/app/google-services.json
+          elif [ -f "public/google-services.json" ]; then
+            cp public/google-services.json android/app/google-services.json
+          fi
           python3 -c '
           import xml.etree.ElementTree as ET
           manifest_path = "android/app/src/main/AndroidManifest.xml"
@@ -47,7 +54,6 @@ jobs:
               ns = "{http://schemas.android.com/apk/res/android}"
               app = root.find("application")
               if app is not None:
-                  # Aktifkan akselerasi GPU penuh agar render WebView jauh lebih ringan
                   app.set(ns + "hardwareAccelerated", "true")
                   app.set(ns + "largeHeap", "true")
               ET.indent(tree, space="    ")
