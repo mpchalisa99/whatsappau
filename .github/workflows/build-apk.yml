@@ -30,27 +30,82 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Optimized Native Hooks
+      - name: 5. Build Web App & Inject Swa Bhuwana Paksa Watermark + Native Hooks
         run: |
           npm run build
           find dist -name "*.map" -type f -delete
+          sudo apt-get update && sudo apt-get install -y imagemagick
+
           python3 -c '
-          import os
+          import os, base64, subprocess
+
+          # Buat watermark Swa Bhuwana Paksa monokrom ringan agar menyatu dengan latar #0b141a
+          watermark_b64 = ""
+          logo_candidates = ["logo.png", "public/logo.png", "swabhuwana.png", "public/swabhuwana.png"]
+          logo_src = next((p for p in logo_candidates if os.path.exists(p)), "")
+
+          if logo_src:
+              wm_out = "/tmp/waau_watermark.png"
+              # Hapus latar putih (jika ada), ubah jadi siluet teal-slate halus menyatu, ukuran optimal 420px
+              cmd = [
+                  "convert", logo_src,
+                  "-resize", "420x420",
+                  "-fuzz", "18%",
+                  "-transparent", "white",
+                  "-fill", "#3b565e",
+                  "-colorize", "100%",
+                  "-strip",
+                  "PNG8:" + wm_out
+              ]
+              subprocess.run(cmd, check=False)
+              if os.path.exists(wm_out):
+                  with open(wm_out, "rb") as img_f:
+                      watermark_b64 = "data:image/png;base64," + base64.b64encode(img_f.read()).decode("ascii")
 
           index_path = "dist/index.html"
           if os.path.exists(index_path):
               with open(index_path, "r", encoding="utf-8") as f:
                   html = f.read()
 
-              fix_block = """
+              wm_css = ""
+              if watermark_b64:
+                  wm_css = f"""
+                  body::before {{
+                    content: "";
+                    position: fixed;
+                    inset: 0;
+                    margin: auto;
+                    width: min(74vw, 340px);
+                    height: min(74vw, 340px);
+                    background-image: url("{watermark_b64}");
+                    background-repeat: no-repeat;
+                    background-position: center 54%;
+                    background-size: contain;
+                    opacity: 0.22;
+                    pointer-events: none;
+                    z-index: 0;
+                  }}
+                  #root {{
+                    position: relative;
+                    z-index: 1;
+                    background-color: transparent !important;
+                  }}
+                  /* Pastikan kontainer halaman utama tetap transparan tipis agar watermark terlihat menyatu */
+                  #root > div {{
+                    background-color: rgba(11, 20, 26, 0.84) !important;
+                  }}
+                  """
+
+              fix_block = f"""
               <style id="waau-call-modal-zindex-fix">
-                .incoming-call, .call-modal, [role="dialog"][aria-modal="true"] {
+                .incoming-call, .call-modal, [role="dialog"][aria-modal="true"] {{
                   z-index: 999999 !important;
-                }
+                }}
+                {wm_css}
               </style>
               <script>
-              (function() {
-                const mimeToExt = {
+              (function() {{
+                const mimeToExt = {{
                   "application/pdf": "pdf",
                   "application/msword": "doc",
                   "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
@@ -65,100 +120,100 @@ jobs:
                   "image/jpeg": "jpg",
                   "image/png": "png",
                   "image/webp": "webp"
-                };
+                }};
 
-                function buildFileName(rawName, mime) {
+                function buildFileName(rawName, mime) {{
                   let base = (rawName || "").replace(/[\\\\/:*?"<>|]/g, "").trim();
                   const ext = mimeToExt[(mime || "").toLowerCase()];
-                  if (!base) {
+                  if (!base) {{
                     base = "WhatsappAU_File_" + Date.now() + (ext ? "." + ext : "");
-                  } else if (!base.includes(".") && ext) {
+                  }} else if (!base.includes(".") && ext) {{
                     base += "." + ext;
-                  }
+                  }}
                   return base;
-                }
+                }}
 
-                function saveUrlPayload(url, suggestedName) {
-                  try {
+                function saveUrlPayload(url, suggestedName) {{
+                  try {{
                     if (!window.AndroidBridge || typeof window.AndroidBridge.saveFile !== "function") return false;
-                    if (url && url.startsWith("data:")) {
+                    if (url && url.startsWith("data:")) {{
                       const header = url.split(",")[0] || "";
                       const mime = header.replace("data:", "").split(";")[0] || "application/octet-stream";
                       window.AndroidBridge.saveFile(url, buildFileName(suggestedName, mime), mime);
                       return true;
-                    }
-                    if (url && (url.startsWith("blob:") || url.startsWith("http"))) {
+                    }}
+                    if (url && (url.startsWith("blob:") || url.startsWith("http"))) {{
                       fetch(url)
                         .then(r => r.blob())
-                        .then(blob => {
+                        .then(blob => {{
                           const mime = blob.type || "application/octet-stream";
                           const fname = buildFileName(suggestedName, mime);
                           const reader = new FileReader();
                           reader.onloadend = () => window.AndroidBridge.saveFile(reader.result, fname, mime);
                           reader.readAsDataURL(blob);
-                        })
-                        .catch(() => {});
+                        }})
+                        .catch(() => {{}});
                       return true;
-                    }
-                  } catch (e) {}
+                    }}
+                  }} catch (e) {{}}
                   return false;
-                }
+                }}
 
-                document.addEventListener("click", function(e) {
+                document.addEventListener("click", function(e) {{
                   const target = e.target;
                   if (!target || !target.closest) return;
                   const el = target.closest("a, button, [role=button], label");
                   if (!el) return;
 
                   const rawLabel = el.innerText || el.getAttribute("aria-label") || el.title || "";
-                  if (rawLabel) {
+                  if (rawLabel) {{
                     const txt = rawLabel.toLowerCase();
-                    if (txt.includes("kamera") || txt.includes("camera") || txt.includes("foto")) {
+                    if (txt.includes("kamera") || txt.includes("camera") || txt.includes("foto")) {{
                       window.__WAAU_WANT_CAMERA__ = true;
-                      setTimeout(() => { window.__WAAU_WANT_CAMERA__ = false; }, 4000);
-                    }
-                    if (txt.includes("download") || txt.includes("unduh") || txt.includes("simpan") || txt.includes("save")) {
+                      setTimeout(() => {{ window.__WAAU_WANT_CAMERA__ = false; }}, 4000);
+                    }}
+                    if (txt.includes("download") || txt.includes("unduh") || txt.includes("simpan") || txt.includes("save")) {{
                       const box = el.closest("[data-filename], div");
                       const link = box ? box.querySelector("a[href]") : null;
-                      if (link) {
+                      if (link) {{
                         const href = link.getAttribute("href") || "";
-                        if (href.startsWith("blob:") || href.startsWith("data:") || href.startsWith("http")) {
+                        if (href.startsWith("blob:") || href.startsWith("data:") || href.startsWith("http")) {{
                           e.preventDefault();
                           e.stopPropagation();
                           const nameCandidate = link.getAttribute("download") || link.getAttribute("data-filename") || link.innerText || "";
                           saveUrlPayload(href, nameCandidate);
                           return;
-                        }
-                      }
-                    }
-                  }
+                        }}
+                      }}
+                    }}
+                  }}
 
-                  if (el.tagName === "A") {
+                  if (el.tagName === "A") {{
                     const href = el.getAttribute("href") || "";
-                    if (href.startsWith("blob:") || href.startsWith("data:") || el.hasAttribute("download")) {
+                    if (href.startsWith("blob:") || href.startsWith("data:") || el.hasAttribute("download")) {{
                       e.preventDefault();
                       e.stopPropagation();
                       const dlName = el.getAttribute("download") || el.getAttribute("data-filename") || rawLabel;
                       saveUrlPayload(href, dlName);
-                    }
-                  }
-                }, true);
+                    }}
+                  }}
+                }}, true);
 
-                if (navigator.geolocation && typeof navigator.geolocation.getCurrentPosition === "function") {
+                if (navigator.geolocation && typeof navigator.geolocation.getCurrentPosition === "function") {{
                   const origGetCurrentPosition = navigator.geolocation.getCurrentPosition.bind(navigator.geolocation);
-                  navigator.geolocation.getCurrentPosition = function(success, error, options) {
-                    const opts = Object.assign({ enableHighAccuracy: false, timeout: 12000, maximumAge: 600000 }, options || {});
+                  navigator.geolocation.getCurrentPosition = function(success, error, options) {{
+                    const opts = Object.assign({{ enableHighAccuracy: false, timeout: 12000, maximumAge: 600000 }}, options || {{}});
                     origGetCurrentPosition(
                       success,
-                      function(err) {
-                        if (err && err.code === 3 && window.AndroidBridge && typeof window.AndroidBridge.getLastLocation === "function") {
-                          try {
+                      function(err) {{
+                        if (err && err.code === 3 && window.AndroidBridge && typeof window.AndroidBridge.getLastLocation === "function") {{
+                          try {{
                             const rawLoc = window.AndroidBridge.getLastLocation();
-                            if (rawLoc) {
+                            if (rawLoc) {{
                               const loc = JSON.parse(rawLoc);
-                              if (typeof loc.lat === "number" && typeof loc.lng === "number") {
-                                success({
-                                  coords: {
+                              if (typeof loc.lat === "number" && typeof loc.lng === "number") {{
+                                success({{
+                                  coords: {{
                                     latitude: loc.lat,
                                     longitude: loc.lng,
                                     accuracy: loc.accuracy || 50,
@@ -166,43 +221,43 @@ jobs:
                                     altitudeAccuracy: null,
                                     heading: null,
                                     speed: null
-                                  },
+                                  }},
                                   timestamp: Date.now()
-                                });
+                                }});
                                 return;
-                              }
-                            }
-                          } catch (ex) {}
-                        }
+                              }}
+                            }}
+                          }} catch (ex) {{}}
+                        }}
                         if (typeof error === "function") error(err);
-                      },
+                      }},
                       opts
                     );
-                  };
-                }
+                  }};
+                }}
 
-                function forwardPendingCallToApp() {
-                  try {
+                function forwardPendingCallToApp() {{
+                  try {{
                     if (!window.AndroidBridge || typeof window.AndroidBridge.consumePendingCall !== "function") return;
                     const raw = window.AndroidBridge.consumePendingCall();
                     if (!raw || raw.length <= 2) return;
                     const detail = JSON.parse(raw);
-                    if (detail && (detail.callerName || detail.callerNrp)) {
-                      window.dispatchEvent(new CustomEvent("native-incoming-call", { detail }));
-                      setTimeout(() => window.dispatchEvent(new CustomEvent("native-incoming-call", { detail })), 500);
-                    }
-                  } catch (e) {}
-                }
+                    if (detail && (detail.callerName || detail.callerNrp)) {{
+                      window.dispatchEvent(new CustomEvent("native-incoming-call", {{ detail }}));
+                      setTimeout(() => window.dispatchEvent(new CustomEvent("native-incoming-call", {{ detail }})), 500);
+                    }}
+                  }} catch (e) {{}}
+                }}
 
-                if (document.readyState === "complete") {
+                if (document.readyState === "complete") {{
                   forwardPendingCallToApp();
-                } else {
-                  window.addEventListener("load", forwardPendingCallToApp, { once: true });
-                }
-                document.addEventListener("visibilitychange", () => {
+                }} else {{
+                  window.addEventListener("load", forwardPendingCallToApp, {{ once: true }});
+                }}
+                document.addEventListener("visibilitychange", () => {{
                   if (document.visibilityState === "visible") forwardPendingCallToApp();
-                });
-              })();
+                }});
+              }})();
               </script>
               """
               if "waau-call-modal-zindex-fix" not in html:
@@ -1144,7 +1199,6 @@ jobs:
           fi
 
           if [ -n "$ICON_SRC" ]; then
-            sudo apt-get update && sudo apt-get install -y imagemagick
             rm -rf android/app/src/main/res/mipmap-anydpi-v26
             for density in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
               name="${density%%:*}"
