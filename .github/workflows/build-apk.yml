@@ -30,7 +30,7 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Instant Call Bridge + Swa Bhuwana Paksa Watermark
+      - name: 5. Build Web App & Inject Instant Call Bypass + Watermark + Native Hooks
         run: |
           npm run build
           find dist -name "*.map" -type f -delete
@@ -98,10 +98,8 @@ jobs:
                 .incoming-call, .call-modal, [role="dialog"][aria-modal="true"] {{
                   z-index: 999999 !important;
                 }}
-                body.waau-fast-call-bypass [class*="splash"],
-                body.waau-fast-call-bypass [class*="Splash"],
-                body.waau-fast-call-bypass [id*="splash"],
-                body.waau-fast-call-bypass [id*="Splash"] {{
+                body.waau-bypass-splash div[class*="splash" i],
+                body.waau-bypass-splash div[id*="splash" i] {{
                   display: none !important;
                   opacity: 0 !important;
                   pointer-events: none !important;
@@ -241,28 +239,37 @@ jobs:
                   }};
                 }}
 
-                function hideWebSplashForCall() {{
-                  document.body.classList.add("waau-fast-call-bypass");
-                  document.querySelectorAll("div, section").forEach(el => {{
-                    if (el.children.length <= 6 && el.innerText && el.innerText.includes("SWA BHUWANA PAKSA") && el.innerText.includes("Secure Peer-to-Peer")) {{
-                      el.style.display = "none";
+                function hideWebSplashImmediately() {{
+                  try {{
+                    if (document.body) document.body.classList.add("waau-bypass-splash");
+                    const candidates = document.querySelectorAll("div");
+                    for (let i = 0; i < candidates.length; i++) {{
+                      const d = candidates[i];
+                      const txt = d.innerText || "";
+                      if ((txt.includes("AES-256-GCM") || txt.includes("Secure Peer-to-Peer Communication")) && d.offsetHeight >= window.innerHeight * 0.8) {{
+                        d.style.display = "none";
+                      }}
                     }}
-                  }});
+                  }} catch (e) {{}}
                 }}
 
-                function triggerWebCallAction(actionType) {{
-                  const keywords = actionType === "reject"
-                    ? ["tolak", "reject", "decline", "tutup", "end", "batal"]
-                    : ["jawab", "terima", "accept", "answer", "angkat"];
-                  const buttons = Array.from(document.querySelectorAll("button, [role=button]"));
-                  for (const btn of buttons) {{
-                    const label = (btn.innerText || btn.getAttribute("aria-label") || btn.title || "").toLowerCase();
-                    if (keywords.some(k => label.includes(k))) {{
-                      btn.click();
-                      return true;
+                function tryAutoClickWebAnswer() {{
+                  let attempts = 0;
+                  const timer = setInterval(() => {{
+                    attempts++;
+                    hideWebSplashImmediately();
+                    const btns = document.querySelectorAll("button, [role=button]");
+                    for (let i = 0; i < btns.length; i++) {{
+                      const b = btns[i];
+                      const t = (b.innerText || b.getAttribute("aria-label") || "").toLowerCase();
+                      if (t.includes("jawab") || t.includes("terima") || t.includes("answer") || t.includes("accept")) {{
+                        b.click();
+                        clearInterval(timer);
+                        return;
+                      }}
                     }}
-                  }}
-                  return false;
+                    if (attempts > 25) clearInterval(timer);
+                  }}, 250);
                 }}
 
                 function forwardPendingCallToApp() {{
@@ -272,34 +279,20 @@ jobs:
                     if (!raw || raw.length <= 2) return;
                     const detail = JSON.parse(raw);
                     if (detail && (detail.callerName || detail.callerNrp)) {{
-                      hideWebSplashForCall();
-                      let tries = 0;
-                      const dispatchLoop = () => {{
-                        hideWebSplashForCall();
-                        window.dispatchEvent(new CustomEvent("native-incoming-call", {{ detail }}));
-                        if (detail.autoAction === "accept" || detail.autoAction === "reject") {{
-                          triggerWebCallAction(detail.autoAction);
-                        }}
-                        tries++;
-                        if (tries < 10) setTimeout(dispatchLoop, 450);
-                      }};
-                      dispatchLoop();
+                      hideWebSplashImmediately();
+                      window.dispatchEvent(new CustomEvent("native-incoming-call", {{ detail }}));
+                      setTimeout(() => window.dispatchEvent(new CustomEvent("native-incoming-call", {{ detail }})), 450);
+                      if (detail.autoAnswer) {{
+                        tryAutoClickWebAnswer();
+                      }}
                     }}
                   }} catch (e) {{}}
                 }}
 
-                window.addEventListener("native-call-action", function(e) {{
-                  const act = e && e.detail && e.detail.action;
-                  if (act) {{
-                    hideWebSplashForCall();
-                    let n = 0;
-                    const retry = () => {{
-                      if (!triggerWebCallAction(act) && n < 12) {{
-                        n++;
-                        setTimeout(retry, 400);
-                      }}
-                    }};
-                    retry();
+                window.addEventListener("native-incoming-call", function(ev) {{
+                  hideWebSplashImmediately();
+                  if (ev && ev.detail && ev.detail.autoAnswer) {{
+                    tryAutoClickWebAnswer();
                   }}
                 }});
 
@@ -390,7 +383,7 @@ jobs:
               f.write(ab)
           '
 
-      - name: 8. Inject Android Permissions, Fast Splash Theme, FCM & Lockscreen Support
+      - name: 8. Inject Android Permissions, Instant IncomingCallActivity & Lockscreen Support
         run: |
           python3 -c '
           import xml.etree.ElementTree as ET
@@ -423,7 +416,6 @@ jobs:
               "android.permission.POST_NOTIFICATIONS",
               "android.permission.USE_FULL_SCREEN_INTENT",
               "android.permission.SYSTEM_ALERT_WINDOW",
-              "android.permission.DISABLE_KEYGUARD",
               "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
               "android.permission.ACCESS_FINE_LOCATION",
               "android.permission.ACCESS_COARSE_LOCATION",
@@ -445,8 +437,18 @@ jobs:
                   if act.get(ns + "name") in [".MainActivity", "id.mil.tniau.whatsappau.MainActivity"]:
                       act.set(ns + "showWhenLocked", "true")
                       act.set(ns + "turnScreenOn", "true")
-                      act.set(ns + "excludeFromRecents", "false")
                       act.set(ns + "launchMode", "singleTask")
+
+              existing_acts = {act.get(ns + "name") for act in app.findall("activity")}
+              if ".IncomingCallActivity" not in existing_acts:
+                  call_act = ET.SubElement(app, "activity")
+                  call_act.set(ns + "name", ".IncomingCallActivity")
+                  call_act.set(ns + "exported", "false")
+                  call_act.set(ns + "showWhenLocked", "true")
+                  call_act.set(ns + "turnScreenOn", "true")
+                  call_act.set(ns + "excludeFromRecents", "true")
+                  call_act.set(ns + "launchMode", "singleInstance")
+                  call_act.set(ns + "theme", "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen")
 
               existing_services = {srv.get(ns + "name") for srv in app.findall("service")}
               if ".MyFirebaseMessagingService" not in existing_services:
@@ -468,10 +470,199 @@ jobs:
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           '
 
-      - name: 9. Write Lockscreen Incoming Call Overlay, FCM, Camera, Location & Download Handler
+      - name: 9. Write Instant Native IncomingCallActivity, FCM Service & MainActivity
         run: |
           PKG_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$PKG_DIR"
+
+          cat << 'EOF' > "$PKG_DIR/IncomingCallActivity.java"
+          package id.mil.tniau.whatsappau;
+
+          import android.app.Activity;
+          import android.app.KeyguardManager;
+          import android.app.NotificationManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.media.Ringtone;
+          import android.media.RingtoneManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+          import android.view.Gravity;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          public class IncomingCallActivity extends Activity {
+              private Ringtone ringtone;
+              private Vibrator vibrator;
+              private String callerName = "Panggilan Masuk";
+              private String callerNrp = "";
+              private String callType = "audio";
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  applyLockScreenFlags();
+
+                  Intent intent = getIntent();
+                  if (intent != null) {
+                      if (intent.getStringExtra("callerName") != null) callerName = intent.getStringExtra("callerName");
+                      if (intent.getStringExtra("callerNrp") != null) callerNrp = intent.getStringExtra("callerNrp");
+                      if (intent.getStringExtra("callType") != null) callType = intent.getStringExtra("callType");
+                  }
+
+                  buildInstantUi();
+                  startAlertTone();
+              }
+
+              private void applyLockScreenFlags() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                      setShowWhenLocked(true);
+                      setTurnScreenOn(true);
+                      KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                      if (km != null) km.requestDismissKeyguard(this, null);
+                  }
+                  getWindow().addFlags(
+                      WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                      WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
+                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON |
+                      WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+                  );
+              }
+
+              private void buildInstantUi() {
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER_HORIZONTAL);
+                  root.setBackgroundColor(Color.parseColor("#0B141A"));
+                  root.setPadding(64, 160, 64, 140);
+
+                  TextView badge = new TextView(this);
+                  badge.setText("WHATSAPPAU • PANGGILAN TERENKRIPSI");
+                  badge.setTextColor(Color.parseColor("#25D366"));
+                  badge.setTextSize(12f);
+                  badge.setTypeface(null, Typeface.BOLD);
+                  badge.setGravity(Gravity.CENTER);
+                  root.addView(badge);
+
+                  TextView nameView = new TextView(this);
+                  nameView.setText(callerName);
+                  nameView.setTextColor(Color.WHITE);
+                  nameView.setTextSize(30f);
+                  nameView.setTypeface(null, Typeface.BOLD);
+                  nameView.setGravity(Gravity.CENTER);
+                  nameView.setPadding(0, 72, 0, 12);
+                  root.addView(nameView);
+
+                  TextView subView = new TextView(this);
+                  String tipeLabel = "video".equalsIgnoreCase(callType) ? "Panggilan Video Masuk..." : "Panggilan Suara Masuk...";
+                  subView.setText(callerNrp.isEmpty() ? tipeLabel : ("NRP " + callerNrp + " • " + tipeLabel));
+                  subView.setTextColor(Color.parseColor("#94A3B8"));
+                  subView.setTextSize(16f);
+                  subView.setGravity(Gravity.CENTER);
+                  root.addView(subView);
+
+                  LinearLayout spacer = new LinearLayout(this);
+                  LinearLayout.LayoutParams spParams = new LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f
+                  );
+                  root.addView(spacer, spParams);
+
+                  LinearLayout btnRow = new LinearLayout(this);
+                  btnRow.setOrientation(LinearLayout.HORIZONTAL);
+                  btnRow.setGravity(Gravity.CENTER);
+
+                  Button declineBtn = createActionButton("TOLAK", "#DC2626");
+                  declineBtn.setOnClickListener(v -> declineCall());
+
+                  Button answerBtn = createActionButton("JAWAB", "#16A34A");
+                  answerBtn.setOnClickListener(v -> answerCall());
+
+                  LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(0, 150, 1.0f);
+                  btnParams.setMargins(24, 0, 24, 0);
+
+                  btnRow.addView(declineBtn, btnParams);
+                  btnRow.addView(answerBtn, btnParams);
+                  root.addView(btnRow);
+
+                  setContentView(root);
+              }
+
+              private Button createActionButton(String label, String hexColor) {
+                  Button btn = new Button(this);
+                  btn.setText(label);
+                  btn.setTextColor(Color.WHITE);
+                  btn.setTextSize(16f);
+                  btn.setTypeface(null, Typeface.BOLD);
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(Color.parseColor(hexColor));
+                  bg.setCornerRadius(75f);
+                  btn.setBackground(bg);
+                  return btn;
+              }
+
+              private void startAlertTone() {
+                  try {
+                      Uri uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                      ringtone = RingtoneManager.getRingtone(getApplicationContext(), uri);
+                      if (ringtone != null) ringtone.play();
+                      vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                      if (vibrator != null) {
+                          long[] pattern = {0, 800, 400, 800};
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
+                          } else {
+                              vibrator.vibrate(pattern, 0);
+                          }
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void stopAlertTone() {
+                  try {
+                      if (ringtone != null && ringtone.isPlaying()) ringtone.stop();
+                      if (vibrator != null) vibrator.cancel();
+                      NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm != null) nm.cancel(202);
+                  } catch (Exception ignored) {}
+              }
+
+              private void answerCall() {
+                  stopAlertTone();
+                  Intent mainIntent = new Intent(this, MainActivity.class);
+                  mainIntent.addFlags(
+                      Intent.FLAG_ACTIVITY_NEW_TASK |
+                      Intent.FLAG_ACTIVITY_CLEAR_TOP |
+                      Intent.FLAG_ACTIVITY_SINGLE_TOP
+                  );
+                  mainIntent.putExtra("incoming_call", true);
+                  mainIntent.putExtra("auto_answer", true);
+                  mainIntent.putExtra("callerName", callerName);
+                  mainIntent.putExtra("callerNrp", callerNrp);
+                  mainIntent.putExtra("callType", callType);
+                  startActivity(mainIntent);
+                  finish();
+              }
+
+              private void declineCall() {
+                  stopAlertTone();
+                  finish();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  stopAlertTone();
+                  super.onDestroy();
+              }
+          }
+          EOF
 
           cat << 'EOF' > "$PKG_DIR/KeepAliveService.java"
           package id.mil.tniau.whatsappau;
@@ -563,7 +754,7 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v12";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v12";
               private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v12";
 
               @Override
@@ -639,11 +830,10 @@ jobs:
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       NotificationChannel channel = new NotificationChannel(
                               CALL_CHANNEL_ID,
-                              "Panggilan Masuk Layar Kunci WhatsappAU",
+                              "Panggilan Masuk WhatsappAU",
                               NotificationManager.IMPORTANCE_HIGH
                       );
                       channel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
-                      channel.setBypassDnd(true);
                       channel.enableVibration(true);
                       channel.setVibrationPattern(new long[]{0, 800, 400, 800});
                       AudioAttributes audioAttr = new AudioAttributes.Builder()
@@ -654,20 +844,19 @@ jobs:
                       if (manager != null) manager.createNotificationChannel(channel);
                   }
 
-                  Intent callIntent = new Intent(this, MainActivity.class);
-                  callIntent.addFlags(
+                  // Buka layar tombol Jawab/Tolak native instan tanpa menunggu WebView
+                  Intent instantCallIntent = new Intent(this, IncomingCallActivity.class);
+                  instantCallIntent.addFlags(
                           Intent.FLAG_ACTIVITY_NEW_TASK |
                           Intent.FLAG_ACTIVITY_CLEAR_TOP |
-                          Intent.FLAG_ACTIVITY_SINGLE_TOP |
-                          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                          Intent.FLAG_ACTIVITY_SINGLE_TOP
                   );
-                  callIntent.putExtra("incoming_call", true);
-                  callIntent.putExtra("callerName", callerName);
-                  callIntent.putExtra("callerNrp", callerNrp);
-                  callIntent.putExtra("callType", callType);
+                  instantCallIntent.putExtra("callerName", callerName);
+                  instantCallIntent.putExtra("callerNrp", callerNrp);
+                  instantCallIntent.putExtra("callType", callType);
 
                   PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(
-                          this, 202, callIntent,
+                          this, 202, instantCallIntent,
                           PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                   );
 
@@ -676,7 +865,7 @@ jobs:
                   NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CALL_CHANNEL_ID)
                           .setSmallIcon(android.R.drawable.sym_call_incoming)
                           .setContentTitle(callerName)
-                          .setContentText(label + " • Ketuk untuk membuka layar jawab")
+                          .setContentText(label + " • Ketuk untuk menjawab")
                           .setPriority(NotificationCompat.PRIORITY_MAX)
                           .setCategory(NotificationCompat.CATEGORY_CALL)
                           .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -693,7 +882,7 @@ jobs:
 
                   try {
                       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
-                          startActivity(callIntent);
+                          startActivity(instantCallIntent);
                       }
                   } catch (Exception ignored) {}
               }
@@ -755,9 +944,6 @@ jobs:
           import android.content.Intent;
           import android.content.pm.PackageManager;
           import android.graphics.Bitmap;
-          import android.graphics.Color;
-          import android.graphics.Typeface;
-          import android.graphics.drawable.GradientDrawable;
           import android.location.Location;
           import android.location.LocationManager;
           import android.media.MediaScannerConnection;
@@ -770,9 +956,6 @@ jobs:
           import android.provider.MediaStore;
           import android.provider.Settings;
           import android.util.Base64;
-          import android.view.Gravity;
-          import android.view.View;
-          import android.view.ViewGroup;
           import android.view.WindowManager;
           import android.webkit.DownloadListener;
           import android.webkit.GeolocationPermissions;
@@ -783,10 +966,6 @@ jobs:
           import android.webkit.WebChromeClient;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
-          import android.widget.Button;
-          import android.widget.FrameLayout;
-          import android.widget.LinearLayout;
-          import android.widget.TextView;
           import android.widget.Toast;
           import androidx.core.app.ActivityCompat;
           import androidx.core.app.NotificationCompat;
@@ -806,7 +985,6 @@ jobs:
               private ValueCallback<Uri[]> fileUploadCallback;
               private static final int FILE_CHOOSER_REQ_CODE = 2002;
               private static final int CAMERA_CAPTURE_REQ_CODE = 2003;
-              private LinearLayout instantCallOverlay;
 
               @Override
               public void onCreate(Bundle savedInstanceState) {
@@ -944,153 +1122,9 @@ jobs:
                           WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
                           WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
                           WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON |
-                          WindowManager.LayoutParams.FLAG_ALLOW_LOCK_WHILE_SCREEN_ON
+                          WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
                       );
                   } catch (Exception ignored) {}
-              }
-
-              private void dismissKeyguardOnAccept() {
-                  try {
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                          KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-                          if (km != null && km.isKeyguardLocked()) {
-                              km.requestDismissKeyguard(this, null);
-                          }
-                      }
-                  } catch (Exception ignored) {}
-              }
-
-              private void showInstantCallScreen(String callerName, String callerNrp, String callType) {
-                  runOnUiThread(() -> {
-                      try {
-                          applyLockScreenFlags();
-                          removeInstantCallScreen();
-                          FrameLayout root = findViewById(android.R.id.content);
-                          if (root == null) return;
-
-                          instantCallOverlay = new LinearLayout(this);
-                          instantCallOverlay.setOrientation(LinearLayout.VERTICAL);
-                          instantCallOverlay.setGravity(Gravity.CENTER_HORIZONTAL);
-                          instantCallOverlay.setBackgroundColor(Color.parseColor("#0b141a"));
-                          instantCallOverlay.setPadding(64, 140, 64, 120);
-                          instantCallOverlay.setClickable(true);
-                          instantCallOverlay.setFocusable(true);
-
-                          TextView badge = new TextView(this);
-                          badge.setText("Panggilan Terenkripsi AES-256-GCM");
-                          badge.setTextColor(Color.parseColor("#25d366"));
-                          badge.setTextSize(13f);
-                          badge.setPadding(36, 14, 36, 14);
-                          GradientDrawable badgeBg = new GradientDrawable();
-                          badgeBg.setColor(Color.parseColor("#132a24"));
-                          badgeBg.setCornerRadius(50f);
-                          badgeBg.setStroke(2, Color.parseColor("#25d366"));
-                          badge.setBackground(badgeBg);
-                          instantCallOverlay.addView(badge);
-
-                          TextView nameView = new TextView(this);
-                          String displayTitle = (callerNrp != null && !callerNrp.isEmpty())
-                                  ? callerName + " (" + callerNrp + ")"
-                                  : callerName;
-                          nameView.setText(displayTitle);
-                          nameView.setTextColor(Color.WHITE);
-                          nameView.setTextSize(26f);
-                          nameView.setTypeface(null, Typeface.BOLD);
-                          nameView.setGravity(Gravity.CENTER);
-                          LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(
-                                  ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                          nameLp.topMargin = 56;
-                          instantCallOverlay.addView(nameView, nameLp);
-
-                          TextView subView = new TextView(this);
-                          String typeLabel = "video".equalsIgnoreCase(callType)
-                                  ? "Panggilan Video Masuk..."
-                                  : "Panggilan Suara Masuk...";
-                          subView.setText(typeLabel);
-                          subView.setTextColor(Color.parseColor("#a0b3b8"));
-                          subView.setTextSize(16f);
-                          subView.setGravity(Gravity.CENTER);
-                          LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
-                                  ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                          subLp.topMargin = 20;
-                          instantCallOverlay.addView(subView, subLp);
-
-                          View spacer = new View(this);
-                          LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(1, 0, 1f);
-                          instantCallOverlay.addView(spacer, spLp);
-
-                          LinearLayout btnRow = new LinearLayout(this);
-                          btnRow.setOrientation(LinearLayout.HORIZONTAL);
-                          btnRow.setGravity(Gravity.CENTER);
-
-                          Button btnReject = createRoundCallButton("TOLAK", "#ef4444");
-                          Button btnAccept = createRoundCallButton("JAWAB", "#22c55e");
-
-                          LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(230, 230);
-                          btnLp.setMargins(48, 0, 48, 0);
-
-                          btnReject.setOnClickListener(v -> {
-                              cancelCallNotifInternal();
-                              removeInstantCallScreen();
-                              dispatchCallActionToWeb(callerName, callerNrp, callType, "reject");
-                          });
-
-                          btnAccept.setOnClickListener(v -> {
-                              cancelCallNotifInternal();
-                              dismissKeyguardOnAccept();
-                              subView.setText("Menghubungkan panggilan...");
-                              btnAccept.setEnabled(false);
-                              dispatchCallActionToWeb(callerName, callerNrp, callType, "accept");
-                              v.postDelayed(this::removeInstantCallScreen, 900);
-                          });
-
-                          btnRow.addView(btnReject, btnLp);
-                          btnRow.addView(btnAccept, btnLp);
-                          instantCallOverlay.addView(btnRow);
-
-                          root.addView(instantCallOverlay, new FrameLayout.LayoutParams(
-                                  ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                      } catch (Exception ignored) {}
-                  });
-              }
-
-              private Button createRoundCallButton(String text, String hexColor) {
-                  Button btn = new Button(this);
-                  btn.setText(text);
-                  btn.setTextColor(Color.WHITE);
-                  btn.setTextSize(14f);
-                  btn.setTypeface(null, Typeface.BOLD);
-                  GradientDrawable circle = new GradientDrawable();
-                  circle.setShape(GradientDrawable.OVAL);
-                  circle.setColor(Color.parseColor(hexColor));
-                  btn.setBackground(circle);
-                  return btn;
-              }
-
-              private void removeInstantCallScreen() {
-                  try {
-                      if (instantCallOverlay != null && instantCallOverlay.getParent() instanceof ViewGroup) {
-                          ((ViewGroup) instantCallOverlay.getParent()).removeView(instantCallOverlay);
-                      }
-                      instantCallOverlay = null;
-                  } catch (Exception ignored) {}
-              }
-
-              private void cancelCallNotifInternal() {
-                  try {
-                      NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                      if (nm != null) nm.cancel(202);
-                  } catch (Exception ignored) {}
-              }
-
-              private void dispatchCallActionToWeb(String callerName, String callerNrp, String callType, String action) {
-                  pendingCallJson = "{\"callerName\":\"" + safeJson(callerName) + "\",\"callerNrp\":\"" + safeJson(callerNrp) + "\",\"callType\":\"" + safeJson(callType) + "\",\"autoAction\":\"" + action + "\"}";
-                  pendingCallTimestamp = System.currentTimeMillis();
-                  if (this.bridge != null && this.bridge.getWebView() != null) {
-                      final String js = "try{document.body.classList.add('waau-fast-call-bypass');var d={callerName:'" + safeJs(callerName) + "',callerNrp:'" + safeJs(callerNrp) + "',callType:'" + safeJs(callType) + "',autoAction:'" + action + "'};window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:d}));window.dispatchEvent(new CustomEvent('native-call-action',{detail:{action:'" + action + "'}}));}catch(e){}";
-                      this.bridge.getWebView().post(() -> this.bridge.getWebView().evaluateJavascript(js, null));
-                      this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(js, null), 700);
-                  }
               }
 
               @Override
@@ -1150,30 +1184,24 @@ jobs:
                   if (intent == null) return;
                   try {
                       if (intent.getBooleanExtra("incoming_call", false)) {
-                          wakeScreenForLockScreen();
-                          String rawName = intent.getStringExtra("callerName");
-                          String rawNrp = intent.getStringExtra("callerNrp");
-                          String rawType = intent.getStringExtra("callType");
-                          if (rawName == null || rawName.isEmpty()) rawName = "Panggilan Masuk";
-                          if (rawType == null || rawType.isEmpty()) rawType = "audio";
+                          wakeAndUnlockScreen();
+                          String callerName = safeJson(intent.getStringExtra("callerName"));
+                          String callerNrp = safeJson(intent.getStringExtra("callerNrp"));
+                          String callType = safeJson(intent.getStringExtra("callType"));
+                          boolean autoAnswer = intent.getBooleanExtra("auto_answer", false);
 
-                          showInstantCallScreen(rawName, rawNrp != null ? rawNrp : "", rawType);
-
-                          String callerName = safeJson(rawName);
-                          String callerNrp = safeJson(rawNrp);
-                          String callType = safeJson(rawType);
-                          pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\"}";
+                          pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\",\"autoAnswer\":" + autoAnswer + "}";
                           pendingCallTimestamp = System.currentTimeMillis();
 
                           if (this.bridge != null && this.bridge.getWebView() != null) {
-                              final String js = "try{document.body.classList.add('waau-fast-call-bypass');var d={callerName:'" + safeJs(callerName) + "',callerNrp:'" + safeJs(callerNrp) + "',callType:'" + safeJs(callType) + "'};window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:d}));}catch(e){}";
-                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(js, null), 600);
+                              final String js = "try{var d={callerName:'" + safeJs(callerName) + "',callerNrp:'" + safeJs(callerNrp) + "',callType:'" + safeJs(callType) + "',autoAnswer:" + autoAnswer + "};window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:d}));}catch(e){}";
+                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(js, null), 500);
                           }
                       }
                   } catch (Exception ignored) {}
               }
 
-              private void wakeScreenForLockScreen() {
+              private void wakeAndUnlockScreen() {
                   runOnUiThread(() -> {
                       try {
                           applyLockScreenFlags();
@@ -1184,6 +1212,12 @@ jobs:
                                       "WhatsappAU:CallScreenWakeLock"
                               );
                               wl.acquire(15000);
+                          }
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                              KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                              if (km != null) {
+                                  km.requestDismissKeyguard(this, null);
+                              }
                           }
                       } catch (Exception ignored) {}
                   });
@@ -1263,19 +1297,6 @@ jobs:
                               startActivity(overlayIntent);
                           } catch (Exception ignored) {}
                       }
-
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                          if (nm != null && !nm.canUseFullScreenIntent()) {
-                              try {
-                                  Intent fsiIntent = new Intent(
-                                          Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
-                                          Uri.parse("package:" + getPackageName())
-                                  );
-                                  startActivity(fsiIntent);
-                              } catch (Exception ignored) {}
-                          }
-                      }
                   } catch (Exception ignored) {}
               }
 
@@ -1322,15 +1343,18 @@ jobs:
 
                   @JavascriptInterface
                   public void onCallConnectionReady(String callerName, String callerNrp, String callType) {
-                      wakeScreenForLockScreen();
-                      runOnUiThread(() -> removeInstantCallScreen());
+                      wakeAndUnlockScreen();
                   }
 
                   @JavascriptInterface
                   public void dismissCallNotification() {
-                      pendingCallJson = "";
-                      cancelCallNotifInternal();
-                      runOnUiThread(() -> removeInstantCallScreen());
+                      try {
+                          pendingCallJson = "";
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          if (nm != null) {
+                              nm.cancel(202);
+                          }
+                      } catch (Exception ignored) {}
                   }
 
                   @JavascriptInterface
