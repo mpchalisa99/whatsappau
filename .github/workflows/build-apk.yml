@@ -30,7 +30,7 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App (Lightweight Strip Maps + Optimized Hooks)
+      - name: 5. Build Web App & Inject Optimized Native Hooks
         run: |
           npm run build
           find dist -name "*.map" -type f -delete
@@ -104,7 +104,6 @@ jobs:
                   return false;
                 }
 
-                // Event delegation ringan: hanya memproses elemen interaktif (A, BUTTON, LABEL)
                 document.addEventListener("click", function(e) {
                   const target = e.target;
                   if (!target || !target.closest) return;
@@ -145,7 +144,6 @@ jobs:
                   }
                 }, true);
 
-                // Fallback Geolocation instan saat timeout
                 if (navigator.geolocation && typeof navigator.geolocation.getCurrentPosition === "function") {
                   const origGetCurrentPosition = navigator.geolocation.getCurrentPosition.bind(navigator.geolocation);
                   navigator.geolocation.getCurrentPosition = function(success, error, options) {
@@ -191,7 +189,7 @@ jobs:
                     const detail = JSON.parse(raw);
                     if (detail && (detail.callerName || detail.callerNrp)) {
                       window.dispatchEvent(new CustomEvent("native-incoming-call", { detail }));
-                      setTimeout(() => window.dispatchEvent(new CustomEvent("native-incoming-call", { detail })), 600);
+                      setTimeout(() => window.dispatchEvent(new CustomEvent("native-incoming-call", { detail })), 500);
                     }
                   } catch (e) {}
                 }
@@ -213,7 +211,7 @@ jobs:
                       f.write(html)
           '
 
-      - name: 6. Setup Capacitor (JSON Config) & Generate Android Project
+      - name: 6. Setup Capacitor (Zero-Delay Splash Config) & Generate Android Project
         run: |
           npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
           rm -f capacitor.config.ts capacitor.config.js
@@ -224,6 +222,14 @@ jobs:
             "webDir": "dist",
             "server": {
               "androidScheme": "https"
+            },
+            "plugins": {
+              "SplashScreen": {
+                "launchShowDuration": 0,
+                "launchAutoHide": true,
+                "showSpinner": false,
+                "backgroundColor": "#0b141a"
+              }
             }
           }
           EOF
@@ -275,10 +281,19 @@ jobs:
               f.write(ab)
           '
 
-      - name: 8. Inject Android Permissions, FCM Service & Lockscreen Support
+      - name: 8. Inject Android Permissions, Fast Splash Theme, FCM & Lockscreen Support
         run: |
           python3 -c '
           import xml.etree.ElementTree as ET
+          import os
+
+          styles_path = "android/app/src/main/res/values/styles.xml"
+          if os.path.exists(styles_path):
+              with open(styles_path, "r", encoding="utf-8") as f:
+                  st = f.read()
+              st = st.replace("@drawable/splash", "#0b141a")
+              with open(styles_path, "w", encoding="utf-8") as f:
+                  f.write(st)
 
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
@@ -673,13 +688,14 @@ jobs:
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   applyLockScreenFlags();
+                  WebView.setWebContentsDebuggingEnabled(false);
                   super.onCreate(savedInstanceState);
 
                   try {
                       if (this.bridge != null && this.bridge.getWebView() != null) {
                           WebView webView = this.bridge.getWebView();
                           WebSettings ws = webView.getSettings();
-                          ws.setCacheMode(WebSettings.LOAD_DEFAULT);
+                          ws.setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK);
                           ws.setDomStorageEnabled(true);
                           ws.setGeolocationEnabled(true);
                           ws.setAllowFileAccess(true);
@@ -784,12 +800,11 @@ jobs:
                               }
                           });
 
-                          // Tunda tugas latar belakang 2 detik agar rendering UI awal instan
                           webView.postDelayed(() -> {
                               requestRequiredPermissions();
                               startKeepAliveServiceSafe();
                               fetchFcmTokenSafe();
-                          }, 2000);
+                          }, 2500);
                       }
                   } catch (Exception ignored) {}
 
@@ -877,7 +892,7 @@ jobs:
 
                           if (this.bridge != null && this.bridge.getWebView() != null) {
                               final String js = "try{if(document.readyState==='complete'){var d={callerName:'" + safeJs(callerName) + "',callerNrp:'" + safeJs(callerNrp) + "',callType:'" + safeJs(callType) + "'};window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:d}));}}catch(e){}";
-                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(js, null), 700);
+                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(js, null), 600);
                           }
                       }
                   } catch (Exception ignored) {}
