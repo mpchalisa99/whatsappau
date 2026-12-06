@@ -89,14 +89,6 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     return () => clearInterval(timer);
   }, [isRecording]);
 
-  // Close attach menu on click outside
-  useEffect(() => {
-    const handleGlobalClick = () => {
-      // Handled in specific places
-    };
-    return () => {};
-  }, []);
-
   const handleSendText = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!inputText.trim()) return;
@@ -274,20 +266,38 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     setIsRecording(false);
   };
 
-  // Download / Save file helper (Android Bridge or Blob fallback)
-  const handleDownloadFile = (dataUrl?: string, fileName?: string, mimeType?: string) => {
+  // Enhanced Download / Save file helper for AndroidBridge.saveFile
+  const handleDownloadFile = async (dataUrl?: string, fileName?: string, mimeType?: string) => {
     if (!dataUrl) return;
     const name = fileName || 'whatsappau_file';
+    const type = mimeType || 'application/octet-stream';
 
+    // 1. If AndroidBridge.saveFile exists, ensure dataUrl is valid base64 Data URL
     if ((window as any).AndroidBridge?.saveFile) {
       try {
-        (window as any).AndroidBridge.saveFile(dataUrl, name, mimeType || 'application/octet-stream');
+        let base64Data = dataUrl;
+        if (!base64Data.startsWith('data:')) {
+          try {
+            const resp = await fetch(dataUrl);
+            const blob = await resp.blob();
+            base64Data = await new Promise<string>((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(reader.result as string);
+              reader.onerror = reject;
+              reader.readAsDataURL(blob);
+            });
+          } catch (e) {
+            console.warn('Failed converting file URL to base64 for AndroidBridge:', e);
+          }
+        }
+        (window as any).AndroidBridge.saveFile(base64Data, name, type);
         return;
       } catch (err) {
-        console.warn('AndroidBridge saveFile error:', err);
+        console.warn('AndroidBridge saveFile invocation error:', err);
       }
     }
 
+    // 2. Browser fallback
     const link = document.createElement('a');
     link.href = dataUrl;
     link.download = name;
@@ -373,7 +383,6 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               className="p-2 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-500 dark:text-gray-300"
               title="Opsi Chat"
             >
-              <Smile className="w-5 h-5 hidden" />
               <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></svg>
             </button>
 

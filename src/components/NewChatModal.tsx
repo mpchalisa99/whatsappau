@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { UserProfile } from '../types';
 import { X, Search, QrCode, UserPlus, Users, Check, Wifi, AlertCircle, RotateCw } from 'lucide-react';
 import { p2pManager, normalizeNrp } from '../utils/p2pManager';
@@ -77,19 +77,75 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
     onStartChat(contact);
   };
 
-  const handleSimulatedScan = () => {
-    // Simulate successful QR scan of Colonel Budi or a random colleague
-    const scannedContact: UserProfile = {
-      id: '524189',
-      name: 'Kolonel Pnb Hendra "Hawk" Kusuma',
-      rank: 'Kolonel Pnb',
-      unit: 'Skadron Udara 12 (Hawk 100/200)',
-      avatar: 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=150&auto=format&fit=crop&q=80',
-      statusText: 'Siaga Pangkalan Udara Roesmin Nurjadin',
+  useEffect(() => {
+    const handleQrScanned = (e: any) => {
+      let raw = e?.detail;
+      if (typeof raw === 'object' && raw !== null) {
+        raw = JSON.stringify(raw);
+      }
+      if (typeof raw === 'string' && raw.trim()) {
+        processScannedQrData(raw.trim());
+      }
+    };
+
+    window.addEventListener('native-qr-scanned', handleQrScanned);
+    (window as any).handleQrContactAdd = (rawQrData: string) => {
+      if (rawQrData) processScannedQrData(rawQrData);
+    };
+
+    return () => {
+      window.removeEventListener('native-qr-scanned', handleQrScanned);
+      delete (window as any).handleQrContactAdd;
+    };
+  }, []);
+
+  const processScannedQrData = (rawData: string) => {
+    let parsedNrp = '';
+    let parsedName = '';
+    let parsedUnit = '';
+    let parsedRank = '';
+
+    try {
+      if (rawData.startsWith('{')) {
+        const obj = JSON.parse(rawData);
+        parsedNrp = normalizeNrp(obj.nrp || obj.id || '');
+        parsedName = obj.name || obj.nama || '';
+        parsedUnit = obj.unit || obj.satuan || '';
+        parsedRank = obj.rank || parsedName.split(' ')[0] || 'Prajurit';
+      } else {
+        parsedNrp = normalizeNrp(rawData);
+      }
+    } catch (err) {
+      parsedNrp = normalizeNrp(rawData);
+    }
+
+    if (parsedNrp.length !== 6) {
+      alert(`QR Code tidak valid (NRP harus 6 digit): ${rawData}`);
+      return;
+    }
+
+    const contact: UserProfile = {
+      id: parsedNrp,
+      name: parsedName || `Prajurit (${parsedNrp})`,
+      rank: parsedRank || 'Prajurit AU',
+      unit: parsedUnit || 'Satuan TNI AU',
+      avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
+      statusText: 'Terhubung via QR Code',
       isOnline: true,
     };
-    onAddContact(scannedContact);
-    onStartChat(scannedContact);
+
+    onAddContact(contact);
+    onStartChat(contact);
+  };
+
+  const handleSimulatedScan = () => {
+    processScannedQrData(
+      JSON.stringify({
+        nrp: '524189',
+        name: 'Kolonel Pnb Hendra "Hawk" Kusuma',
+        unit: 'Skadron Udara 12',
+      })
+    );
   };
 
   const handleCreateGroupSubmit = (e: React.FormEvent) => {
