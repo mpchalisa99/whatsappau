@@ -41,7 +41,7 @@ jobs:
               with open(index_path, "r", encoding="utf-8") as f:
                   html = f.read()
 
-              fix_block = """
+              fix_block = r"""
               <style id="waau-call-modal-zindex-fix">
                 [class*="call"], [class*="Call"], [id*="call"], [id*="Call"],
                 [role="dialog"], [aria-modal="true"], .modal, .incoming-call, .call-modal {
@@ -120,8 +120,31 @@ jobs:
                   "image/webp": "webp"
                 };
 
+                const extToMime = {
+                  "pdf": "application/pdf",
+                  "doc": "application/msword",
+                  "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                  "xls": "application/vnd.ms-excel",
+                  "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                  "ppt": "application/vnd.ms-powerpoint",
+                  "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                  "txt": "text/plain",
+                  "csv": "text/csv",
+                  "zip": "application/zip",
+                  "jpg": "image/jpeg",
+                  "jpeg": "image/jpeg",
+                  "png": "image/png",
+                  "webp": "image/webp"
+                };
+
+                function inferMimeFromName(name) {
+                  if (!name || !name.includes(".")) return "";
+                  const ext = name.split(".").pop().toLowerCase().trim();
+                  return extToMime[ext] || "";
+                }
+
                 function buildFileName(rawName, mime) {
-                  let base = (rawName || "").replace(/[\\\\/:*?"<>|]/g, "").trim();
+                  let base = (rawName || "").replace(/[\\/:*?"<>|]/g, "").trim();
                   const ext = mimeToExt[(mime || "").toLowerCase()];
                   if (!base) {
                     base = "WhatsappAU_Doc_" + Date.now() + (ext ? "." + ext : ".bin");
@@ -131,15 +154,26 @@ jobs:
                   return base;
                 }
 
-                // Bank penyimpanan dokumen otomatis (menangkap File, Blob, DataURL yang masuk/keluar di chat)
+                // Bank penyimpanan dokumen otomatis (File, Blob, DataURL, maupun Base64 mentah)
                 const blobRegistry = new Map();
                 const namedDocRegistry = new Map();
                 let lastKnownDoc = null;
 
-                function registerDocEntry(name, blobOrDataUrl, mime) {
+                function normalizePayloadToDataUrl(payload, name, mime) {
+                  if (typeof payload !== "string") return null;
+                  if (payload.startsWith("data:")) return payload;
+                  if (payload.length > 200 && /^[A-Za-z0-9+/=\r\n]+$/.test(payload.slice(0, 200))) {
+                    const resolvedMime = mime || inferMimeFromName(name) || "application/octet-stream";
+                    return "data:" + resolvedMime + ";base64," + payload.replace(/\s+/g, "");
+                  }
+                  return null;
+                }
+
+                function registerDocEntry(name, blobOrString, mime) {
                   try {
                     const cleanName = (name || "").trim();
-                    const entry = { name: cleanName, payload: blobOrDataUrl, mime: mime || "" };
+                    const resolvedMime = mime || inferMimeFromName(cleanName) || "";
+                    const entry = { name: cleanName, payload: blobOrString, mime: resolvedMime };
                     lastKnownDoc = entry;
                     if (cleanName) {
                       namedDocRegistry.set(cleanName.toLowerCase(), entry);
@@ -159,7 +193,6 @@ jobs:
                   return blobUrl;
                 };
 
-                // Rekam file saat user memilih lampiran dokumen atau menerima DataURL via JSON/WebRTC/Firestore
                 const origFileReaderReadAsDataURL = FileReader.prototype.readAsDataURL;
                 FileReader.prototype.readAsDataURL = function(blob) {
                   try {
@@ -176,18 +209,39 @@ jobs:
                   return origFileReaderReadAsDataURL.apply(this, arguments);
                 };
 
+                function scanObjectForDocs(obj, depth) {
+                  if (!obj || typeof obj !== "object" || depth > 4) return;
+                  const candData = obj.fileData || obj.documentData || obj.attachment || obj.dataUrl || obj.fileUrl || obj.base64 || obj.content || obj.url || obj.file;
+                  const candName = obj.fileName || obj.documentName || obj.filename || obj.name || obj.title || "";
+                  const candMime = obj.mimeType || obj.fileType || obj.mimetype || obj.type || "";
+
+                  if (candData instanceof Blob) {
+                    registerDocEntry(candName || candData.name || "", candData, candMime || candData.type || "");
+                  } else if (typeof candData === "string" && candData.length > 120) {
+                    const normalized = normalizePayloadToDataUrl(candData, candName, candMime);
+                    if (normalized) {
+                      registerDocEntry(candName, normalized, candMime);
+                    }
+                  }
+
+                  if (Array.isArray(obj)) {
+                    for (let i = 0; i < Math.min(obj.length, 30); i++) {
+                      scanObjectForDocs(obj[i], depth + 1);
+                    }
+                  } else {
+                    for (const k of Object.keys(obj)) {
+                      if (typeof obj[k] === "object" && obj[k] !== null) {
+                        scanObjectForDocs(obj[k], depth + 1);
+                      }
+                    }
+                  }
+                }
+
                 const origJsonParse = JSON.parse;
                 JSON.parse = function(text) {
                   const res = origJsonParse.apply(this, arguments);
                   try {
-                    if (res && typeof res === "object") {
-                      const candData = res.fileData || res.documentData || res.attachment || res.dataUrl || res.fileUrl || res.url || res.file;
-                      const candName = res.fileName || res.documentName || res.name || res.title || "";
-                      const candMime = res.mimeType || res.fileType || res.type || "";
-                      if (typeof candData === "string" && candData.startsWith("data:") && candData.length > 120) {
-                        registerDocEntry(candName, candData, candMime);
-                      }
-                    }
+                    scanObjectForDocs(res, 0);
                   } catch (e) {}
                   return res;
                 };
@@ -195,8 +249,8 @@ jobs:
                 function sendBlobToAndroid(blob, suggestedName) {
                   try {
                     if (!window.AndroidBridge || typeof window.AndroidBridge.saveFile !== "function") return false;
-                    const mime = blob.type || "application/octet-stream";
-                    const fname = buildFileName(suggestedName || blob.name, mime);
+                    const fname = buildFileName(suggestedName || blob.name, blob.type);
+                    const mime = blob.type || inferMimeFromName(fname) || "application/octet-stream";
                     const reader = new FileReader();
                     reader.onloadend = function() {
                       if (reader.result) {
@@ -213,11 +267,15 @@ jobs:
                 function saveUrlPayload(url, suggestedName) {
                   try {
                     if (!url || !window.AndroidBridge || typeof window.AndroidBridge.saveFile !== "function") return false;
-                    if (url.startsWith("data:")) {
-                      const header = url.split(",")[0] || "";
-                      const mime = header.replace("data:", "").split(";")[0] || "application/octet-stream";
+                    const normalizedDataUrl = normalizePayloadToDataUrl(url, suggestedName, "");
+                    if (normalizedDataUrl) {
+                      const header = normalizedDataUrl.split(",")[0] || "";
+                      let mime = header.replace("data:", "").split(";")[0] || "";
                       const fname = buildFileName(suggestedName, mime);
-                      window.AndroidBridge.saveFile(url, fname, mime);
+                      if (!mime || mime === "application/octet-stream") {
+                        mime = inferMimeFromName(fname) || "application/octet-stream";
+                      }
+                      window.AndroidBridge.saveFile(normalizedDataUrl, fname, mime);
                       return true;
                     }
                     if (blobRegistry.has(url)) {
@@ -246,11 +304,11 @@ jobs:
                   return false;
                 }
 
-                // Intersep window.open & anchor.click
+                // Intersep window.open & anchor.click (termasuk <a> dinamis di memori)
                 const origWindowOpen = window.open;
                 window.open = function(url) {
                   try {
-                    if (typeof url === "string" && (url.startsWith("data:") || url.startsWith("blob:") || /\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip)(\\?|$)/i.test(url))) {
+                    if (typeof url === "string" && (url.startsWith("data:") || url.startsWith("blob:") || /\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip)(\?|$)/i.test(url))) {
                       const guessName = url.split("/").pop().split("?")[0] || "";
                       if (saveUrlPayload(url, guessName)) return null;
                     }
@@ -263,7 +321,7 @@ jobs:
                   try {
                     const href = this.getAttribute("href") || this.href || "";
                     const dl = this.getAttribute("download") || this.download || "";
-                    if (href.startsWith("data:") || href.startsWith("blob:") || dl || /\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip)(\\?|$)/i.test(href)) {
+                    if (href.startsWith("data:") || href.startsWith("blob:") || dl || /\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip)(\?|$)/i.test(href)) {
                       const fname = dl || this.getAttribute("data-filename") || this.innerText || "";
                       if (saveUrlPayload(href, fname)) return;
                     }
@@ -284,7 +342,7 @@ jobs:
                       nameValue = String(parsed.name || parsed.nama || "").trim();
                       rankValue = String(parsed.rank || parsed.pangkat || "").trim();
                     } catch (e) {
-                      const match = nrpValue.match(/\\b\\d{5,12}\\b/);
+                      const match = nrpValue.match(/\b\d{5,12}\b/);
                       if (match) nrpValue = match[0];
                     }
 
@@ -450,11 +508,11 @@ jobs:
                 }
                 setInterval(ensureEmojiUi, 900);
 
-                // Mencari properti React internal (props) jika gelembung dokumen diklik langsung
+                // Ekstrak payload dokumen langsung dari state/props React pada gelembung pesan
                 function extractDocFromReactFiber(domNode) {
                   try {
                     let cur = domNode;
-                    for (let depth = 0; depth < 8 && cur; depth++) {
+                    for (let depth = 0; depth < 10 && cur; depth++) {
                       const keys = Object.keys(cur);
                       const propsKey = keys.find(k => k.startsWith("__reactProps$"));
                       const fiberKey = keys.find(k => k.startsWith("__reactFiber$"));
@@ -466,18 +524,21 @@ jobs:
                           const obj = stack.pop();
                           if (!obj || typeof obj !== "object" || visited.has(obj)) continue;
                           visited.add(obj);
-                          const dataCand = obj.fileData || obj.documentData || obj.attachment || obj.dataUrl || obj.fileUrl || obj.url || obj.src || obj.href || obj.file;
-                          const nameCand = obj.fileName || obj.documentName || obj.name || obj.title || "";
-                          if (typeof dataCand === "string" && (dataCand.startsWith("data:") || dataCand.startsWith("blob:") || dataCand.startsWith("http"))) {
-                            return { url: dataCand, name: nameCand };
-                          }
+                          const dataCand = obj.fileData || obj.documentData || obj.attachment || obj.dataUrl || obj.fileUrl || obj.base64 || obj.content || obj.url || obj.src || obj.href || obj.file;
+                          const nameCand = obj.fileName || obj.documentName || obj.filename || obj.name || obj.title || "";
+                          const mimeCand = obj.mimeType || obj.fileType || obj.mimetype || obj.type || "";
+
                           if (dataCand instanceof Blob) {
                             return { blob: dataCand, name: nameCand || dataCand.name || "" };
+                          }
+                          if (typeof dataCand === "string" && (dataCand.startsWith("data:") || dataCand.startsWith("blob:") || dataCand.startsWith("http") || dataCand.length > 200)) {
+                            const normalized = normalizePayloadToDataUrl(dataCand, nameCand, mimeCand) || dataCand;
+                            return { url: normalized, name: nameCand };
                           }
                           for (const k of Object.keys(obj)) {
                             if (k === "children" || k === "_owner" || k === "stateNode") continue;
                             const val = obj[k];
-                            if (val && typeof val === "object" && visited.size < 40) {
+                            if (val && typeof val === "object" && visited.size < 60) {
                               stack.push(val);
                             }
                           }
@@ -536,7 +597,7 @@ jobs:
                   if (anchor) {
                     const href = anchor.getAttribute("href") || "";
                     const dlName = anchor.getAttribute("download") || anchor.getAttribute("data-filename") || anchor.innerText || "";
-                    if (href.startsWith("blob:") || href.startsWith("data:") || anchor.hasAttribute("download") || /\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip)(\\?|$)/i.test(href)) {
+                    if (href.startsWith("blob:") || href.startsWith("data:") || anchor.hasAttribute("download") || /\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip)(\?|$)/i.test(href)) {
                       e.preventDefault();
                       e.stopPropagation();
                       saveUrlPayload(href, dlName);
@@ -544,16 +605,15 @@ jobs:
                     }
                   }
 
-                  // 2. Cek gelembung pesan dokumen yang bukan tag <a> (misalnya card/button lampiran file di chat)
-                  const docCard = e.target.closest("button, [role=button], div");
+                  // 2. Cek gelembung pesan dokumen atau tombol download di chat
+                  const docCard = e.target.closest("button, [role=button], a, div");
                   if (docCard && window.AndroidBridge && typeof window.AndroidBridge.saveFile === "function") {
                     const rawCardText = (docCard.innerText || "").trim();
-                    const fileMatch = rawCardText.match(/([^\\n\\r]+\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip))/i);
-                    const isDownloadAction = /\\b(unduh|download|simpan|save|dokumen|document)\\b/i.test(rawCardText) && rawCardText.length < 120;
+                    const fileMatch = rawCardText.match(/([^\n\r]+\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip))/i);
+                    const isDownloadAction = /\b(unduh|download|simpan|save|buka dokumen|open document)\b/i.test(rawCardText) && rawCardText.length < 120;
 
                     if (fileMatch || isDownloadAction) {
                       const detectedFileName = fileMatch ? fileMatch[1].trim() : "";
-                      // Cari dari props React komponen gelembung pesan terlebih dahulu
                       const fiberDoc = extractDocFromReactFiber(docCard);
                       if (fiberDoc) {
                         if (fiberDoc.blob) {
@@ -565,7 +625,6 @@ jobs:
                           return;
                         }
                       }
-                      // Fallback ke bank dokumen yang terekam
                       if (detectedFileName && namedDocRegistry.has(detectedFileName.toLowerCase())) {
                         saveRegisteredEntry(namedDocRegistry.get(detectedFileName.toLowerCase()), detectedFileName);
                         return;
