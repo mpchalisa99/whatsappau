@@ -109,7 +109,7 @@ jobs:
                   "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
                   "application/vnd.ms-excel": "xls",
                   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
-                  "application/vnd.ms-powerpoint": "ppt",
+                  "application/vnd.powerpoint": "ppt",
                   "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
                   "text/plain": "txt",
                   "text/csv": "csv",
@@ -126,7 +126,7 @@ jobs:
                   "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                   "xls": "application/vnd.ms-excel",
                   "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                  "ppt": "application/vnd.ms-powerpoint",
+                  "ppt": "application/vnd.powerpoint",
                   "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
                   "txt": "text/plain",
                   "csv": "text/csv",
@@ -327,7 +327,6 @@ jobs:
                   return origAnchorClick.apply(this, arguments);
                 };
 
-                // Penerus hasil Scan QR NRP Prajurit
                 window.__WAAU_ON_QR_SCANNED__ = function(rawQrText) {
                   try {
                     if (!rawQrText) return;
@@ -397,7 +396,6 @@ jobs:
                   } catch (err) {}
                 };
 
-                // Otomatis klik tombol Terima / Tolak di Web App saat pengguna menekan tombol Native Lockscreen
                 window.__WAAU_NATIVE_CALL_ACTION__ = function(actionType) {
                   try {
                     const buttons = Array.from(document.querySelectorAll("button, [role=button]")).filter(b => b.offsetParent !== null);
@@ -417,7 +415,6 @@ jobs:
                   } catch (e) {}
                 };
 
-                // Deteksi panggilan masuk di WebView (jika layar kunci aktif)
                 let lastBroughtCallTime = 0;
                 function checkAndBringIncomingCallToFront() {
                   try {
@@ -437,7 +434,6 @@ jobs:
                 }
                 setInterval(checkAndBringIncomingCallToFront, 800);
 
-                // Audio Routing Native
                 let isSpeakerEnabled = false;
                 function applyNativeAudioRoute(enableSpeaker) {
                   isSpeakerEnabled = !!enableSpeaker;
@@ -448,7 +444,6 @@ jobs:
                   } catch (e) {}
                 }
 
-                // Pemilih Emoji
                 const EMOJI_LIST = [
                   "😀","😁","😂","🤣","😊","😇","🙂","😉",
                   "😍","😘","😎","🫡","🤝","👍","👎","👏",
@@ -655,7 +650,6 @@ jobs:
                   }
                 }, true);
 
-                // Fallback Geolocation
                 if (navigator.geolocation && typeof navigator.geolocation.getCurrentPosition === "function") {
                   const origGetCurrentPosition = navigator.geolocation.getCurrentPosition.bind(navigator.geolocation);
                   navigator.geolocation.getCurrentPosition = function(success, error, options) {
@@ -1105,7 +1099,7 @@ jobs:
                   root.setPadding(64, 140, 64, 120);
 
                   TextView badge = new TextView(this);
-                  badge.setText("🔒 WHATSAPPAU TACTICAL ENCRYPTED CALL");
+                  badge.setText("WHATSAPPAU TACTICAL ENCRYPTED CALL");
                   badge.setTextColor(Color.parseColor("#38BDF8"));
                   badge.setTextSize(12f);
                   badge.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1147,13 +1141,13 @@ jobs:
                   btnRow.setOrientation(LinearLayout.HORIZONTAL);
                   btnRow.setGravity(Gravity.CENTER);
 
-                  Button rejectBtn = createRoundActionButton("✕  TOLAK", "#EF4444");
+                  Button rejectBtn = createRoundActionButton("TOLAK", "#EF4444");
                   rejectBtn.setOnClickListener(v -> triggerAction(CallActionReceiver.ACTION_REJECT));
 
                   LinearLayout gap = new LinearLayout(this);
                   LinearLayout.LayoutParams gapParams = new LinearLayout.LayoutParams(72, 1);
 
-                  Button acceptBtn = createRoundActionButton("✓  TERIMA", "#22C55E");
+                  Button acceptBtn = createRoundActionButton("TERIMA", "#22C55E");
                   acceptBtn.setOnClickListener(v -> triggerAction(CallActionReceiver.ACTION_ACCEPT));
 
                   btnRow.addView(rejectBtn);
@@ -1868,10 +1862,17 @@ jobs:
                           }
 
                           if (this.bridge != null && this.bridge.getWebView() != null) {
-                              final String js = "try{var d={callerName:'" + safeJs(callerName) + "',callerNrp:'" + safeJs(callerNrp) + "',callType:'" + safeJs(callType) + "',autoAction:'" + safeJs(autoAction) + "'};window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:d}));if(window.__WAAU_NATIVE_CALL_ACTION__ && d.autoAction){window.__WAAU_NATIVE_CALL_ACTION__(d.autoAction);}}catch(e){}";
-                              this.bridge.getWebView().post(() -> this.bridge.getWebView().evaluateJavascript(js, null));
-                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(js, null), 600);
-                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(js, null), 1500);
+                              final String payloadJs =
+                                      "window.dispatchEvent(new CustomEvent('native-incoming-call',{" +
+                                      "detail:{callerName:'" + safeJs(callerName) + "'," +
+                                      "callerNrp:'" + safeJs(callerNrp) + "'," +
+                                      "callType:'" + safeJs(callType) + "'," +
+                                      "autoAction:'" + safeJs(autoAction) + "'}}));" +
+                                      "if(window.__WAAU_NATIVE_CALL_ACTION__ && '" + safeJs(autoAction) + "'){" +
+                                      "window.__WAAU_NATIVE_CALL_ACTION__('" + safeJs(autoAction) + "');}";
+                              this.bridge.getWebView().post(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null));
+                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null), 600);
+                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null), 1500);
                           }
                       }
                   } catch (Exception ignored) {}
