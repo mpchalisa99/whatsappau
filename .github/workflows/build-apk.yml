@@ -1470,6 +1470,8 @@ jobs:
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.widget.Toast;
+          import androidx.activity.result.ActivityResultLauncher;
+          import androidx.activity.result.contract.ActivityResultContracts;
           import androidx.core.app.ActivityCompat;
           import androidx.core.app.NotificationCompat;
           import androidx.core.content.ContextCompat;
@@ -1494,13 +1496,15 @@ jobs:
               private long pendingCallTimestamp = 0;
               private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v15";
               private ValueCallback<Uri[]> fileUploadCallback;
-              private static final int FILE_CHOOSER_REQ_CODE = 2002;
-              private static final int CAMERA_CAPTURE_REQ_CODE = 2003;
-              private static final int QR_FALLBACK_CAMERA_REQ_CODE = 2004;
+
+              private ActivityResultLauncher<Intent> fileChooserLauncher;
+              private ActivityResultLauncher<Intent> cameraCaptureLauncher;
+              private ActivityResultLauncher<Intent> qrFallbackLauncher;
 
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   applyLockScreenFlags();
+                  initActivityResultLaunchers();
                   super.onCreate(savedInstanceState);
                   setVolumeControlStream(AudioManager.STREAM_VOICE_CALL);
 
@@ -1528,7 +1532,7 @@ jobs:
                                           return;
                                       }
                                       if (url.startsWith("blob:")) {
-                                          String js = "fetch('" + url + "').then(r=>r.blob()).then(b=>{const fr=new FileReader();fr.onloadend=()=>window.AndroidBridge.saveFile(fr.result,'" + fileName + "',b.type);fr.readAsDataURL(b);});";
+                                          String js = "fetch('" + url + "').then(function(r){return r.blob();}).then(function(b){var fr=new FileReader();fr.onloadend=function(){window.AndroidBridge.saveFile(fr.result,'" + safeJs(fileName) + "',b.type);};fr.readAsDataURL(b);});";
                                           webView.evaluateJavascript(js, null);
                                           return;
                                       }
@@ -1582,35 +1586,39 @@ jobs:
                                   fileUploadCallback = filePathCallback;
 
                                   boolean wantCamera = fileChooserParams != null && fileChooserParams.isCaptureEnabled();
-                                  if (wantCamera) {
+                                  if (wantCamera && cameraCaptureLauncher != null) {
                                       try {
                                           if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
                                               ActivityCompat.requestPermissions(MainActivity.this, new String[]{Manifest.permission.CAMERA}, 1006);
                                           }
                                           Intent camIntent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
                                           if (camIntent.resolveActivity(getPackageManager()) != null) {
-                                              startActivityForResult(camIntent, CAMERA_CAPTURE_REQ_CODE);
+                                              cameraCaptureLauncher.launch(camIntent);
                                               return true;
                                           }
                                       } catch (Exception ignored) {}
                                   }
 
                                   try {
-                                      Intent intent = fileChooserParams.createIntent();
-                                      startActivityForResult(intent, FILE_CHOOSER_REQ_CODE);
-                                      return true;
-                                  } catch (Exception e) {
-                                      try {
-                                          Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
-                                          fallback.addCategory(Intent.CATEGORY_OPENABLE);
-                                          fallback.setType("*/*");
-                                          startActivityForResult(Intent.createChooser(fallback, "Pilih File / Foto"), FILE_CHOOSER_REQ_CODE);
+                                      if (fileChooserParams != null && fileChooserLauncher != null) {
+                                          Intent intent = fileChooserParams.createIntent();
+                                          fileChooserLauncher.launch(intent);
                                           return true;
-                                      } catch (Exception ex) {
-                                          fileUploadCallback = null;
-                                          return false;
                                       }
-                                  }
+                                  } catch (Exception ignored) {}
+
+                                  try {
+                                      Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
+                                      fallback.addCategory(Intent.CATEGORY_OPENABLE);
+                                      fallback.setType("*/*");
+                                      if (fileChooserLauncher != null) {
+                                          fileChooserLauncher.launch(Intent.createChooser(fallback, "Pilih File / Foto"));
+                                          return true;
+                                      }
+                                  } catch (Exception ignored) {}
+
+                                  fileUploadCallback = null;
+                                  return false;
                               }
                           });
                       }
@@ -1620,6 +1628,88 @@ jobs:
                   startKeepAliveServiceSafe();
                   fetchFcmTokenSafe();
                   handleIncomingIntent(getIntent());
+              }
+
+              private void initActivityResultLaunchers() {
+                  qrFallbackLauncher = registerForActivityResult(
+                          new ActivityResultContracts.StartActivityForResult(),
+                          result -> {
+                              if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+                                  Intent data = result.getData();
+                                  try {
+                                      InputImage image = null;
+                                      if (data.getData() != null) {
+                                          image = InputImage.fromFilePath(this, data.getData());
+                                      } else if (data.getExtras() != null && data.getExtras().get("data") instanceof Bitmap) {
+                                          image = InputImage.fromBitmap((Bitmap) data.getExtras().get("data"), 0);
+                                      }
+                                      if (image != null) {
+                                          BarcodeScanner scanner = BarcodeScanning.getClient();
+                                          scanner.process(image)
+                                                  .addOnSuccessListener(barcodes -> {
+                                                      if (!barcodes.isEmpty() && barcodes.get(0).getRawValue() != null) {
+                                                          deliverQrResultToWeb(barcodes.get(0).getRawValue());
+                                                      } else {
+                                                          Toast.makeText(this, "Kode QR tidak terdeteksi pada foto", Toast.LENGTH_SHORT).show();
+                                                      }
+                                                  })
+                                                  .addOnFailureListener(e -> Toast.makeText(this, "Gagal memindai QR", Toast.LENGTH_SHORT).show());
+                                      }
+                                  } catch (Exception ignored) {}
+                              }
+                          }
+                  );
+
+                  cameraCaptureLauncher = registerForActivityResult(
+                          new ActivityResultContracts.StartActivityForResult(),
+                          result -> {
+                              if (fileUploadCallback == null) return;
+                              Uri[] results = null;
+                              if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+                                  Intent data = result.getData();
+                                  if (data.getData() != null) {
+                                      results = new Uri[]{data.getData()};
+                                  } else if (data.getExtras() != null && data.getExtras().get("data") instanceof Bitmap) {
+                                      try {
+                                          Bitmap bmp = (Bitmap) data.getExtras().get("data");
+                                          File cacheDir = getExternalCacheDir();
+                                          if (cacheDir == null) cacheDir = getCacheDir();
+                                          File photoFile = new File(cacheDir, "WhatsappAU_Cam_" + System.currentTimeMillis() + ".jpg");
+                                          FileOutputStream fos = new FileOutputStream(photoFile);
+                                          bmp.compress(Bitmap.CompressFormat.JPEG, 92, fos);
+                                          fos.flush();
+                                          fos.close();
+                                          results = new Uri[]{Uri.fromFile(photoFile)};
+                                      } catch (Exception ignored) {}
+                                  }
+                              }
+                              fileUploadCallback.onReceiveValue(results);
+                              fileUploadCallback = null;
+                          }
+                  );
+
+                  fileChooserLauncher = registerForActivityResult(
+                          new ActivityResultContracts.StartActivityForResult(),
+                          result -> {
+                              if (fileUploadCallback == null) return;
+                              Uri[] results = null;
+                              if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+                                  Intent data = result.getData();
+                                  String dataString = data.getDataString();
+                                  ClipData clipData = data.getClipData();
+                                  if (clipData != null) {
+                                      results = new Uri[clipData.getItemCount()];
+                                      for (int i = 0; i < clipData.getItemCount(); i++) {
+                                          results[i] = clipData.getItemAt(i).getUri();
+                                      }
+                                  } else if (dataString != null) {
+                                      results = new Uri[]{Uri.parse(dataString)};
+                                  }
+                              }
+                              fileUploadCallback.onReceiveValue(results);
+                              fileUploadCallback = null;
+                          }
+                  );
               }
 
               @Override
@@ -1719,7 +1809,9 @@ jobs:
                           ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.CAMERA}, 1007);
                       }
                       Intent camIntent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
-                      startActivityForResult(camIntent, QR_FALLBACK_CAMERA_REQ_CODE);
+                      if (qrFallbackLauncher != null && camIntent.resolveActivity(getPackageManager()) != null) {
+                          qrFallbackLauncher.launch(camIntent);
+                      }
                   } catch (Exception ex) {
                       Toast.makeText(this, "Kamera pemindai QR tidak tersedia", Toast.LENGTH_SHORT).show();
                   }
@@ -1730,8 +1822,8 @@ jobs:
                       try {
                           Toast.makeText(this, "QR Terbaca: " + rawValue, Toast.LENGTH_SHORT).show();
                           if (this.bridge != null && this.bridge.getWebView() != null) {
-                              String escaped = rawValue.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "");
-                              String js = "if(window.__WAAU_ON_QR_SCANNED__){window.__WAAU_ON_QR_SCANNED__('" + escaped + "');}";
+                              String cleaned = rawValue.replace("\n", "").replace("\r", "");
+                              String js = "if(window.__WAAU_ON_QR_SCANNED__){window.__WAAU_ON_QR_SCANNED__('" + safeJs(cleaned) + "');}";
                               this.bridge.getWebView().evaluateJavascript(js, null);
                           }
                       } catch (Exception ignored) {}
@@ -1762,79 +1854,6 @@ jobs:
               }
 
               @Override
-              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-                  super.onActivityResult(requestCode, resultCode, data);
-
-                  if (requestCode == QR_FALLBACK_CAMERA_REQ_CODE) {
-                      if (resultCode == Activity.RESULT_OK && data != null) {
-                          try {
-                              InputImage image = null;
-                              if (data.getData() != null) {
-                                  image = InputImage.fromFilePath(this, data.getData());
-                              } else if (data.getExtras() != null && data.getExtras().get("data") instanceof Bitmap) {
-                                  image = InputImage.fromBitmap((Bitmap) data.getExtras().get("data"), 0);
-                              }
-                              if (image != null) {
-                                  BarcodeScanner scanner = BarcodeScanning.getClient();
-                                  scanner.process(image)
-                                          .addOnSuccessListener(barcodes -> {
-                                              if (!barcodes.isEmpty() && barcodes.get(0).getRawValue() != null) {
-                                                  deliverQrResultToWeb(barcodes.get(0).getRawValue());
-                                              } else {
-                                                  Toast.makeText(this, "Kode QR tidak terdeteksi pada foto", Toast.LENGTH_SHORT).show();
-                                              }
-                                          })
-                                          .addOnFailureListener(e -> Toast.makeText(this, "Gagal memindai QR", Toast.LENGTH_SHORT).show());
-                              }
-                          } catch (Exception ignored) {}
-                      }
-                      return;
-                  }
-
-                  if (requestCode == CAMERA_CAPTURE_REQ_CODE && fileUploadCallback != null) {
-                      Uri[] results = null;
-                      if (resultCode == Activity.RESULT_OK && data != null) {
-                          if (data.getData() != null) {
-                              results = new Uri[]{data.getData()};
-                          } else if (data.getExtras() != null && data.getExtras().get("data") instanceof Bitmap) {
-                              try {
-                                  Bitmap bmp = (Bitmap) data.getExtras().get("data");
-                                  File cacheDir = getExternalCacheDir();
-                                  if (cacheDir == null) cacheDir = getCacheDir();
-                                  File photoFile = new File(cacheDir, "WhatsappAU_Cam_" + System.currentTimeMillis() + ".jpg");
-                                  FileOutputStream fos = new FileOutputStream(photoFile);
-                                  bmp.compress(Bitmap.CompressFormat.JPEG, 92, fos);
-                                  fos.flush();
-                                  fos.close();
-                                  results = new Uri[]{Uri.fromFile(photoFile)};
-                              } catch (Exception ignored) {}
-                          }
-                      }
-                      fileUploadCallback.onReceiveValue(results);
-                      fileUploadCallback = null;
-                      return;
-                  }
-
-                  if (requestCode == FILE_CHOOSER_REQ_CODE && fileUploadCallback != null) {
-                      Uri[] results = null;
-                      if (resultCode == Activity.RESULT_OK && data != null) {
-                          String dataString = data.getDataString();
-                          ClipData clipData = data.getClipData();
-                          if (clipData != null) {
-                              results = new Uri[clipData.getItemCount()];
-                              for (int i = 0; i < clipData.getItemCount(); i++) {
-                                  results[i] = clipData.getItemAt(i).getUri();
-                              }
-                          } else if (dataString != null) {
-                              results = new Uri[]{Uri.parse(dataString)};
-                          }
-                      }
-                      fileUploadCallback.onReceiveValue(results);
-                      fileUploadCallback = null;
-                  }
-              }
-
-              @Override
               protected void onNewIntent(Intent intent) {
                   super.onNewIntent(intent);
                   setIntent(intent);
@@ -1847,10 +1866,10 @@ jobs:
                   try {
                       if (intent.getBooleanExtra("incoming_call", false)) {
                           wakeAndUnlockScreen();
-                          String callerName = safeJson(intent.getStringExtra("callerName"));
-                          String callerNrp = safeJson(intent.getStringExtra("callerNrp"));
-                          String callType = safeJson(intent.getStringExtra("callType"));
-                          String autoAction = safeJson(intent.getStringExtra("auto_action"));
+                          String callerName = safeText(intent.getStringExtra("callerName"));
+                          String callerNrp = safeText(intent.getStringExtra("callerNrp"));
+                          String callType = safeText(intent.getStringExtra("callType"));
+                          String autoAction = safeText(intent.getStringExtra("auto_action"));
 
                           pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\",\"autoAction\":\"" + autoAction + "\"}";
                           pendingCallTimestamp = System.currentTimeMillis();
@@ -1900,12 +1919,14 @@ jobs:
                   });
               }
 
-              private String safeJs(String s) {
-                  return s == null ? "" : s.replace("'", "\\'");
+              private String safeText(String s) {
+                  if (s == null) return "";
+                  return s.replace("\"", "").replace("\n", "").replace("\r", "");
               }
 
-              private String safeJson(String s) {
-                  return s == null ? "" : s.replace("\"", "\\\"");
+              private String safeJs(String s) {
+                  if (s == null) return "";
+                  return s.replace("'", " ").replace("\n", "").replace("\r", "");
               }
 
               private void fetchFcmTokenSafe() {
@@ -1921,7 +1942,7 @@ jobs:
                                           .putString("fcm_token", cachedFcmToken)
                                           .apply();
                                   if (this.bridge != null && this.bridge.getWebView() != null) {
-                                      final String js = "window.dispatchEvent(new CustomEvent('native-fcm-token', { detail: '" + cachedFcmToken + "' }));";
+                                      final String js = "window.dispatchEvent(new CustomEvent('native-fcm-token', { detail: '" + safeJs(cachedFcmToken) + "' }));";
                                       this.bridge.getWebView().post(() ->
                                           this.bridge.getWebView().evaluateJavascript(js, null));
                                   }
@@ -2161,7 +2182,8 @@ jobs:
                           if (fileName != null) {
                               for (int i = 0; i < fileName.length(); i++) {
                                   char ch = fileName.charAt(i);
-                                  if (ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|') {
+                                  boolean forbidden = (ch == '/') || (ch == ':') || (ch == '*') || (ch == '?') || (ch == '<') || (ch == '>') || (ch == '|') || ((int) ch == 92) || ((int) ch == 34);
+                                  if (forbidden) {
                                       sb.append('_');
                                   } else {
                                       sb.append(ch);
@@ -2258,7 +2280,9 @@ jobs:
           EXIT_CODE=$?
           if [ "$EXIT_CODE" -ne 0 ]; then
             echo "=== RINGKASAN ERROR ==="
-            grep -E "error:|FAILED:|What went wrong" -A 3 build.log || true
+            grep -E "error:|FAILED:|What went wrong" -A 4 build.log || true
+            echo "=== 80 BARIS TERAKHIR LOG ==="
+            tail -n 80 build.log || true
           fi
           exit "$EXIT_CODE"
 
