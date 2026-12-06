@@ -124,29 +124,79 @@ jobs:
                   let base = (rawName || "").replace(/[\\\\/:*?"<>|]/g, "").trim();
                   const ext = mimeToExt[(mime || "").toLowerCase()];
                   if (!base) {
-                    base = "WhatsappAU_Doc_" + Date.now() + (ext ? "." + ext : "");
+                    base = "WhatsappAU_Doc_" + Date.now() + (ext ? "." + ext : ".bin");
                   } else if (!base.includes(".") && ext) {
                     base += "." + ext;
                   }
                   return base;
                 }
 
-                // Intersep URL.createObjectURL & HTMLAnchorElement.click sebagai lapisan cadangan download
+                // Bank penyimpanan dokumen otomatis (menangkap File, Blob, DataURL yang masuk/keluar di chat)
                 const blobRegistry = new Map();
+                const namedDocRegistry = new Map();
+                let lastKnownDoc = null;
+
+                function registerDocEntry(name, blobOrDataUrl, mime) {
+                  try {
+                    const cleanName = (name || "").trim();
+                    const entry = { name: cleanName, payload: blobOrDataUrl, mime: mime || "" };
+                    lastKnownDoc = entry;
+                    if (cleanName) {
+                      namedDocRegistry.set(cleanName.toLowerCase(), entry);
+                    }
+                  } catch (e) {}
+                }
+
                 const origCreateObjectURL = URL.createObjectURL.bind(URL);
                 URL.createObjectURL = function(obj) {
                   const blobUrl = origCreateObjectURL(obj);
                   try {
-                    if (obj instanceof Blob) blobRegistry.set(blobUrl, obj);
+                    if (obj instanceof Blob) {
+                      blobRegistry.set(blobUrl, obj);
+                      registerDocEntry(obj.name || "", obj, obj.type || "");
+                    }
                   } catch (e) {}
                   return blobUrl;
+                };
+
+                // Rekam file saat user memilih lampiran dokumen atau menerima DataURL via JSON/WebRTC/Firestore
+                const origFileReaderReadAsDataURL = FileReader.prototype.readAsDataURL;
+                FileReader.prototype.readAsDataURL = function(blob) {
+                  try {
+                    if (blob instanceof Blob) {
+                      const fName = blob.name || "";
+                      const fMime = blob.type || "";
+                      this.addEventListener("loadend", function() {
+                        if (typeof this.result === "string" && this.result.startsWith("data:")) {
+                          registerDocEntry(fName, this.result, fMime);
+                        }
+                      });
+                    }
+                  } catch (e) {}
+                  return origFileReaderReadAsDataURL.apply(this, arguments);
+                };
+
+                const origJsonParse = JSON.parse;
+                JSON.parse = function(text) {
+                  const res = origJsonParse.apply(this, arguments);
+                  try {
+                    if (res && typeof res === "object") {
+                      const candData = res.fileData || res.documentData || res.attachment || res.dataUrl || res.fileUrl || res.url || res.file;
+                      const candName = res.fileName || res.documentName || res.name || res.title || "";
+                      const candMime = res.mimeType || res.fileType || res.type || "";
+                      if (typeof candData === "string" && candData.startsWith("data:") && candData.length > 120) {
+                        registerDocEntry(candName, candData, candMime);
+                      }
+                    }
+                  } catch (e) {}
+                  return res;
                 };
 
                 function sendBlobToAndroid(blob, suggestedName) {
                   try {
                     if (!window.AndroidBridge || typeof window.AndroidBridge.saveFile !== "function") return false;
                     const mime = blob.type || "application/octet-stream";
-                    const fname = buildFileName(suggestedName, mime);
+                    const fname = buildFileName(suggestedName || blob.name, mime);
                     const reader = new FileReader();
                     reader.onloadend = function() {
                       if (reader.result) {
@@ -184,12 +234,36 @@ jobs:
                   return false;
                 }
 
+                function saveRegisteredEntry(entry, fallbackName) {
+                  if (!entry) return false;
+                  const fname = fallbackName || entry.name || "";
+                  if (entry.payload instanceof Blob) {
+                    return sendBlobToAndroid(entry.payload, fname);
+                  }
+                  if (typeof entry.payload === "string") {
+                    return saveUrlPayload(entry.payload, fname);
+                  }
+                  return false;
+                }
+
+                // Intersep window.open & anchor.click
+                const origWindowOpen = window.open;
+                window.open = function(url) {
+                  try {
+                    if (typeof url === "string" && (url.startsWith("data:") || url.startsWith("blob:") || /\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip)(\\?|$)/i.test(url))) {
+                      const guessName = url.split("/").pop().split("?")[0] || "";
+                      if (saveUrlPayload(url, guessName)) return null;
+                    }
+                  } catch (e) {}
+                  return origWindowOpen ? origWindowOpen.apply(this, arguments) : null;
+                };
+
                 const origAnchorClick = HTMLAnchorElement.prototype.click;
                 HTMLAnchorElement.prototype.click = function() {
                   try {
                     const href = this.getAttribute("href") || this.href || "";
                     const dl = this.getAttribute("download") || this.download || "";
-                    if (href.startsWith("data:") || href.startsWith("blob:") || dl) {
+                    if (href.startsWith("data:") || href.startsWith("blob:") || dl || /\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip)(\\?|$)/i.test(href)) {
                       const fname = dl || this.getAttribute("data-filename") || this.innerText || "";
                       if (saveUrlPayload(href, fname)) return;
                     }
@@ -197,7 +271,7 @@ jobs:
                   return origAnchorClick.apply(this, arguments);
                 };
 
-                // Penerus hasil Scan QR NRP Prajurit langsung ke handler React & form input
+                // Penerus hasil Scan QR NRP Prajurit
                 window.__WAAU_ON_QR_SCANNED__ = function(rawQrText) {
                   try {
                     if (!rawQrText) return;
@@ -214,17 +288,14 @@ jobs:
                       if (match) nrpValue = match[0];
                     }
 
-                    // 1. Panggil handler langsung dari React jika tersedia
                     if (typeof window.handleQrContactAdd === "function") {
                       window.handleQrContactAdd(rawQrText);
                     }
 
-                    // 2. Kirim event standar untuk listener React
                     window.dispatchEvent(new CustomEvent("native-qr-scanned", {
                       detail: { raw: rawQrText, nrp: nrpValue, name: nameValue, rank: rankValue }
                     }));
 
-                    // 3. Isi input form & klik tombol Tambah/Simpan secara otomatis
                     const inputs = Array.from(document.querySelectorAll("input")).filter(inp => inp.offsetParent !== null);
                     const targetInput = inputs.find(inp => {
                       const ph = (inp.placeholder || "").toLowerCase();
@@ -379,6 +450,45 @@ jobs:
                 }
                 setInterval(ensureEmojiUi, 900);
 
+                // Mencari properti React internal (props) jika gelembung dokumen diklik langsung
+                function extractDocFromReactFiber(domNode) {
+                  try {
+                    let cur = domNode;
+                    for (let depth = 0; depth < 8 && cur; depth++) {
+                      const keys = Object.keys(cur);
+                      const propsKey = keys.find(k => k.startsWith("__reactProps$"));
+                      const fiberKey = keys.find(k => k.startsWith("__reactFiber$"));
+                      const propsObj = propsKey ? cur[propsKey] : (fiberKey && cur[fiberKey] ? cur[fiberKey].memoizedProps : null);
+                      if (propsObj && typeof propsObj === "object") {
+                        const stack = [propsObj];
+                        const visited = new Set();
+                        while (stack.length > 0) {
+                          const obj = stack.pop();
+                          if (!obj || typeof obj !== "object" || visited.has(obj)) continue;
+                          visited.add(obj);
+                          const dataCand = obj.fileData || obj.documentData || obj.attachment || obj.dataUrl || obj.fileUrl || obj.url || obj.src || obj.href || obj.file;
+                          const nameCand = obj.fileName || obj.documentName || obj.name || obj.title || "";
+                          if (typeof dataCand === "string" && (dataCand.startsWith("data:") || dataCand.startsWith("blob:") || dataCand.startsWith("http"))) {
+                            return { url: dataCand, name: nameCand };
+                          }
+                          if (dataCand instanceof Blob) {
+                            return { blob: dataCand, name: nameCand || dataCand.name || "" };
+                          }
+                          for (const k of Object.keys(obj)) {
+                            if (k === "children" || k === "_owner" || k === "stateNode") continue;
+                            const val = obj[k];
+                            if (val && typeof val === "object" && visited.size < 40) {
+                              stack.push(val);
+                            }
+                          }
+                        }
+                      }
+                      cur = cur.parentElement;
+                    }
+                  } catch (e) {}
+                  return null;
+                }
+
                 document.addEventListener("click", function(e) {
                   const picker = document.getElementById("waau-emoji-picker");
                   if (picker && picker.classList.contains("open")) {
@@ -421,14 +531,48 @@ jobs:
                     }
                   }
 
+                  // 1. Cek tag <a> biasa
                   const anchor = e.target.closest("a[href]");
                   if (anchor) {
                     const href = anchor.getAttribute("href") || "";
                     const dlName = anchor.getAttribute("download") || anchor.getAttribute("data-filename") || anchor.innerText || "";
-                    if (href.startsWith("blob:") || href.startsWith("data:") || anchor.hasAttribute("download")) {
+                    if (href.startsWith("blob:") || href.startsWith("data:") || anchor.hasAttribute("download") || /\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip)(\\?|$)/i.test(href)) {
                       e.preventDefault();
                       e.stopPropagation();
                       saveUrlPayload(href, dlName);
+                      return;
+                    }
+                  }
+
+                  // 2. Cek gelembung pesan dokumen yang bukan tag <a> (misalnya card/button lampiran file di chat)
+                  const docCard = e.target.closest("button, [role=button], div");
+                  if (docCard && window.AndroidBridge && typeof window.AndroidBridge.saveFile === "function") {
+                    const rawCardText = (docCard.innerText || "").trim();
+                    const fileMatch = rawCardText.match(/([^\\n\\r]+\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip))/i);
+                    const isDownloadAction = /\\b(unduh|download|simpan|save|dokumen|document)\\b/i.test(rawCardText) && rawCardText.length < 120;
+
+                    if (fileMatch || isDownloadAction) {
+                      const detectedFileName = fileMatch ? fileMatch[1].trim() : "";
+                      // Cari dari props React komponen gelembung pesan terlebih dahulu
+                      const fiberDoc = extractDocFromReactFiber(docCard);
+                      if (fiberDoc) {
+                        if (fiberDoc.blob) {
+                          sendBlobToAndroid(fiberDoc.blob, detectedFileName || fiberDoc.name);
+                          return;
+                        }
+                        if (fiberDoc.url) {
+                          saveUrlPayload(fiberDoc.url, detectedFileName || fiberDoc.name);
+                          return;
+                        }
+                      }
+                      // Fallback ke bank dokumen yang terekam
+                      if (detectedFileName && namedDocRegistry.has(detectedFileName.toLowerCase())) {
+                        saveRegisteredEntry(namedDocRegistry.get(detectedFileName.toLowerCase()), detectedFileName);
+                        return;
+                      }
+                      if (lastKnownDoc) {
+                        saveRegisteredEntry(lastKnownDoc, detectedFileName);
+                      }
                     }
                   }
                 }, true);
@@ -642,7 +786,7 @@ jobs:
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           '
 
-      - name: 9. Write Native FCM Service, Lockscreen Call, Audio Routing, QR NRP Scanner & Download Handler
+      - name: 9. Write Native FCM Service, Lockscreen Call, Audio Routing, QR NRP Scanner & MediaStore Download Handler
         run: |
           PKG_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$PKG_DIR"
@@ -926,6 +1070,8 @@ jobs:
           import android.app.NotificationManager;
           import android.app.PendingIntent;
           import android.content.ClipData;
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
           import android.content.Context;
           import android.content.Intent;
           import android.content.pm.PackageManager;
@@ -970,6 +1116,7 @@ jobs:
           import com.google.mlkit.vision.common.InputImage;
           import java.io.File;
           import java.io.FileOutputStream;
+          import java.io.OutputStream;
           import java.util.ArrayList;
           import java.util.List;
 
@@ -1606,21 +1753,64 @@ jobs:
                   @JavascriptInterface
                   public String saveFile(String base64Data, String fileName, String mimeType) {
                       try {
-                          String cleanBase64 = base64Data.contains(",") ? base64Data.split(",")[1] : base64Data;
+                          if (base64Data == null || base64Data.isEmpty()) {
+                              return "ERROR:Data kosong";
+                          }
+                          String cleanBase64 = base64Data.contains(",") ? base64Data.split(",", 2)[1] : base64Data;
                           byte[] bytes = Base64.decode(cleanBase64, Base64.DEFAULT);
+                          String safeName = (fileName != null && !fileName.trim().isEmpty())
+                                  ? fileName.trim().replaceAll("[\\\\/:*?\"<>|]", "_")
+                                  : ("WhatsappAU_Doc_" + System.currentTimeMillis());
+                          String safeMime = (mimeType != null && !mimeType.trim().isEmpty())
+                                  ? mimeType.trim()
+                                  : "application/octet-stream";
+
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                              ContentValues values = new ContentValues();
+                              values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                              values.put(MediaStore.Downloads.MIME_TYPE, safeMime);
+                              values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/WhatsappAU");
+                              values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+                              ContentResolver resolver = MainActivity.this.getContentResolver();
+                              Uri collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+                              Uri itemUri = resolver.insert(collection, values);
+                              if (itemUri != null) {
+                                  try (OutputStream os = resolver.openOutputStream(itemUri)) {
+                                      if (os != null) {
+                                          os.write(bytes);
+                                          os.flush();
+                                      }
+                                  }
+                                  values.clear();
+                                  values.put(MediaStore.Downloads.IS_PENDING, 0);
+                                  resolver.update(itemUri, values, null, null);
+
+                                  runOnUiThread(() ->
+                                      Toast.makeText(MainActivity.this, "Tersimpan di Download/WhatsappAU: " + safeName, Toast.LENGTH_LONG).show()
+                                  );
+                                  return itemUri.toString();
+                              }
+                          }
+
                           File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
                           if (!downloadsDir.exists()) downloadsDir.mkdirs();
-                          File outFile = new File(downloadsDir, fileName);
-                          FileOutputStream fos = new FileOutputStream(outFile);
-                          fos.write(bytes);
-                          fos.close();
+                          File outFile = new File(downloadsDir, safeName);
+                          try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                              fos.write(bytes);
+                              fos.flush();
+                          }
                           MediaScannerConnection.scanFile(MainActivity.this, new String[]{outFile.getAbsolutePath()}, null, null);
                           runOnUiThread(() ->
-                              Toast.makeText(MainActivity.this, "Tersimpan di Download: " + fileName, Toast.LENGTH_LONG).show()
+                              Toast.makeText(MainActivity.this, "Tersimpan di Download: " + safeName, Toast.LENGTH_LONG).show()
                           );
                           return outFile.getAbsolutePath();
                       } catch (Exception e) {
-                          return "ERROR:" + e.getMessage();
+                          final String errMsg = e.getMessage();
+                          runOnUiThread(() ->
+                              Toast.makeText(MainActivity.this, "Gagal simpan dokumen: " + errMsg, Toast.LENGTH_LONG).show()
+                          );
+                          return "ERROR:" + errMsg;
                       }
                   }
               }
