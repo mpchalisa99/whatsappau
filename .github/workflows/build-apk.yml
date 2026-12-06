@@ -966,6 +966,7 @@ jobs:
           import android.content.BroadcastReceiver;
           import android.content.Context;
           import android.content.Intent;
+          import android.os.PowerManager;
 
           public class CallActionReceiver extends BroadcastReceiver {
               public static final String ACTION_ACCEPT = "id.mil.tniau.whatsappau.ACTION_ACCEPT_CALL";
@@ -989,12 +990,15 @@ jobs:
                   }
 
                   if (ACTION_ACCEPT.equals(action)) {
+                      wakeScreenFromReceiver(context);
+
                       Intent mainIntent = new Intent(context, MainActivity.class);
                       mainIntent.addFlags(
                               Intent.FLAG_ACTIVITY_NEW_TASK |
                               Intent.FLAG_ACTIVITY_CLEAR_TOP |
                               Intent.FLAG_ACTIVITY_SINGLE_TOP |
-                              Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                              Intent.FLAG_ACTIVITY_REORDER_TO_FRONT |
+                              Intent.FLAG_ACTIVITY_NO_USER_ACTION
                       );
                       mainIntent.putExtra("incoming_call", true);
                       mainIntent.putExtra("auto_action", "accept");
@@ -1006,7 +1010,8 @@ jobs:
                       Intent rejectIntent = new Intent(context, MainActivity.class);
                       rejectIntent.addFlags(
                               Intent.FLAG_ACTIVITY_NEW_TASK |
-                              Intent.FLAG_ACTIVITY_SINGLE_TOP
+                              Intent.FLAG_ACTIVITY_SINGLE_TOP |
+                              Intent.FLAG_ACTIVITY_NO_USER_ACTION
                       );
                       rejectIntent.putExtra("incoming_call", true);
                       rejectIntent.putExtra("auto_action", "reject");
@@ -1017,6 +1022,19 @@ jobs:
                           context.startActivity(rejectIntent);
                       } catch (Exception ignored) {}
                   }
+              }
+
+              private void wakeScreenFromReceiver(Context context) {
+                  try {
+                      PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+                      if (pm != null) {
+                          PowerManager.WakeLock wl = pm.newWakeLock(
+                                  PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                                  "WhatsappAU:AcceptWakeLock"
+                          );
+                          wl.acquire(15000);
+                      }
+                  } catch (Exception ignored) {}
               }
           }
           EOF
@@ -1616,6 +1634,12 @@ jobs:
                   applyLockScreenFlags();
               }
 
+              @Override
+              protected void onStart() {
+                  super.onStart();
+                  applyLockScreenFlags();
+              }
+
               private void applyAudioHardwareRoute(boolean speakerOn) {
                   try {
                       AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
@@ -1820,6 +1844,7 @@ jobs:
               protected void onNewIntent(Intent intent) {
                   super.onNewIntent(intent);
                   setIntent(intent);
+                  applyLockScreenFlags();
                   handleIncomingIntent(intent);
               }
 
