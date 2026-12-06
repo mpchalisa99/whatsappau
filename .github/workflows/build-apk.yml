@@ -523,14 +523,19 @@ jobs:
           rm -rf android
           npx cap add android
 
-      - name: 7. Copy google-services.json & Configure Gradle 8.11.1 + Firebase + MLKit Barcode
+      - name: 7. Auto-Locate google-services.json & Configure Gradle 8.11.1 + Firebase + MLKit Barcode
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ -f "google-services.json" ]; then
-            cp google-services.json android/app/google-services.json
-          elif [ -f "public/google-services.json" ]; then
-            cp public/google-services.json android/app/google-services.json
+          FOUND_GS=$(find . -maxdepth 4 -name "google-services.json" ! -path "./android/*" | head -n 1)
+          if [ -n "$FOUND_GS" ]; then
+            echo "Ditemukan google-services.json di: $FOUND_GS"
+            cp "$FOUND_GS" android/app/google-services.json
+          elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            echo "Memulihkan google-services.json dari GitHub Secret GOOGLE_SERVICES_JSON..."
+            printf "%s" "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
           else
-            echo "ERROR: google-services.json tidak ditemukan di root atau folder public!"
+            echo "ERROR: google-services.json tidak ditemukan di seluruh direktori repo maupun Secret GOOGLE_SERVICES_JSON!"
             exit 1
           fi
 
@@ -1624,15 +1629,9 @@ jobs:
 
       - name: 10. Apply App Icon from logo.png (Overwrite Adaptive Icons)
         run: |
-          if [ -f "logo.png" ]; then
-            ICON_SRC="logo.png"
-          elif [ -f "public/logo.png" ]; then
-            ICON_SRC="public/logo.png"
-          else
-            ICON_SRC=""
-          fi
-
+          ICON_SRC=$(find . -maxdepth 4 -name "logo.png" ! -path "./android/*" ! -path "./node_modules/*" | head -n 1)
           if [ -n "$ICON_SRC" ]; then
+            echo "Ditemukan logo.png di: $ICON_SRC"
             sudo apt-get update && sudo apt-get install -y imagemagick
             rm -rf android/app/src/main/res/mipmap-anydpi-v26
             for density in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
