@@ -16,10 +16,11 @@ jobs:
       - name: 1. Checkout Repository
         uses: actions/checkout@v4
 
-      - name: 2. Setup Node.js 20
+      - name: 2. Setup Node.js 20 (with NPM Cache for Faster Build)
         uses: actions/setup-node@v4
         with:
           node-version: '20'
+          cache: 'npm'
 
       - name: 3. Setup Java 21
         uses: actions/setup-java@v4
@@ -30,7 +31,7 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Fast-Load + QR NRP Scanner + GPS + Doc Save
+      - name: 5. Build Web App & Inject Speaker Routing + Chat Emoji + QR NRP + GPS + Doc Save
         run: |
           npm run build
           python3 -c '
@@ -46,6 +47,59 @@ jobs:
                 [class*="call"], [class*="Call"], [id*="call"], [id*="Call"],
                 [role="dialog"], [aria-modal="true"], .modal, .incoming-call, .call-modal {
                   z-index: 999999 !important;
+                }
+                #waau-emoji-btn {
+                  display: inline-flex;
+                  align-items: center;
+                  justify-content: center;
+                  width: 34px;
+                  height: 34px;
+                  border-radius: 50%;
+                  border: none;
+                  background: transparent;
+                  font-size: 20px;
+                  cursor: pointer;
+                  flex-shrink: 0;
+                  user-select: none;
+                  -webkit-tap-highlight-color: transparent;
+                }
+                #waau-emoji-btn:active {
+                  transform: scale(0.92);
+                  background: rgba(128, 128, 128, 0.15);
+                }
+                #waau-emoji-picker {
+                  position: fixed;
+                  left: 12px;
+                  right: 12px;
+                  bottom: 72px;
+                  max-width: 420px;
+                  margin: 0 auto;
+                  background: #1e293b;
+                  border: 1px solid rgba(148, 163, 184, 0.3);
+                  border-radius: 14px;
+                  padding: 10px;
+                  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+                  z-index: 999998;
+                  display: none;
+                  grid-template-columns: repeat(8, 1fr);
+                  gap: 6px;
+                  max-height: 210px;
+                  overflow-y: auto;
+                }
+                #waau-emoji-picker.open {
+                  display: grid;
+                }
+                .waau-emoji-item {
+                  background: transparent;
+                  border: none;
+                  font-size: 22px;
+                  padding: 4px 0;
+                  border-radius: 8px;
+                  cursor: pointer;
+                  text-align: center;
+                }
+                .waau-emoji-item:active {
+                  background: rgba(255, 255, 255, 0.16);
                 }
               </style>
               <script>
@@ -139,10 +193,121 @@ jobs:
                   } catch (err) {}
                 };
 
+                // Audio Routing Native: Speaker On vs Earphone/Earpiece On
+                let currentSpeakerState = false;
+                function applyNativeAudioRoute(enableSpeaker) {
+                  currentSpeakerState = !!enableSpeaker;
+                  try {
+                    if (window.AndroidBridge && typeof window.AndroidBridge.setSpeakerphoneOn === "function") {
+                      window.AndroidBridge.setSpeakerphoneOn(currentSpeakerState);
+                    }
+                  } catch (e) {}
+                }
+
+                // Pemilih Emoji/Emote untuk kotak pesan chat
+                const EMOJI_LIST = [
+                  "😀","😁","😂","🤣","😊","😇","🙂","😉",
+                  "😍","😘","😎","🫡","🤝","👍","👎","👏",
+                  "🙏","💪","👌","✌️","👊","🔥","⭐","✅",
+                  "❌","⚠️","🚨","📡","🛡️","✈️","🚁","🎯",
+                  "📍","📞","📹","📎","📄","🔒","❤️","💯"
+                ];
+                let activeChatInput = null;
+
+                function insertEmojiToInput(inputEl, emoji) {
+                  if (!inputEl) return;
+                  inputEl.focus();
+                  const start = typeof inputEl.selectionStart === "number" ? inputEl.selectionStart : inputEl.value.length;
+                  const end = typeof inputEl.selectionEnd === "number" ? inputEl.selectionEnd : inputEl.value.length;
+                  const nextVal = inputEl.value.slice(0, start) + emoji + inputEl.value.slice(end);
+                  const proto = inputEl.tagName === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                  const nativeSetter = Object.getOwnPropertyDescriptor(proto, "value").set;
+                  nativeSetter.call(inputEl, nextVal);
+                  inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+                  inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+                  try {
+                    inputEl.setSelectionRange(start + emoji.length, start + emoji.length);
+                  } catch (e) {}
+                }
+
+                function ensureEmojiUi() {
+                  let picker = document.getElementById("waau-emoji-picker");
+                  if (!picker) {
+                    picker = document.createElement("div");
+                    picker.id = "waau-emoji-picker";
+                    EMOJI_LIST.forEach(em => {
+                      const item = document.createElement("button");
+                      item.type = "button";
+                      item.className = "waau-emoji-item";
+                      item.textContent = em;
+                      item.addEventListener("click", function(ev) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        insertEmojiToInput(activeChatInput, em);
+                      });
+                      picker.appendChild(item);
+                    });
+                    document.body.appendChild(picker);
+                  }
+
+                  const candidates = Array.from(document.querySelectorAll("input[type=text], input:not([type]), textarea"));
+                  const chatInput = candidates.find(el => {
+                    if (el.offsetParent === null) return false;
+                    const ph = (el.placeholder || "").toLowerCase();
+                    const ar = (el.getAttribute("aria-label") || "").toLowerCase();
+                    return ph.includes("pesan") || ph.includes("ketik") || ph.includes("message") || ph.includes("chat") || ph.includes("tulis") || ar.includes("pesan") || ar.includes("message");
+                  });
+
+                  if (chatInput) {
+                    activeChatInput = chatInput;
+                    const parent = chatInput.parentElement;
+                    if (parent && !parent.querySelector("#waau-emoji-btn")) {
+                      const btn = document.createElement("button");
+                      btn.id = "waau-emoji-btn";
+                      btn.type = "button";
+                      btn.title = "Pilih Emoji";
+                      btn.textContent = "😊";
+                      btn.addEventListener("click", function(ev) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        activeChatInput = chatInput;
+                        picker.classList.toggle("open");
+                      });
+                      parent.insertBefore(btn, chatInput);
+                    }
+                  } else if (picker.classList.contains("open")) {
+                    picker.classList.remove("open");
+                  }
+                }
+
+                setInterval(ensureEmojiUi, 900);
+
                 document.addEventListener("click", function(e) {
+                  const picker = document.getElementById("waau-emoji-picker");
+                  if (picker && picker.classList.contains("open")) {
+                    if (!e.target.closest("#waau-emoji-picker") && !e.target.closest("#waau-emoji-btn")) {
+                      picker.classList.remove("open");
+                    }
+                  }
+
                   const el = e.target.closest("button, [role=button], label, a, div");
                   if (el) {
-                    const txt = (el.innerText || el.getAttribute("aria-label") || el.title || "").toLowerCase();
+                    const txt = (el.innerText || el.getAttribute("aria-label") || el.title || "").toLowerCase().trim();
+
+                    // Deteksi tombol Speaker On / Earphone On pada layar panggilan
+                    if (txt.length < 40) {
+                      if (txt.includes("speaker on") || txt === "speaker" || txt.includes("aktifkan speaker") || txt.includes("pengeras suara")) {
+                        applyNativeAudioRoute(true);
+                      } else if (txt.includes("earphone") || txt.includes("earpiece") || txt.includes("speaker off") || txt.includes("matikan speaker") || txt.includes("gagang") || txt.includes("handset")) {
+                        applyNativeAudioRoute(false);
+                      } else if (txt.includes("tutup") || txt.includes("akhiri") || txt.includes("end call") || txt.includes("hang up") || txt.includes("tolak")) {
+                        try {
+                          if (window.AndroidBridge && typeof window.AndroidBridge.resetAudioMode === "function") {
+                            window.AndroidBridge.resetAudioMode();
+                          }
+                        } catch (ex) {}
+                      }
+                    }
 
                     // Deteksi klik tombol Scan QR NRP Prajurit / Pindai kartu identitas QR rekan
                     if ((txt.includes("scan qr") || txt.includes("pindai") || txt.includes("qr nrp") || txt.includes("kartu identitas")) && txt.length < 120) {
@@ -344,6 +509,8 @@ jobs:
               "android.permission.CAMERA",
               "android.permission.RECORD_AUDIO",
               "android.permission.MODIFY_AUDIO_SETTINGS",
+              "android.permission.BLUETOOTH",
+              "android.permission.BLUETOOTH_CONNECT",
               "android.permission.WAKE_LOCK",
               "android.permission.VIBRATE",
               "android.permission.FOREGROUND_SERVICE",
@@ -394,7 +561,7 @@ jobs:
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           '
 
-      - name: 9. Write Native FCM Service, Native QR NRP Scanner, Camera, Location & Download Handler
+      - name: 9. Write Native FCM Service, Audio Routing, QR NRP Scanner, Camera, Location & Download Handler
         run: |
           PKG_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$PKG_DIR"
@@ -683,6 +850,8 @@ jobs:
           import android.location.Location;
           import android.location.LocationManager;
           import android.media.AudioAttributes;
+          import android.media.AudioDeviceInfo;
+          import android.media.AudioManager;
           import android.media.MediaScannerConnection;
           import android.media.RingtoneManager;
           import android.net.Uri;
@@ -855,6 +1024,54 @@ jobs:
                   handleIncomingIntent(getIntent());
               }
 
+              private void setNativeSpeakerRoute(boolean speakerOn) {
+                  runOnUiThread(() -> {
+                      try {
+                          AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                          if (am == null) return;
+                          am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                              if (speakerOn) {
+                                  for (AudioDeviceInfo dev : am.getAvailableCommunicationDevices()) {
+                                      if (dev.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                                          am.setCommunicationDevice(dev);
+                                          break;
+                                      }
+                                  }
+                              } else {
+                                  am.clearCommunicationDevice();
+                                  for (AudioDeviceInfo dev : am.getAvailableCommunicationDevices()) {
+                                      if (dev.getType() == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                                          am.setCommunicationDevice(dev);
+                                          break;
+                                      }
+                                  }
+                              }
+                          }
+                          am.setBluetoothScoOn(false);
+                          am.setSpeakerphoneOn(speakerOn);
+                          if (speakerOn) {
+                              int maxVol = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL);
+                              am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, maxVol, 0);
+                          }
+                      } catch (Exception ignored) {}
+                  });
+              }
+
+              private void resetNativeAudioRoute() {
+                  runOnUiThread(() -> {
+                      try {
+                          AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                          if (am == null) return;
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                              am.clearCommunicationDevice();
+                          }
+                          am.setSpeakerphoneOn(false);
+                          am.setMode(AudioManager.MODE_NORMAL);
+                      } catch (Exception ignored) {}
+                  });
+              }
+
               private void launchNativeQrScanner() {
                   runOnUiThread(() -> {
                       try {
@@ -870,9 +1087,7 @@ jobs:
                                           deliverQrResultToWeb(rawValue);
                                       }
                                   })
-                                  .addOnFailureListener(e -> {
-                                      openCameraFallbackForQr();
-                                  });
+                                  .addOnFailureListener(e -> openCameraFallbackForQr());
                       } catch (Exception e) {
                           openCameraFallbackForQr();
                       }
@@ -1129,6 +1344,16 @@ jobs:
 
               public class AndroidBridge {
                   @JavascriptInterface
+                  public void setSpeakerphoneOn(boolean enabled) {
+                      setNativeSpeakerRoute(enabled);
+                  }
+
+                  @JavascriptInterface
+                  public void resetAudioMode() {
+                      resetNativeAudioRoute();
+                  }
+
+                  @JavascriptInterface
                   public void startNativeQrScanner() {
                       launchNativeQrScanner();
                   }
@@ -1176,12 +1401,14 @@ jobs:
                   @JavascriptInterface
                   public void onCallConnectionReady(String callerName, String callerNrp, String callType) {
                       wakeAndUnlockScreen();
+                      setNativeSpeakerRoute("video".equalsIgnoreCase(callType));
                   }
 
                   @JavascriptInterface
                   public void dismissCallNotification() {
                       try {
                           pendingCallJson = "";
+                          resetNativeAudioRoute();
                           NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                           if (nm != null) {
                               nm.cancel(202);
