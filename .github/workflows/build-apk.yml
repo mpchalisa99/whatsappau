@@ -30,7 +30,7 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Universal Doc Download + Lockscreen Call Bring-To-Front + QR + Audio + Emoji + GPS
+      - name: 5. Build Web App & Inject Native Bridge Helpers
         run: |
           npm run build
           python3 -c '
@@ -131,41 +131,13 @@ jobs:
                   return base;
                 }
 
-                // 1. Rekam setiap Blob yang dibuat React/WebView agar selalu tersedia saat diunduh
-                let lastDownloadIntentTime = 0;
-                let lastDownloadSuggestedName = "";
+                // Intersep URL.createObjectURL & HTMLAnchorElement.click sebagai lapisan cadangan download
                 const blobRegistry = new Map();
-                const recentDocumentBlobs = [];
-
-                const OrigBlob = window.Blob;
-                window.Blob = function(parts, options) {
-                  const instance = new OrigBlob(parts, options);
-                  try {
-                    const t = (options && options.type ? options.type : "").toLowerCase();
-                    if (instance.size > 0 && !t.includes("javascript") && !t.includes("html") && !t.includes("css")) {
-                      recentDocumentBlobs.unshift({ blob: instance, time: Date.now() });
-                      if (recentDocumentBlobs.length > 10) recentDocumentBlobs.pop();
-                      if (Date.now() - lastDownloadIntentTime < 3500) {
-                        lastDownloadIntentTime = 0;
-                        sendBlobToAndroid(instance, lastDownloadSuggestedName);
-                      }
-                    }
-                  } catch (e) {}
-                  return instance;
-                };
-                window.Blob.prototype = OrigBlob.prototype;
-
                 const origCreateObjectURL = URL.createObjectURL.bind(URL);
                 URL.createObjectURL = function(obj) {
                   const blobUrl = origCreateObjectURL(obj);
                   try {
-                    if (obj instanceof OrigBlob || obj instanceof Blob) {
-                      blobRegistry.set(blobUrl, obj);
-                      if (Date.now() - lastDownloadIntentTime < 3500) {
-                        lastDownloadIntentTime = 0;
-                        sendBlobToAndroid(obj, lastDownloadSuggestedName);
-                      }
-                    }
+                    if (obj instanceof Blob) blobRegistry.set(blobUrl, obj);
                   } catch (e) {}
                   return blobUrl;
                 };
@@ -212,105 +184,47 @@ jobs:
                   return false;
                 }
 
-                // Intersep programatik anchor.click()
                 const origAnchorClick = HTMLAnchorElement.prototype.click;
                 HTMLAnchorElement.prototype.click = function() {
                   try {
                     const href = this.getAttribute("href") || this.href || "";
                     const dl = this.getAttribute("download") || this.download || "";
                     if (href.startsWith("data:") || href.startsWith("blob:") || dl) {
-                      const fname = dl || this.getAttribute("data-filename") || lastDownloadSuggestedName || this.innerText || "";
-                      lastDownloadIntentTime = 0;
-                      if (saveUrlPayload(href, fname)) {
-                        return;
-                      }
+                      const fname = dl || this.getAttribute("data-filename") || this.innerText || "";
+                      if (saveUrlPayload(href, fname)) return;
                     }
                   } catch (e) {}
                   return origAnchorClick.apply(this, arguments);
                 };
 
-                // Intersep window.open
-                const origWindowOpen = window.open;
-                window.open = function(url) {
-                  try {
-                    if (typeof url === "string" && (url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("http"))) {
-                      if (Date.now() - lastDownloadIntentTime < 4000 || url.startsWith("data:") || url.startsWith("blob:")) {
-                        if (saveUrlPayload(url, lastDownloadSuggestedName)) return null;
-                      }
-                    }
-                  } catch (e) {}
-                  return origWindowOpen ? origWindowOpen.apply(this, arguments) : null;
-                };
-
-                // Cari data file di dalam props React Fiber pada kartu pesan dokumen yang diklik
-                function findPayloadInReactTree(domNode) {
-                  try {
-                    let cur = domNode;
-                    for (let depth = 0; depth < 8 && cur; depth++) {
-                      const fiberKey = Object.keys(cur).find(k => k.startsWith("__reactFiber$") || k.startsWith("__reactProps$"));
-                      if (fiberKey) {
-                        const obj = cur[fiberKey];
-                        const stack = [obj, obj && obj.memoizedProps, obj && obj.return && obj.return.memoizedProps];
-                        for (const item of stack) {
-                          if (!item || typeof item !== "object") continue;
-                          const candidates = [item, item.message, item.msg, item.file, item.attachment, item.data];
-                          for (const c of candidates) {
-                            if (!c || typeof c !== "object") continue;
-                            const raw = c.fileData || c.fileUrl || c.url || c.dataUrl || c.base64 || c.content || c.src || c.href;
-                            const name = c.fileName || c.filename || c.name || c.title || "";
-                            if (typeof raw === "string" && (raw.startsWith("data:") || raw.startsWith("blob:") || raw.startsWith("http"))) {
-                              return { payload: raw, name };
-                            }
-                            if (raw instanceof OrigBlob || raw instanceof Blob) {
-                              return { blob: raw, name };
-                            }
-                          }
-                        }
-                      }
-                      cur = cur.parentElement;
-                    }
-                  } catch (e) {}
-                  return null;
-                }
-
-                // 2. Deteksi Panggilan Masuk dari WebView (PeerJS / WebSocket) dan bawa ke depan layar kunci
-                let lastBroughtCallTime = 0;
-                function checkAndBringIncomingCallToFront() {
-                  try {
-                    if (!window.AndroidBridge || typeof window.AndroidBridge.bringCallToFront !== "function") return;
-                    const bodyText = (document.body && document.body.innerText ? document.body.innerText : "").toLowerCase();
-                    const hasIncomingKeyword =
-                      bodyText.includes("panggilan masuk") ||
-                      bodyText.includes("incoming call") ||
-                      bodyText.includes("sedang memanggil") ||
-                      (bodyText.includes("terima") && bodyText.includes("tolak")) ||
-                      (bodyText.includes("jawab") && bodyText.includes("tolak"));
-
-                    if (hasIncomingKeyword && Date.now() - lastBroughtCallTime > 8000) {
-                      lastBroughtCallTime = Date.now();
-                      window.AndroidBridge.bringCallToFront("Panggilan Masuk", "", "audio");
-                    }
-                  } catch (e) {}
-                }
-                setInterval(checkAndBringIncomingCallToFront, 700);
-
-                // 3. Helper Scan QR NRP Prajurit & auto-submit ke kontak
+                // Penerus hasil Scan QR NRP Prajurit langsung ke handler React & form input
                 window.__WAAU_ON_QR_SCANNED__ = function(rawQrText) {
                   try {
                     if (!rawQrText) return;
                     let nrpValue = rawQrText.trim();
                     let nameValue = "";
+                    let rankValue = "";
                     try {
                       const parsed = JSON.parse(nrpValue);
                       nrpValue = String(parsed.nrp || parsed.id || parsed.callerNrp || nrpValue).trim();
                       nameValue = String(parsed.name || parsed.nama || "").trim();
+                      rankValue = String(parsed.rank || parsed.pangkat || "").trim();
                     } catch (e) {
                       const match = nrpValue.match(/\\b\\d{5,12}\\b/);
                       if (match) nrpValue = match[0];
                     }
 
-                    window.dispatchEvent(new CustomEvent("native-qr-scanned", { detail: { raw: rawQrText, nrp: nrpValue, name: nameValue } }));
+                    // 1. Panggil handler langsung dari React jika tersedia
+                    if (typeof window.handleQrContactAdd === "function") {
+                      window.handleQrContactAdd(rawQrText);
+                    }
 
+                    // 2. Kirim event standar untuk listener React
+                    window.dispatchEvent(new CustomEvent("native-qr-scanned", {
+                      detail: { raw: rawQrText, nrp: nrpValue, name: nameValue, rank: rankValue }
+                    }));
+
+                    // 3. Isi input form & klik tombol Tambah/Simpan secara otomatis
                     const inputs = Array.from(document.querySelectorAll("input")).filter(inp => inp.offsetParent !== null);
                     const targetInput = inputs.find(inp => {
                       const ph = (inp.placeholder || "").toLowerCase();
@@ -350,13 +264,34 @@ jobs:
                         }
                       };
 
-                      setTimeout(triggerAutoSubmit, 350);
-                      setTimeout(triggerAutoSubmit, 900);
+                      setTimeout(triggerAutoSubmit, 300);
+                      setTimeout(triggerAutoSubmit, 850);
                     }
                   } catch (err) {}
                 };
 
-                // 4. Audio Routing Native: Speaker On vs Earphone On
+                // Deteksi panggilan masuk untuk dibawa ke depan layar kunci
+                let lastBroughtCallTime = 0;
+                function checkAndBringIncomingCallToFront() {
+                  try {
+                    if (!window.AndroidBridge || typeof window.AndroidBridge.bringCallToFront !== "function") return;
+                    const bodyText = (document.body && document.body.innerText ? document.body.innerText : "").toLowerCase();
+                    const hasIncomingKeyword =
+                      bodyText.includes("panggilan masuk") ||
+                      bodyText.includes("incoming call") ||
+                      bodyText.includes("sedang memanggil") ||
+                      (bodyText.includes("terima") && bodyText.includes("tolak")) ||
+                      (bodyText.includes("jawab") && bodyText.includes("tolak"));
+
+                    if (hasIncomingKeyword && Date.now() - lastBroughtCallTime > 8000) {
+                      lastBroughtCallTime = Date.now();
+                      window.AndroidBridge.bringCallToFront("Panggilan Masuk", "", "audio");
+                    }
+                  } catch (e) {}
+                }
+                setInterval(checkAndBringIncomingCallToFront, 700);
+
+                // Audio Routing Native
                 let isSpeakerEnabled = false;
                 function applyNativeAudioRoute(enableSpeaker) {
                   isSpeakerEnabled = !!enableSpeaker;
@@ -367,7 +302,7 @@ jobs:
                   } catch (e) {}
                 }
 
-                // 5. Pemilih Emoji/Emote untuk kotak pesan chat
+                // Pemilih Emoji
                 const EMOJI_LIST = [
                   "😀","😁","😂","🤣","😊","😇","🙂","😉",
                   "😍","😘","😎","🫡","🤝","👍","👎","👏",
@@ -442,20 +377,7 @@ jobs:
                     picker.classList.remove("open");
                   }
                 }
-
                 setInterval(ensureEmojiUi, 900);
-
-                function extractFileNameFromCard(container) {
-                  if (!container) return "";
-                  const namedEl = container.querySelector("[data-filename], [download], [title]");
-                  if (namedEl) {
-                    const candidate = namedEl.getAttribute("data-filename") || namedEl.getAttribute("download") || namedEl.getAttribute("title");
-                    if (candidate && candidate.includes(".")) return candidate;
-                  }
-                  const textLines = (container.innerText || "").split("\\n").map(s => s.trim()).filter(Boolean);
-                  const fileLine = textLines.find(line => /\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip|rar|7z|png|jpe?g|webp)$/i.test(line));
-                  return fileLine || "";
-                }
 
                 document.addEventListener("click", function(e) {
                   const picker = document.getElementById("waau-emoji-picker");
@@ -476,8 +398,7 @@ jobs:
                       } else if (txt.includes("speaker on") || txt.includes("aktifkan speaker") || txt.includes("pengeras suara") || txt.includes("loudspeaker")) {
                         applyNativeAudioRoute(true);
                       } else if (txt === "speaker" || cls.includes("speaker")) {
-                        const nextState = !isSpeakerEnabled;
-                        applyNativeAudioRoute(nextState);
+                        applyNativeAudioRoute(!isSpeakerEnabled);
                       } else if (txt.includes("terima") || txt.includes("jawab") || txt.includes("answer") || txt.includes("accept")) {
                         applyNativeAudioRoute(false);
                       } else if (txt.includes("tutup") || txt.includes("akhiri") || txt.includes("end call") || txt.includes("hang up") || txt.includes("tolak")) {
@@ -498,99 +419,21 @@ jobs:
                         return;
                       }
                     }
-
-                    if (txt.includes("kamera") || txt.includes("camera") || txt.includes("foto")) {
-                      window.__WAAU_WANT_CAMERA__ = true;
-                      setTimeout(() => { window.__WAAU_WANT_CAMERA__ = false; }, 4000);
-                    }
                   }
 
-                  // Tangkap unduh dokumen dari klik di area bubble pesan / tombol file / nama file
-                  const clickTarget = e.target.closest("button, [role=button], label, a, [data-filename], div");
-                  if (!clickTarget) return;
-
-                  if (clickTarget.tagName === "A") {
-                    const href = clickTarget.getAttribute("href") || "";
-                    const dlName = clickTarget.getAttribute("download") || clickTarget.getAttribute("data-filename") || clickTarget.innerText || "";
-                    if (href.startsWith("blob:") || href.startsWith("data:") || clickTarget.hasAttribute("download")) {
+                  const anchor = e.target.closest("a[href]");
+                  if (anchor) {
+                    const href = anchor.getAttribute("href") || "";
+                    const dlName = anchor.getAttribute("download") || anchor.getAttribute("data-filename") || anchor.innerText || "";
+                    if (href.startsWith("blob:") || href.startsWith("data:") || anchor.hasAttribute("download")) {
                       e.preventDefault();
                       e.stopPropagation();
                       saveUrlPayload(href, dlName);
-                      return;
                     }
-                  }
-
-                  const card = clickTarget.closest("[class*=\\"message\\"], [class*=\\"bubble\\"], [class*=\\"file\\"], [class*=\\"doc\\"], [class*=\\"attachment\\"], [class*=\\"rounded\\"]") || clickTarget;
-                  const detectedFileName = extractFileNameFromCard(card);
-                  const labelText = (clickTarget.innerText || clickTarget.getAttribute("aria-label") || clickTarget.title || "").toLowerCase();
-                  const btnClass = (typeof clickTarget.className === "string" ? clickTarget.className : "").toLowerCase();
-                  const isDocNameMatch = /\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip|rar|7z)$/i.test(labelText.trim());
-                  const looksLikeDownloadBtn =
-                    labelText.includes("download") ||
-                    labelText.includes("unduh") ||
-                    labelText.includes("simpan") ||
-                    labelText.includes("save") ||
-                    btnClass.includes("download") ||
-                    isDocNameMatch ||
-                    Boolean(detectedFileName);
-
-                  if (looksLikeDownloadBtn) {
-                    lastDownloadIntentTime = Date.now();
-                    lastDownloadSuggestedName = detectedFileName || (isDocNameMatch ? labelText.trim() : "");
-
-                    if (card) {
-                      const link = card.querySelector("a[href]");
-                      if (link) {
-                        const href = link.getAttribute("href") || "";
-                        const nameCandidate = link.getAttribute("download") || link.getAttribute("data-filename") || lastDownloadSuggestedName || link.innerText || "";
-                        if (href.startsWith("blob:") || href.startsWith("data:") || href.startsWith("http")) {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          saveUrlPayload(href, nameCandidate);
-                          return;
-                        }
-                      }
-
-                      const dataEl = card.querySelector("[data-url], [data-file], [data-base64]") || card;
-                      const rawPayload = dataEl.getAttribute("data-url") || dataEl.getAttribute("data-file") || dataEl.getAttribute("data-base64") || "";
-                      if (rawPayload && (rawPayload.startsWith("data:") || rawPayload.startsWith("blob:") || rawPayload.startsWith("http"))) {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        saveUrlPayload(rawPayload, lastDownloadSuggestedName);
-                        return;
-                      }
-
-                      // Periksa state/props React Fiber di kartu pesan tersebut
-                      const reactData = findPayloadInReactTree(clickTarget);
-                      if (reactData) {
-                        const finalName = reactData.name || lastDownloadSuggestedName;
-                        if (reactData.blob && sendBlobToAndroid(reactData.blob, finalName)) {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          return;
-                        }
-                        if (reactData.payload && saveUrlPayload(reactData.payload, finalName)) {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          return;
-                        }
-                      }
-                    }
-
-                    // Fallback: jika React tidak menjalankan handler sendiri, gunakan Blob dokumen terbaru yang dibuat < 30 detik lalu
-                    setTimeout(() => {
-                      if (Date.now() - lastDownloadIntentTime < 3500 && recentDocumentBlobs.length > 0) {
-                        const latest = recentDocumentBlobs[0];
-                        if (Date.now() - latest.time < 30000) {
-                          lastDownloadIntentTime = 0;
-                          sendBlobToAndroid(latest.blob, lastDownloadSuggestedName);
-                        }
-                      }
-                    }, 350);
                   }
                 }, true);
 
-                // Fallback Geolocation agar tidak Timeout expired pada https://localhost
+                // Fallback Geolocation
                 if (navigator.geolocation && typeof navigator.geolocation.getCurrentPosition === "function") {
                   const origGetCurrentPosition = navigator.geolocation.getCurrentPosition.bind(navigator.geolocation);
                   navigator.geolocation.getCurrentPosition = function(success, error, options) {
@@ -889,8 +732,8 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v13";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v13";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v14";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v14";
 
               @Override
               public void onNewToken(String token) {
@@ -1129,8 +972,8 @@ jobs:
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
               private long pendingCallTimestamp = 0;
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v13";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v13";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v14";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v14";
               private ValueCallback<Uri[]> fileUploadCallback;
               private static final int FILE_CHOOSER_REQ_CODE = 2002;
               private static final int CAMERA_CAPTURE_REQ_CODE = 2003;
