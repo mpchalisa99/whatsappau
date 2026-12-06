@@ -154,7 +154,6 @@ jobs:
                   return base;
                 }
 
-                // Bank penyimpanan dokumen otomatis (File, Blob, DataURL, maupun Base64 mentah)
                 const blobRegistry = new Map();
                 const namedDocRegistry = new Map();
                 let lastKnownDoc = null;
@@ -304,7 +303,6 @@ jobs:
                   return false;
                 }
 
-                // Intersep window.open & anchor.click (termasuk <a> dinamis di memori)
                 const origWindowOpen = window.open;
                 window.open = function(url) {
                   try {
@@ -399,7 +397,27 @@ jobs:
                   } catch (err) {}
                 };
 
-                // Deteksi panggilan masuk untuk dibawa ke depan layar kunci
+                // Otomatis klik tombol Terima / Tolak di Web App saat pengguna menekan tombol Native Lockscreen
+                window.__WAAU_NATIVE_CALL_ACTION__ = function(actionType) {
+                  try {
+                    const buttons = Array.from(document.querySelectorAll("button, [role=button]")).filter(b => b.offsetParent !== null);
+                    if (actionType === "accept") {
+                      const acceptBtn = buttons.find(b => {
+                        const t = (b.innerText || b.getAttribute("aria-label") || b.title || "").toLowerCase();
+                        return t.includes("terima") || t.includes("jawab") || t.includes("accept") || t.includes("answer");
+                      });
+                      if (acceptBtn) acceptBtn.click();
+                    } else if (actionType === "reject") {
+                      const rejectBtn = buttons.find(b => {
+                        const t = (b.innerText || b.getAttribute("aria-label") || b.title || "").toLowerCase();
+                        return t.includes("tolak") || t.includes("tutup") || t.includes("reject") || t.includes("decline") || t.includes("hang");
+                      });
+                      if (rejectBtn) rejectBtn.click();
+                    }
+                  } catch (e) {}
+                };
+
+                // Deteksi panggilan masuk di WebView (jika layar kunci aktif)
                 let lastBroughtCallTime = 0;
                 function checkAndBringIncomingCallToFront() {
                   try {
@@ -408,17 +426,16 @@ jobs:
                     const hasIncomingKeyword =
                       bodyText.includes("panggilan masuk") ||
                       bodyText.includes("incoming call") ||
-                      bodyText.includes("sedang memanggil") ||
                       (bodyText.includes("terima") && bodyText.includes("tolak")) ||
                       (bodyText.includes("jawab") && bodyText.includes("tolak"));
 
-                    if (hasIncomingKeyword && Date.now() - lastBroughtCallTime > 8000) {
+                    if (hasIncomingKeyword && Date.now() - lastBroughtCallTime > 10000) {
                       lastBroughtCallTime = Date.now();
                       window.AndroidBridge.bringCallToFront("Panggilan Masuk", "", "audio");
                     }
                   } catch (e) {}
                 }
-                setInterval(checkAndBringIncomingCallToFront, 700);
+                setInterval(checkAndBringIncomingCallToFront, 800);
 
                 // Audio Routing Native
                 let isSpeakerEnabled = false;
@@ -508,7 +525,6 @@ jobs:
                 }
                 setInterval(ensureEmojiUi, 900);
 
-                // Ekstrak payload dokumen langsung dari state/props React pada gelembung pesan
                 function extractDocFromReactFiber(domNode) {
                   try {
                     let cur = domNode;
@@ -572,11 +588,16 @@ jobs:
                         applyNativeAudioRoute(!isSpeakerEnabled);
                       } else if (txt.includes("terima") || txt.includes("jawab") || txt.includes("answer") || txt.includes("accept")) {
                         applyNativeAudioRoute(false);
+                        try {
+                          if (window.AndroidBridge && typeof window.AndroidBridge.dismissCallNotification === "function") {
+                            window.AndroidBridge.dismissCallNotification();
+                          }
+                        } catch (ex) {}
                       } else if (txt.includes("tutup") || txt.includes("akhiri") || txt.includes("end call") || txt.includes("hang up") || txt.includes("tolak")) {
                         isSpeakerEnabled = false;
                         try {
-                          if (window.AndroidBridge && typeof window.AndroidBridge.resetAudioMode === "function") {
-                            window.AndroidBridge.resetAudioMode();
+                          if (window.AndroidBridge && typeof window.AndroidBridge.dismissCallNotification === "function") {
+                            window.AndroidBridge.dismissCallNotification();
                           }
                         } catch (ex) {}
                       }
@@ -592,7 +613,6 @@ jobs:
                     }
                   }
 
-                  // 1. Cek tag <a> biasa
                   const anchor = e.target.closest("a[href]");
                   if (anchor) {
                     const href = anchor.getAttribute("href") || "";
@@ -605,7 +625,6 @@ jobs:
                     }
                   }
 
-                  // 2. Cek gelembung pesan dokumen atau tombol download di chat
                   const docCard = e.target.closest("button, [role=button], a, div");
                   if (docCard && window.AndroidBridge && typeof window.AndroidBridge.saveFile === "function") {
                     const rawCardText = (docCard.innerText || "").trim();
@@ -686,6 +705,9 @@ jobs:
                       let count = 0;
                       const fire = () => {
                         window.dispatchEvent(new CustomEvent("native-incoming-call", { detail }));
+                        if (detail.autoAction === "accept" || detail.autoAction === "reject") {
+                          window.__WAAU_NATIVE_CALL_ACTION__(detail.autoAction);
+                        }
                         count++;
                         if (count < 6) setTimeout(fire, 450);
                       };
@@ -776,7 +798,7 @@ jobs:
               f.write(ab)
           '
 
-      - name: 8. Inject Android Permissions, FCM Service & Lockscreen Support
+      - name: 8. Inject Android Permissions, CallStyle Lockscreen Activity, Receiver & FCM Service
         run: |
           python3 -c '
           import xml.etree.ElementTree as ET
@@ -819,11 +841,28 @@ jobs:
           app = root.find("application")
           if app is not None:
               app.set(ns + "hardwareAccelerated", "true")
+              existing_activities = {act.get(ns + "name") for act in app.findall("activity")}
               for act in app.findall("activity"):
                   if act.get(ns + "name") in [".MainActivity", "id.mil.tniau.whatsappau.MainActivity"]:
                       act.set(ns + "showWhenLocked", "true")
                       act.set(ns + "turnScreenOn", "true")
                       act.set(ns + "launchMode", "singleTask")
+
+              if ".IncomingCallActivity" not in existing_activities:
+                  call_act = ET.SubElement(app, "activity")
+                  call_act.set(ns + "name", ".IncomingCallActivity")
+                  call_act.set(ns + "exported", "false")
+                  call_act.set(ns + "showWhenLocked", "true")
+                  call_act.set(ns + "turnScreenOn", "true")
+                  call_act.set(ns + "excludeFromRecents", "true")
+                  call_act.set(ns + "launchMode", "singleInstance")
+                  call_act.set(ns + "theme", "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen")
+
+              existing_receivers = {rcv.get(ns + "name") for rcv in app.findall("receiver")}
+              if ".CallActionReceiver" not in existing_receivers:
+                  rcv = ET.SubElement(app, "receiver")
+                  rcv.set(ns + "name", ".CallActionReceiver")
+                  rcv.set(ns + "exported", "false")
 
               existing_services = {srv.get(ns + "name") for srv in app.findall("service")}
               if ".MyFirebaseMessagingService" not in existing_services:
@@ -845,7 +884,7 @@ jobs:
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           '
 
-      - name: 9. Write Native FCM Service, Lockscreen Call, Audio Routing, QR NRP Scanner & MediaStore Download Handler
+      - name: 9. Write Native CallStyle Notif, Lockscreen Call UI, Audio Routing, QR Scanner & Download Handler
         run: |
           PKG_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$PKG_DIR"
@@ -920,6 +959,230 @@ jobs:
           }
           EOF
 
+          cat << 'EOF' > "$PKG_DIR/CallActionReceiver.java"
+          package id.mil.tniau.whatsappau;
+
+          import android.app.NotificationManager;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          public class CallActionReceiver extends BroadcastReceiver {
+              public static final String ACTION_ACCEPT = "id.mil.tniau.whatsappau.ACTION_ACCEPT_CALL";
+              public static final String ACTION_REJECT = "id.mil.tniau.whatsappau.ACTION_REJECT_CALL";
+
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  if (intent == null) return;
+                  String action = intent.getAction();
+                  String callerName = intent.getStringExtra("callerName");
+                  String callerNrp = intent.getStringExtra("callerNrp");
+                  String callType = intent.getStringExtra("callType");
+
+                  NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+                  if (nm != null) {
+                      nm.cancel(202);
+                  }
+
+                  if (IncomingCallActivity.activeInstance != null) {
+                      IncomingCallActivity.activeInstance.finish();
+                  }
+
+                  if (ACTION_ACCEPT.equals(action)) {
+                      Intent mainIntent = new Intent(context, MainActivity.class);
+                      mainIntent.addFlags(
+                              Intent.FLAG_ACTIVITY_NEW_TASK |
+                              Intent.FLAG_ACTIVITY_CLEAR_TOP |
+                              Intent.FLAG_ACTIVITY_SINGLE_TOP |
+                              Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                      );
+                      mainIntent.putExtra("incoming_call", true);
+                      mainIntent.putExtra("auto_action", "accept");
+                      mainIntent.putExtra("callerName", callerName != null ? callerName : "Panggilan Masuk");
+                      mainIntent.putExtra("callerNrp", callerNrp != null ? callerNrp : "");
+                      mainIntent.putExtra("callType", callType != null ? callType : "audio");
+                      context.startActivity(mainIntent);
+                  } else if (ACTION_REJECT.equals(action)) {
+                      Intent rejectIntent = new Intent(context, MainActivity.class);
+                      rejectIntent.addFlags(
+                              Intent.FLAG_ACTIVITY_NEW_TASK |
+                              Intent.FLAG_ACTIVITY_SINGLE_TOP
+                      );
+                      rejectIntent.putExtra("incoming_call", true);
+                      rejectIntent.putExtra("auto_action", "reject");
+                      rejectIntent.putExtra("callerName", callerName != null ? callerName : "");
+                      rejectIntent.putExtra("callerNrp", callerNrp != null ? callerNrp : "");
+                      rejectIntent.putExtra("callType", callType != null ? callType : "audio");
+                      try {
+                          context.startActivity(rejectIntent);
+                      } catch (Exception ignored) {}
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > "$PKG_DIR/IncomingCallActivity.java"
+          package id.mil.tniau.whatsappau;
+
+          import android.app.Activity;
+          import android.app.KeyguardManager;
+          import android.app.NotificationManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          public class IncomingCallActivity extends Activity {
+              public static IncomingCallActivity activeInstance = null;
+              private String callerName = "Panggilan Masuk";
+              private String callerNrp = "";
+              private String callType = "audio";
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  activeInstance = this;
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                      setShowWhenLocked(true);
+                      setTurnScreenOn(true);
+                      KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                      if (km != null) {
+                          km.requestDismissKeyguard(this, null);
+                      }
+                  }
+                  getWindow().addFlags(
+                      WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                      WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
+                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON |
+                      WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+                  );
+
+                  Intent in = getIntent();
+                  if (in != null) {
+                      String n = in.getStringExtra("callerName");
+                      String nrp = in.getStringExtra("callerNrp");
+                      String ct = in.getStringExtra("callType");
+                      if (n != null && !n.isEmpty()) callerName = n;
+                      if (nrp != null) callerNrp = nrp;
+                      if (ct != null && !ct.isEmpty()) callType = ct;
+                  }
+
+                  buildCallScreenUi();
+              }
+
+              private void buildCallScreenUi() {
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(Color.parseColor("#0B141A"));
+                  root.setGravity(Gravity.CENTER_HORIZONTAL);
+                  root.setPadding(64, 140, 64, 120);
+
+                  TextView badge = new TextView(this);
+                  badge.setText("🔒 WHATSAPPAU TACTICAL ENCRYPTED CALL");
+                  badge.setTextColor(Color.parseColor("#38BDF8"));
+                  badge.setTextSize(12f);
+                  badge.setTypeface(Typeface.DEFAULT_BOLD);
+                  badge.setGravity(Gravity.CENTER);
+                  root.addView(badge);
+
+                  TextView subLabel = new TextView(this);
+                  subLabel.setText("video".equalsIgnoreCase(callType) ? "Panggilan Video Masuk..." : "Panggilan Suara Masuk...");
+                  subLabel.setTextColor(Color.parseColor("#94A3B8"));
+                  subLabel.setTextSize(16f);
+                  subLabel.setGravity(Gravity.CENTER);
+                  subLabel.setPadding(0, 60, 0, 24);
+                  root.addView(subLabel);
+
+                  TextView nameView = new TextView(this);
+                  nameView.setText(callerName);
+                  nameView.setTextColor(Color.WHITE);
+                  nameView.setTextSize(30f);
+                  nameView.setTypeface(Typeface.DEFAULT_BOLD);
+                  nameView.setGravity(Gravity.CENTER);
+                  root.addView(nameView);
+
+                  if (!callerNrp.isEmpty()) {
+                      TextView nrpView = new TextView(this);
+                      nrpView.setText("NRP: " + callerNrp);
+                      nrpView.setTextColor(Color.parseColor("#CBD5E1"));
+                      nrpView.setTextSize(16f);
+                      nrpView.setGravity(Gravity.CENTER);
+                      nrpView.setPadding(0, 12, 0, 0);
+                      root.addView(nrpView);
+                  }
+
+                  LinearLayout spacer = new LinearLayout(this);
+                  LinearLayout.LayoutParams spacerParams = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f);
+                  root.addView(spacer, spacerParams);
+
+                  LinearLayout btnRow = new LinearLayout(this);
+                  btnRow.setOrientation(LinearLayout.HORIZONTAL);
+                  btnRow.setGravity(Gravity.CENTER);
+
+                  Button rejectBtn = createRoundActionButton("✕  TOLAK", "#EF4444");
+                  rejectBtn.setOnClickListener(v -> triggerAction(CallActionReceiver.ACTION_REJECT));
+
+                  LinearLayout gap = new LinearLayout(this);
+                  LinearLayout.LayoutParams gapParams = new LinearLayout.LayoutParams(72, 1);
+
+                  Button acceptBtn = createRoundActionButton("✓  TERIMA", "#22C55E");
+                  acceptBtn.setOnClickListener(v -> triggerAction(CallActionReceiver.ACTION_ACCEPT));
+
+                  btnRow.addView(rejectBtn);
+                  btnRow.addView(gap, gapParams);
+                  btnRow.addView(acceptBtn);
+
+                  root.addView(btnRow);
+                  setContentView(root);
+              }
+
+              private Button createRoundActionButton(String text, String hexColor) {
+                  Button btn = new Button(this);
+                  btn.setText(text);
+                  btn.setTextColor(Color.WHITE);
+                  btn.setTextSize(16f);
+                  btn.setTypeface(Typeface.DEFAULT_BOLD);
+                  btn.setPadding(56, 38, 56, 38);
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(Color.parseColor(hexColor));
+                  bg.setCornerRadius(100f);
+                  btn.setBackground(bg);
+                  return btn;
+              }
+
+              private void triggerAction(String action) {
+                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                  if (nm != null) nm.cancel(202);
+
+                  Intent br = new Intent(this, CallActionReceiver.class);
+                  br.setAction(action);
+                  br.putExtra("callerName", callerName);
+                  br.putExtra("callerNrp", callerNrp);
+                  br.putExtra("callType", callType);
+                  sendBroadcast(br);
+                  finish();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  super.onDestroy();
+                  if (activeInstance == this) {
+                      activeInstance = null;
+                  }
+              }
+          }
+          EOF
+
           cat << 'EOF' > "$PKG_DIR/MyFirebaseMessagingService.java"
           package id.mil.tniau.whatsappau;
 
@@ -928,6 +1191,7 @@ jobs:
           import android.app.PendingIntent;
           import android.content.Context;
           import android.content.Intent;
+          import android.graphics.Color;
           import android.media.AudioAttributes;
           import android.media.RingtoneManager;
           import android.net.Uri;
@@ -935,13 +1199,14 @@ jobs:
           import android.os.PowerManager;
           import android.provider.Settings;
           import androidx.core.app.NotificationCompat;
+          import androidx.core.app.Person;
           import com.google.firebase.messaging.FirebaseMessagingService;
           import com.google.firebase.messaging.RemoteMessage;
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v14";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v14";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v15";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v15";
 
               @Override
               public void onNewToken(String token) {
@@ -981,7 +1246,7 @@ jobs:
                       );
 
                       if (isCall) {
-                          showInstantCallNotificationAndLaunch(
+                          showCallStyleNotificationAndLaunch(
                                   callerName != null ? callerName : "Panggilan Masuk",
                                   callerNrp != null ? callerNrp : "",
                                   callType != null ? callType : "audio"
@@ -1009,7 +1274,7 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
-              private void showInstantCallNotificationAndLaunch(String callerName, String callerNrp, String callType) {
+              private void showCallStyleNotificationAndLaunch(String callerName, String callerNrp, String callType) {
                   NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                   Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
 
@@ -1031,37 +1296,70 @@ jobs:
                       if (manager != null) manager.createNotificationChannel(channel);
                   }
 
-                  Intent callIntent = new Intent(this, MainActivity.class);
-                  callIntent.addFlags(
+                  Intent fullScreenIntent = new Intent(this, IncomingCallActivity.class);
+                  fullScreenIntent.addFlags(
                           Intent.FLAG_ACTIVITY_NEW_TASK |
                           Intent.FLAG_ACTIVITY_CLEAR_TOP |
                           Intent.FLAG_ACTIVITY_SINGLE_TOP |
-                          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT |
                           Intent.FLAG_ACTIVITY_NO_USER_ACTION
                   );
-                  callIntent.putExtra("incoming_call", true);
-                  callIntent.putExtra("callerName", callerName);
-                  callIntent.putExtra("callerNrp", callerNrp);
-                  callIntent.putExtra("callType", callType);
+                  fullScreenIntent.putExtra("callerName", callerName);
+                  fullScreenIntent.putExtra("callerNrp", callerNrp);
+                  fullScreenIntent.putExtra("callType", callType);
 
                   PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(
-                          this, 202, callIntent,
+                          this, 202, fullScreenIntent,
                           PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                   );
 
-                  String label = "video".equals(callType) ? "Panggilan Video Masuk" : "Panggilan Suara Masuk";
+                  Intent acceptIntent = new Intent(this, CallActionReceiver.class);
+                  acceptIntent.setAction(CallActionReceiver.ACTION_ACCEPT);
+                  acceptIntent.putExtra("callerName", callerName);
+                  acceptIntent.putExtra("callerNrp", callerNrp);
+                  acceptIntent.putExtra("callType", callType);
+                  PendingIntent acceptPendingIntent = PendingIntent.getBroadcast(
+                          this, 203, acceptIntent,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                  );
+
+                  Intent rejectIntent = new Intent(this, CallActionReceiver.class);
+                  rejectIntent.setAction(CallActionReceiver.ACTION_REJECT);
+                  rejectIntent.putExtra("callerName", callerName);
+                  rejectIntent.putExtra("callerNrp", callerNrp);
+                  rejectIntent.putExtra("callType", callType);
+                  PendingIntent rejectPendingIntent = PendingIntent.getBroadcast(
+                          this, 204, rejectIntent,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                  );
+
+                  Person callerPerson = new Person.Builder()
+                          .setName(callerName + (callerNrp.isEmpty() ? "" : " (" + callerNrp + ")"))
+                          .setImportant(true)
+                          .build();
+
+                  NotificationCompat.CallStyle callStyle = NotificationCompat.CallStyle.forIncomingCall(
+                          callerPerson,
+                          rejectPendingIntent,
+                          acceptPendingIntent
+                  );
+                  callStyle.setIsVideo("video".equalsIgnoreCase(callType));
+                  callStyle.setAnswerButtonColorHint(Color.parseColor("#22C55E"));
+                  callStyle.setDeclineButtonColorHint(Color.parseColor("#EF4444"));
+
+                  String label = "video".equalsIgnoreCase(callType) ? "Panggilan Video Masuk" : "Panggilan Suara Masuk";
 
                   NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CALL_CHANNEL_ID)
                           .setSmallIcon(android.R.drawable.sym_call_incoming)
                           .setContentTitle(callerName)
-                          .setContentText(label + " • Ketuk untuk membuka layar jawab")
+                          .setContentText(label)
+                          .setStyle(callStyle)
                           .setPriority(NotificationCompat.PRIORITY_MAX)
                           .setCategory(NotificationCompat.CATEGORY_CALL)
                           .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                           .setSound(ringtoneUri)
                           .setVibrate(new long[]{0, 800, 400, 800})
                           .setOngoing(true)
-                          .setAutoCancel(true)
+                          .setAutoCancel(false)
                           .setFullScreenIntent(fullScreenPendingIntent, true)
                           .setContentIntent(fullScreenPendingIntent);
 
@@ -1071,7 +1369,7 @@ jobs:
 
                   try {
                       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
-                          startActivity(callIntent);
+                          startActivity(fullScreenIntent);
                       }
                   } catch (Exception ignored) {}
               }
@@ -1137,7 +1435,6 @@ jobs:
           import android.graphics.Bitmap;
           import android.location.Location;
           import android.location.LocationManager;
-          import android.media.AudioAttributes;
           import android.media.AudioDeviceInfo;
           import android.media.AudioManager;
           import android.media.MediaScannerConnection;
@@ -1183,8 +1480,7 @@ jobs:
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
               private long pendingCallTimestamp = 0;
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v14";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v14";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v15";
               private ValueCallback<Uri[]> fileUploadCallback;
               private static final int FILE_CHOOSER_REQ_CODE = 2002;
               private static final int CAMERA_CAPTURE_REQ_CODE = 2003;
@@ -1535,11 +1831,19 @@ jobs:
                           String callerName = safeJson(intent.getStringExtra("callerName"));
                           String callerNrp = safeJson(intent.getStringExtra("callerNrp"));
                           String callType = safeJson(intent.getStringExtra("callType"));
-                          pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\"}";
+                          String autoAction = safeJson(intent.getStringExtra("auto_action"));
+
+                          pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\",\"autoAction\":\"" + autoAction + "\"}";
                           pendingCallTimestamp = System.currentTimeMillis();
 
+                          if ("accept".equals(autoAction)) {
+                              setNativeSpeakerRoute("video".equalsIgnoreCase(callType));
+                          } else if ("reject".equals(autoAction)) {
+                              resetNativeAudioRoute();
+                          }
+
                           if (this.bridge != null && this.bridge.getWebView() != null) {
-                              final String js = "try{var d={callerName:'" + safeJs(callerName) + "',callerNrp:'" + safeJs(callerNrp) + "',callType:'" + safeJs(callType) + "'};window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:d}));}catch(e){}";
+                              final String js = "try{var d={callerName:'" + safeJs(callerName) + "',callerNrp:'" + safeJs(callerNrp) + "',callType:'" + safeJs(callType) + "',autoAction:'" + safeJs(autoAction) + "'};window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:d}));if(window.__WAAU_NATIVE_CALL_ACTION__ && d.autoAction){window.__WAAU_NATIVE_CALL_ACTION__(d.autoAction);}}catch(e){}";
                               this.bridge.getWebView().post(() -> this.bridge.getWebView().evaluateJavascript(js, null));
                               this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(js, null), 600);
                               this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(js, null), 1500);
@@ -1665,19 +1969,25 @@ jobs:
                   public void bringCallToFront(String callerName, String callerNrp, String callType) {
                       runOnUiThread(() -> {
                           try {
-                              wakeAndUnlockScreen();
-                              Intent frontIntent = new Intent(MainActivity.this, MainActivity.class);
-                              frontIntent.addFlags(
-                                      Intent.FLAG_ACTIVITY_NEW_TASK |
-                                      Intent.FLAG_ACTIVITY_SINGLE_TOP |
-                                      Intent.FLAG_ACTIVITY_REORDER_TO_FRONT |
-                                      Intent.FLAG_ACTIVITY_NO_USER_ACTION
-                              );
-                              frontIntent.putExtra("incoming_call", true);
-                              frontIntent.putExtra("callerName", callerName != null ? callerName : "Panggilan Masuk");
-                              frontIntent.putExtra("callerNrp", callerNrp != null ? callerNrp : "");
-                              frontIntent.putExtra("callType", callType != null ? callType : "audio");
-                              startActivity(frontIntent);
+                              KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                              boolean isLocked = km != null && km.isKeyguardLocked();
+                              if (isLocked) {
+                                  Intent callScreen = new Intent(MainActivity.this, IncomingCallActivity.class);
+                                  callScreen.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                                  callScreen.putExtra("callerName", callerName != null ? callerName : "Panggilan Masuk");
+                                  callScreen.putExtra("callerNrp", callerNrp != null ? callerNrp : "");
+                                  callScreen.putExtra("callType", callType != null ? callType : "audio");
+                                  startActivity(callScreen);
+                              } else {
+                                  Intent frontIntent = new Intent(MainActivity.this, MainActivity.class);
+                                  frontIntent.addFlags(
+                                          Intent.FLAG_ACTIVITY_NEW_TASK |
+                                          Intent.FLAG_ACTIVITY_SINGLE_TOP |
+                                          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT |
+                                          Intent.FLAG_ACTIVITY_NO_USER_ACTION
+                                  );
+                                  startActivity(frontIntent);
+                              }
                           } catch (Exception ignored) {}
                       });
                   }
@@ -1751,6 +2061,9 @@ jobs:
                           NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                           if (nm != null) {
                               nm.cancel(202);
+                          }
+                          if (IncomingCallActivity.activeInstance != null) {
+                              IncomingCallActivity.activeInstance.finish();
                           }
                       } catch (Exception ignored) {}
                   }
