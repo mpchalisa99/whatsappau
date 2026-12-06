@@ -30,7 +30,7 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Audio Route + Universal Doc Download + Emoji + QR + GPS
+      - name: 5. Build Web App & Inject Doc Download + Auto QR Add + Lockscreen Call + Audio + Emoji + GPS
         run: |
           npm run build
           python3 -c '
@@ -131,7 +131,9 @@ jobs:
                   return base;
                 }
 
-                // Simpan cache setiap Blob yang dibuat aplikasi agar selalu bisa diunduh
+                // Rekam setiap Blob yang dibuat saat user baru saja mengetuk tombol unduh dokumen
+                let lastDownloadIntentTime = 0;
+                let lastDownloadSuggestedName = "";
                 const blobRegistry = new Map();
                 const origCreateObjectURL = URL.createObjectURL.bind(URL);
                 URL.createObjectURL = function(obj) {
@@ -139,6 +141,10 @@ jobs:
                   try {
                     if (obj instanceof Blob) {
                       blobRegistry.set(blobUrl, obj);
+                      if (Date.now() - lastDownloadIntentTime < 4000) {
+                        lastDownloadIntentTime = 0;
+                        sendBlobToAndroid(obj, lastDownloadSuggestedName);
+                      }
                     }
                   } catch (e) {}
                   return blobUrl;
@@ -193,7 +199,8 @@ jobs:
                     const href = this.getAttribute("href") || this.href || "";
                     const dl = this.getAttribute("download") || this.download || "";
                     if (href.startsWith("data:") || href.startsWith("blob:") || dl) {
-                      const fname = dl || this.getAttribute("data-filename") || this.innerText || "";
+                      const fname = dl || this.getAttribute("data-filename") || lastDownloadSuggestedName || this.innerText || "";
+                      lastDownloadIntentTime = 0;
                       if (saveUrlPayload(href, fname)) {
                         return;
                       }
@@ -206,41 +213,75 @@ jobs:
                 const origWindowOpen = window.open;
                 window.open = function(url) {
                   try {
-                    if (typeof url === "string" && (url.startsWith("data:") || url.startsWith("blob:"))) {
-                      if (saveUrlPayload(url, "")) return null;
+                    if (typeof url === "string" && (url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("http"))) {
+                      if (Date.now() - lastDownloadIntentTime < 4000 || url.startsWith("data:") || url.startsWith("blob:")) {
+                        if (saveUrlPayload(url, lastDownloadSuggestedName)) return null;
+                      }
                     }
                   } catch (e) {}
                   return origWindowOpen ? origWindowOpen.apply(this, arguments) : null;
                 };
 
-                // Helper untuk mengisi hasil Scan QR NRP Prajurit ke form React secara otomatis
+                // Helper untuk mengisi hasil Scan QR NRP Prajurit DAN langsung memicu tombol tambah/simpan kontak
                 window.__WAAU_ON_QR_SCANNED__ = function(rawQrText) {
                   try {
                     if (!rawQrText) return;
                     let nrpValue = rawQrText.trim();
+                    let nameValue = "";
                     try {
                       const parsed = JSON.parse(nrpValue);
-                      nrpValue = parsed.nrp || parsed.id || parsed.callerNrp || nrpValue;
+                      nrpValue = String(parsed.nrp || parsed.id || parsed.callerNrp || nrpValue).trim();
+                      nameValue = String(parsed.name || parsed.nama || "").trim();
                     } catch (e) {
                       const match = nrpValue.match(/\\b\\d{5,12}\\b/);
                       if (match) nrpValue = match[0];
                     }
 
-                    window.dispatchEvent(new CustomEvent("native-qr-scanned", { detail: { raw: rawQrText, nrp: nrpValue } }));
+                    window.dispatchEvent(new CustomEvent("native-qr-scanned", { detail: { raw: rawQrText, nrp: nrpValue, name: nameValue } }));
 
-                    const inputs = Array.from(document.querySelectorAll("input"));
+                    const inputs = Array.from(document.querySelectorAll("input")).filter(inp => inp.offsetParent !== null);
                     const targetInput = inputs.find(inp => {
                       const ph = (inp.placeholder || "").toLowerCase();
                       const nm = (inp.name || "").toLowerCase();
                       const ar = (inp.getAttribute("aria-label") || "").toLowerCase();
-                      return ph.includes("nrp") || ph.includes("id") || ph.includes("prajurit") || nm.includes("nrp") || ar.includes("nrp");
+                      return ph.includes("nrp") || ph.includes("id") || ph.includes("prajurit") || ph.includes("nomor") || nm.includes("nrp") || ar.includes("nrp");
                     }) || inputs.find(inp => inp.type === "text" || inp.type === "number" || inp.type === "search");
 
                     if (targetInput) {
+                      targetInput.focus();
                       const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
                       nativeSetter.call(targetInput, nrpValue);
                       targetInput.dispatchEvent(new Event("input", { bubbles: true }));
                       targetInput.dispatchEvent(new Event("change", { bubbles: true }));
+
+                      // Jika ada input nama terpisah dan QR memuat nama, isi sekalian
+                      if (nameValue) {
+                        const nameInput = inputs.find(inp => inp !== targetInput && ((inp.placeholder || "").toLowerCase().includes("nama") || (inp.name || "").toLowerCase().includes("name")));
+                        if (nameInput) {
+                          nativeSetter.call(nameInput, nameValue);
+                          nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+                          nameInput.dispatchEvent(new Event("change", { bubbles: true }));
+                        }
+                      }
+
+                      // Otomatis tekan tombol Tambah / Cari / Simpan kontak setelah state React ter-update
+                      const triggerAutoSubmit = () => {
+                        const container = targetInput.closest("form, [role=dialog], .modal, div") || document.body;
+                        const buttons = Array.from(container.querySelectorAll("button, [role=button]")).filter(b => b.offsetParent !== null && !b.disabled);
+                        const actionBtn = buttons.find(b => {
+                          const t = (b.innerText || b.getAttribute("aria-label") || "").toLowerCase().trim();
+                          if (t.includes("scan") || t.includes("pindai") || t.includes("batal") || t.includes("cancel") || t.includes("tutup")) return false;
+                          return t.includes("tambah") || t.includes("simpan") || t.includes("cari") || t.includes("add") || t.includes("save") || t.includes("hubung") || t.includes("konfirmasi") || b.type === "submit";
+                        });
+                        if (actionBtn) {
+                          actionBtn.click();
+                        } else {
+                          targetInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+                        }
+                      };
+
+                      setTimeout(triggerAutoSubmit, 350);
+                      setTimeout(triggerAutoSubmit, 900);
                     }
                   } catch (err) {}
                 };
@@ -359,18 +400,16 @@ jobs:
                     const txt = (el.innerText || el.getAttribute("aria-label") || el.title || "").toLowerCase().trim();
                     const cls = (typeof el.className === "string" ? el.className : "").toLowerCase();
 
-                    // Deteksi tombol Speaker / Earphone pada layar panggilan (baik teks maupun toggle ikon)
+                    // Deteksi tombol Speaker / Earphone pada layar panggilan
                     if (txt.length < 45) {
                       if (txt.includes("earphone") || txt.includes("earpiece") || txt.includes("speaker off") || txt.includes("matikan speaker") || txt.includes("gagang") || txt.includes("handset")) {
                         applyNativeAudioRoute(false);
                       } else if (txt.includes("speaker on") || txt.includes("aktifkan speaker") || txt.includes("pengeras suara") || txt.includes("loudspeaker")) {
                         applyNativeAudioRoute(true);
                       } else if (txt === "speaker" || cls.includes("speaker")) {
-                        // Toggle jika tombol hanya bertuliskan "Speaker" tanpa kata On/Off
                         const nextState = !isSpeakerEnabled;
                         applyNativeAudioRoute(nextState);
                       } else if (txt.includes("terima") || txt.includes("jawab") || txt.includes("answer") || txt.includes("accept")) {
-                        // Default panggilan suara masuk ke Earphone (bukan Speaker keras)
                         applyNativeAudioRoute(false);
                       } else if (txt.includes("tutup") || txt.includes("akhiri") || txt.includes("end call") || txt.includes("hang up") || txt.includes("tolak")) {
                         isSpeakerEnabled = false;
@@ -398,7 +437,7 @@ jobs:
                     }
                   }
 
-                  const btn = e.target.closest("button, [role=button], label, a");
+                  const btn = e.target.closest("button, [role=button], label, a, [data-filename]");
                   if (!btn) return;
 
                   if (btn.tagName === "A") {
@@ -412,28 +451,44 @@ jobs:
                     }
                   }
 
-                  // Tangkap klik tombol unduh dokumen di bubble chat (termasuk tombol ikon tanpa teks)
+                  // Tangkap intent unduh dokumen dari bubble chat (baik lewat link, Blob dinamis, maupun tombol kartu file)
                   const labelText = (btn.innerText || btn.getAttribute("aria-label") || btn.title || "").toLowerCase();
                   const btnClass = (typeof btn.className === "string" ? btn.className : "").toLowerCase();
-                  const card = btn.closest("[class*=\\"message\\"], [class*=\\"bubble\\"], [class*=\\"file\\"], [class*=\\"doc\\"], [class*=\\"attachment\\"]") || btn.parentElement;
+                  const card = btn.closest("[class*=\\"message\\"], [class*=\\"bubble\\"], [class*=\\"file\\"], [class*=\\"doc\\"], [class*=\\"attachment\\"], [class*=\\"rounded\\"]") || btn.parentElement;
                   const detectedFileName = extractFileNameFromCard(card);
+                  const isDocNameMatch = /\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip|rar|7z)$/i.test(labelText.trim());
                   const looksLikeDownloadBtn =
                     labelText.includes("download") ||
                     labelText.includes("unduh") ||
                     labelText.includes("simpan") ||
                     labelText.includes("save") ||
                     btnClass.includes("download") ||
-                    (detectedFileName && btn.querySelector("svg"));
+                    isDocNameMatch ||
+                    (detectedFileName && (btn.querySelector("svg") || btn === card));
 
-                  if (looksLikeDownloadBtn && card) {
-                    const link = card.querySelector("a[href]");
-                    if (link) {
-                      const href = link.getAttribute("href") || "";
-                      const nameCandidate = link.getAttribute("download") || link.getAttribute("data-filename") || detectedFileName || link.innerText || "";
-                      if (href.startsWith("blob:") || href.startsWith("data:") || href.startsWith("http")) {
+                  if (looksLikeDownloadBtn) {
+                    lastDownloadIntentTime = Date.now();
+                    lastDownloadSuggestedName = detectedFileName || (isDocNameMatch ? labelText.trim() : "");
+
+                    if (card) {
+                      const link = card.querySelector("a[href]");
+                      if (link) {
+                        const href = link.getAttribute("href") || "";
+                        const nameCandidate = link.getAttribute("download") || link.getAttribute("data-filename") || lastDownloadSuggestedName || link.innerText || "";
+                        if (href.startsWith("blob:") || href.startsWith("data:") || href.startsWith("http")) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          saveUrlPayload(href, nameCandidate);
+                          return;
+                        }
+                      }
+                      // Cek atribut data-url / data-file / data-base64 pada kartu pesan
+                      const dataEl = card.querySelector("[data-url], [data-file], [data-base64]") || card;
+                      const rawPayload = dataEl.getAttribute("data-url") || dataEl.getAttribute("data-file") || dataEl.getAttribute("data-base64") || "";
+                      if (rawPayload && (rawPayload.startsWith("data:") || rawPayload.startsWith("blob:") || rawPayload.startsWith("http"))) {
                         e.preventDefault();
                         e.stopPropagation();
-                        saveUrlPayload(href, nameCandidate);
+                        saveUrlPayload(rawPayload, lastDownloadSuggestedName);
                         return;
                       }
                     }
@@ -644,7 +699,7 @@ jobs:
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           '
 
-      - name: 9. Write Native FCM Service, Audio Routing, QR NRP Scanner, Camera, Location & Download Handler
+      - name: 9. Write Native FCM Service, Lockscreen Call, Audio Routing, QR NRP Scanner & Download Handler
         run: |
           PKG_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$PKG_DIR"
@@ -739,8 +794,8 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v11";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v11";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v12";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v12";
 
               @Override
               public void onNewToken(String token) {
@@ -803,7 +858,7 @@ jobs:
                                   PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
                                   "WhatsappAU:InstantWakeLock"
                           );
-                          wl.acquire(15000);
+                          wl.acquire(20000);
                       }
                   } catch (Exception ignored) {}
               }
@@ -815,10 +870,11 @@ jobs:
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       NotificationChannel channel = new NotificationChannel(
                               CALL_CHANNEL_ID,
-                              "Panggilan Masuk WhatsappAU",
+                              "Panggilan Masuk Layar Penuh WhatsappAU",
                               NotificationManager.IMPORTANCE_HIGH
                       );
                       channel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
+                      channel.setBypassDnd(true);
                       channel.enableVibration(true);
                       channel.setVibrationPattern(new long[]{0, 800, 400, 800});
                       AudioAttributes audioAttr = new AudioAttributes.Builder()
@@ -834,7 +890,8 @@ jobs:
                           Intent.FLAG_ACTIVITY_NEW_TASK |
                           Intent.FLAG_ACTIVITY_CLEAR_TOP |
                           Intent.FLAG_ACTIVITY_SINGLE_TOP |
-                          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT |
+                          Intent.FLAG_ACTIVITY_NO_USER_ACTION
                   );
                   callIntent.putExtra("incoming_call", true);
                   callIntent.putExtra("callerName", callerName);
@@ -977,8 +1034,8 @@ jobs:
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
               private long pendingCallTimestamp = 0;
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_instant_v11";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v11";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v12";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v12";
               private ValueCallback<Uri[]> fileUploadCallback;
               private static final int FILE_CHOOSER_REQ_CODE = 2002;
               private static final int CAMERA_CAPTURE_REQ_CODE = 2003;
@@ -1128,12 +1185,10 @@ jobs:
                       }
                       am.setSpeakerphoneOn(speakerOn);
 
-                      // Sesuaikan volume secara proporsional: Speaker keras, Earphone pelan & nyaman di telinga
                       int maxVoice = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL);
                       int targetVoiceVol = speakerOn ? maxVoice : Math.max(1, (int) Math.round(maxVoice * 0.45));
                       am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, targetVoiceVol, 0);
 
-                      // Juga turunkan STREAM_MUSIC saat earphone aktif bila WebView memakai jalur media
                       int maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
                       if (!speakerOn) {
                           int softMusicVol = Math.max(1, (int) Math.round(maxMusic * 0.25));
@@ -1148,7 +1203,6 @@ jobs:
                   runOnUiThread(() -> {
                       applyAudioHardwareRoute(speakerOn);
                       if (this.bridge != null && this.bridge.getWebView() != null) {
-                          // Ulangi 400ms kemudian agar tidak tertimpa inisialisasi audio WebRTC
                           this.bridge.getWebView().postDelayed(() -> applyAudioHardwareRoute(speakerOn), 400);
                       }
                   });
@@ -1349,7 +1403,7 @@ jobs:
                                       PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
                                       "WhatsappAU:CallScreenWakeLock"
                               );
-                              wl.acquire(15000);
+                              wl.acquire(20000);
                           }
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                               KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
@@ -1426,6 +1480,7 @@ jobs:
                           ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 1001);
                       }
 
+                      // Izin Muncul di Atas Aplikasi Lain (wajib agar panggilan membuka layar kunci)
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
                           try {
                               Intent overlayIntent = new Intent(
@@ -1434,6 +1489,20 @@ jobs:
                               );
                               startActivity(overlayIntent);
                           } catch (Exception ignored) {}
+                      }
+
+                      // Izin Notifikasi Layar Penuh khusus Android 14+ (API 34+)
+                      if (Build.VERSION.SDK_INT >= 34) {
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          if (nm != null && !nm.canUseFullScreenIntent()) {
+                              try {
+                                  Intent fsiIntent = new Intent(
+                                          "android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT",
+                                          Uri.parse("package:" + getPackageName())
+                                  );
+                                  startActivity(fsiIntent);
+                              } catch (Exception ignored) {}
+                          }
                       }
                   } catch (Exception ignored) {}
               }
