@@ -30,7 +30,7 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Speaker Routing + Chat Emoji + QR NRP + GPS + Doc Save
+      - name: 5. Build Web App & Inject Audio Route + Universal Doc Download + Emoji + QR + GPS
         run: |
           npm run build
           python3 -c '
@@ -124,41 +124,94 @@ jobs:
                   let base = (rawName || "").replace(/[\\\\/:*?"<>|]/g, "").trim();
                   const ext = mimeToExt[(mime || "").toLowerCase()];
                   if (!base) {
-                    base = "WhatsappAU_File_" + Date.now() + (ext ? "." + ext : "");
+                    base = "WhatsappAU_Doc_" + Date.now() + (ext ? "." + ext : "");
                   } else if (!base.includes(".") && ext) {
                     base += "." + ext;
                   }
                   return base;
                 }
 
-                function saveUrlPayload(url, suggestedName) {
+                // Simpan cache setiap Blob yang dibuat aplikasi agar selalu bisa diunduh
+                const blobRegistry = new Map();
+                const origCreateObjectURL = URL.createObjectURL.bind(URL);
+                URL.createObjectURL = function(obj) {
+                  const blobUrl = origCreateObjectURL(obj);
+                  try {
+                    if (obj instanceof Blob) {
+                      blobRegistry.set(blobUrl, obj);
+                    }
+                  } catch (e) {}
+                  return blobUrl;
+                };
+
+                function sendBlobToAndroid(blob, suggestedName) {
                   try {
                     if (!window.AndroidBridge || typeof window.AndroidBridge.saveFile !== "function") return false;
-                    if (url && url.startsWith("data:")) {
+                    const mime = blob.type || "application/octet-stream";
+                    const fname = buildFileName(suggestedName, mime);
+                    const reader = new FileReader();
+                    reader.onloadend = function() {
+                      if (reader.result) {
+                        window.AndroidBridge.saveFile(reader.result, fname, mime);
+                      }
+                    };
+                    reader.readAsDataURL(blob);
+                    return true;
+                  } catch (e) {
+                    return false;
+                  }
+                }
+
+                function saveUrlPayload(url, suggestedName) {
+                  try {
+                    if (!url || !window.AndroidBridge || typeof window.AndroidBridge.saveFile !== "function") return false;
+                    if (url.startsWith("data:")) {
                       const header = url.split(",")[0] || "";
                       const mime = header.replace("data:", "").split(";")[0] || "application/octet-stream";
                       const fname = buildFileName(suggestedName, mime);
                       window.AndroidBridge.saveFile(url, fname, mime);
                       return true;
                     }
-                    if (url && (url.startsWith("blob:") || url.startsWith("http"))) {
+                    if (blobRegistry.has(url)) {
+                      return sendBlobToAndroid(blobRegistry.get(url), suggestedName);
+                    }
+                    if (url.startsWith("blob:") || url.startsWith("http://") || url.startsWith("https://")) {
                       fetch(url)
                         .then(r => r.blob())
-                        .then(blob => {
-                          const mime = blob.type || "application/octet-stream";
-                          const fname = buildFileName(suggestedName, mime);
-                          const reader = new FileReader();
-                          reader.onloadend = function() {
-                            window.AndroidBridge.saveFile(reader.result, fname, mime);
-                          };
-                          reader.readAsDataURL(blob);
-                        })
+                        .then(blob => sendBlobToAndroid(blob, suggestedName))
                         .catch(() => {});
                       return true;
                     }
                   } catch (e) {}
                   return false;
                 }
+
+                // Intersep programatik anchor.click() saat React memicu download dokumen secara dinamis
+                const origAnchorClick = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function() {
+                  try {
+                    const href = this.getAttribute("href") || this.href || "";
+                    const dl = this.getAttribute("download") || this.download || "";
+                    if (href.startsWith("data:") || href.startsWith("blob:") || dl) {
+                      const fname = dl || this.getAttribute("data-filename") || this.innerText || "";
+                      if (saveUrlPayload(href, fname)) {
+                        return;
+                      }
+                    }
+                  } catch (e) {}
+                  return origAnchorClick.apply(this, arguments);
+                };
+
+                // Intersep window.open untuk link data: atau blob: dokumen
+                const origWindowOpen = window.open;
+                window.open = function(url) {
+                  try {
+                    if (typeof url === "string" && (url.startsWith("data:") || url.startsWith("blob:"))) {
+                      if (saveUrlPayload(url, "")) return null;
+                    }
+                  } catch (e) {}
+                  return origWindowOpen ? origWindowOpen.apply(this, arguments) : null;
+                };
 
                 // Helper untuk mengisi hasil Scan QR NRP Prajurit ke form React secara otomatis
                 window.__WAAU_ON_QR_SCANNED__ = function(rawQrText) {
@@ -192,13 +245,13 @@ jobs:
                   } catch (err) {}
                 };
 
-                // Audio Routing Native: Speaker On vs Earphone/Earpiece On
-                let currentSpeakerState = false;
+                // Audio Routing Native: Speaker On vs Earphone On
+                let isSpeakerEnabled = false;
                 function applyNativeAudioRoute(enableSpeaker) {
-                  currentSpeakerState = !!enableSpeaker;
+                  isSpeakerEnabled = !!enableSpeaker;
                   try {
                     if (window.AndroidBridge && typeof window.AndroidBridge.setSpeakerphoneOn === "function") {
-                      window.AndroidBridge.setSpeakerphoneOn(currentSpeakerState);
+                      window.AndroidBridge.setSpeakerphoneOn(isSpeakerEnabled);
                     }
                   } catch (e) {}
                 }
@@ -281,6 +334,18 @@ jobs:
 
                 setInterval(ensureEmojiUi, 900);
 
+                function extractFileNameFromCard(container) {
+                  if (!container) return "";
+                  const namedEl = container.querySelector("[data-filename], [download], [title]");
+                  if (namedEl) {
+                    const candidate = namedEl.getAttribute("data-filename") || namedEl.getAttribute("download") || namedEl.getAttribute("title");
+                    if (candidate && candidate.includes(".")) return candidate;
+                  }
+                  const textLines = (container.innerText || "").split("\\n").map(s => s.trim()).filter(Boolean);
+                  const fileLine = textLines.find(line => /\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip|rar|7z|png|jpe?g|webp)$/i.test(line));
+                  return fileLine || "";
+                }
+
                 document.addEventListener("click", function(e) {
                   const picker = document.getElementById("waau-emoji-picker");
                   if (picker && picker.classList.contains("open")) {
@@ -292,14 +357,23 @@ jobs:
                   const el = e.target.closest("button, [role=button], label, a, div");
                   if (el) {
                     const txt = (el.innerText || el.getAttribute("aria-label") || el.title || "").toLowerCase().trim();
+                    const cls = (typeof el.className === "string" ? el.className : "").toLowerCase();
 
-                    // Deteksi tombol Speaker On / Earphone On pada layar panggilan
-                    if (txt.length < 40) {
-                      if (txt.includes("speaker on") || txt === "speaker" || txt.includes("aktifkan speaker") || txt.includes("pengeras suara")) {
+                    // Deteksi tombol Speaker / Earphone pada layar panggilan (baik teks maupun toggle ikon)
+                    if (txt.length < 45) {
+                      if (txt.includes("earphone") || txt.includes("earpiece") || txt.includes("speaker off") || txt.includes("matikan speaker") || txt.includes("gagang") || txt.includes("handset")) {
+                        applyNativeAudioRoute(false);
+                      } else if (txt.includes("speaker on") || txt.includes("aktifkan speaker") || txt.includes("pengeras suara") || txt.includes("loudspeaker")) {
                         applyNativeAudioRoute(true);
-                      } else if (txt.includes("earphone") || txt.includes("earpiece") || txt.includes("speaker off") || txt.includes("matikan speaker") || txt.includes("gagang") || txt.includes("handset")) {
+                      } else if (txt === "speaker" || cls.includes("speaker")) {
+                        // Toggle jika tombol hanya bertuliskan "Speaker" tanpa kata On/Off
+                        const nextState = !isSpeakerEnabled;
+                        applyNativeAudioRoute(nextState);
+                      } else if (txt.includes("terima") || txt.includes("jawab") || txt.includes("answer") || txt.includes("accept")) {
+                        // Default panggilan suara masuk ke Earphone (bukan Speaker keras)
                         applyNativeAudioRoute(false);
                       } else if (txt.includes("tutup") || txt.includes("akhiri") || txt.includes("end call") || txt.includes("hang up") || txt.includes("tolak")) {
+                        isSpeakerEnabled = false;
                         try {
                           if (window.AndroidBridge && typeof window.AndroidBridge.resetAudioMode === "function") {
                             window.AndroidBridge.resetAudioMode();
@@ -308,7 +382,7 @@ jobs:
                       }
                     }
 
-                    // Deteksi klik tombol Scan QR NRP Prajurit / Pindai kartu identitas QR rekan
+                    // Deteksi klik tombol Scan QR NRP Prajurit
                     if ((txt.includes("scan qr") || txt.includes("pindai") || txt.includes("qr nrp") || txt.includes("kartu identitas")) && txt.length < 120) {
                       if (window.AndroidBridge && typeof window.AndroidBridge.startNativeQrScanner === "function") {
                         e.preventDefault();
@@ -338,19 +412,29 @@ jobs:
                     }
                   }
 
+                  // Tangkap klik tombol unduh dokumen di bubble chat (termasuk tombol ikon tanpa teks)
                   const labelText = (btn.innerText || btn.getAttribute("aria-label") || btn.title || "").toLowerCase();
-                  if (labelText.includes("download") || labelText.includes("unduh") || labelText.includes("simpan") || labelText.includes("save")) {
-                    const box = btn.closest("[class*=\\"message\\"], [class*=\\"file\\"], [class*=\\"doc\\"], [class*=\\"attachment\\"], div");
-                    if (box) {
-                      const link = box.querySelector("a[href]");
-                      const nameCandidate = (link && (link.getAttribute("download") || link.getAttribute("data-filename") || link.innerText)) || box.getAttribute("data-filename") || "";
-                      if (link) {
-                        const href = link.getAttribute("href") || "";
-                        if (href.startsWith("blob:") || href.startsWith("data:") || href.startsWith("http")) {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          saveUrlPayload(href, nameCandidate);
-                        }
+                  const btnClass = (typeof btn.className === "string" ? btn.className : "").toLowerCase();
+                  const card = btn.closest("[class*=\\"message\\"], [class*=\\"bubble\\"], [class*=\\"file\\"], [class*=\\"doc\\"], [class*=\\"attachment\\"]") || btn.parentElement;
+                  const detectedFileName = extractFileNameFromCard(card);
+                  const looksLikeDownloadBtn =
+                    labelText.includes("download") ||
+                    labelText.includes("unduh") ||
+                    labelText.includes("simpan") ||
+                    labelText.includes("save") ||
+                    btnClass.includes("download") ||
+                    (detectedFileName && btn.querySelector("svg"));
+
+                  if (looksLikeDownloadBtn && card) {
+                    const link = card.querySelector("a[href]");
+                    if (link) {
+                      const href = link.getAttribute("href") || "";
+                      const nameCandidate = link.getAttribute("download") || link.getAttribute("data-filename") || detectedFileName || link.innerText || "";
+                      if (href.startsWith("blob:") || href.startsWith("data:") || href.startsWith("http")) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        saveUrlPayload(href, nameCandidate);
+                        return;
                       }
                     }
                   }
@@ -904,6 +988,7 @@ jobs:
               public void onCreate(Bundle savedInstanceState) {
                   applyLockScreenFlags();
                   super.onCreate(savedInstanceState);
+                  setVolumeControlStream(AudioManager.STREAM_VOICE_CALL);
 
                   try {
                       if (this.bridge != null && this.bridge.getWebView() != null) {
@@ -1023,37 +1108,49 @@ jobs:
                   handleIncomingIntent(getIntent());
               }
 
-              private void setNativeSpeakerRoute(boolean speakerOn) {
-                  runOnUiThread(() -> {
-                      try {
-                          AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-                          if (am == null) return;
-                          am.setMode(AudioManager.MODE_IN_COMMUNICATION);
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                              if (speakerOn) {
-                                  for (AudioDeviceInfo dev : am.getAvailableCommunicationDevices()) {
-                                      if (dev.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
-                                          am.setCommunicationDevice(dev);
-                                          break;
-                                      }
-                                  }
-                              } else {
-                                  am.clearCommunicationDevice();
-                                  for (AudioDeviceInfo dev : am.getAvailableCommunicationDevices()) {
-                                      if (dev.getType() == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
-                                          am.setCommunicationDevice(dev);
-                                          break;
-                                      }
-                                  }
+              private void applyAudioHardwareRoute(boolean speakerOn) {
+                  try {
+                      AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                      if (am == null) return;
+                      am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                      am.setBluetoothScoOn(false);
+                      am.stopBluetoothSco();
+
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                          am.clearCommunicationDevice();
+                          int targetType = speakerOn ? AudioDeviceInfo.TYPE_BUILTIN_SPEAKER : AudioDeviceInfo.TYPE_BUILTIN_EARPIECE;
+                          for (AudioDeviceInfo dev : am.getAvailableCommunicationDevices()) {
+                              if (dev.getType() == targetType) {
+                                  am.setCommunicationDevice(dev);
+                                  break;
                               }
                           }
-                          am.setBluetoothScoOn(false);
-                          am.setSpeakerphoneOn(speakerOn);
-                          if (speakerOn) {
-                              int maxVol = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL);
-                              am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, maxVol, 0);
-                          }
-                      } catch (Exception ignored) {}
+                      }
+                      am.setSpeakerphoneOn(speakerOn);
+
+                      // Sesuaikan volume secara proporsional: Speaker keras, Earphone pelan & nyaman di telinga
+                      int maxVoice = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL);
+                      int targetVoiceVol = speakerOn ? maxVoice : Math.max(1, (int) Math.round(maxVoice * 0.45));
+                      am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, targetVoiceVol, 0);
+
+                      // Juga turunkan STREAM_MUSIC saat earphone aktif bila WebView memakai jalur media
+                      int maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                      if (!speakerOn) {
+                          int softMusicVol = Math.max(1, (int) Math.round(maxMusic * 0.25));
+                          am.setStreamVolume(AudioManager.STREAM_MUSIC, softMusicVol, 0);
+                      } else {
+                          am.setStreamVolume(AudioManager.STREAM_MUSIC, Math.max(1, (int) Math.round(maxMusic * 0.85)), 0);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void setNativeSpeakerRoute(boolean speakerOn) {
+                  runOnUiThread(() -> {
+                      applyAudioHardwareRoute(speakerOn);
+                      if (this.bridge != null && this.bridge.getWebView() != null) {
+                          // Ulangi 400ms kemudian agar tidak tertimpa inisialisasi audio WebRTC
+                          this.bridge.getWebView().postDelayed(() -> applyAudioHardwareRoute(speakerOn), 400);
+                      }
                   });
               }
 
