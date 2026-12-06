@@ -41,7 +41,7 @@ jobs:
               with open(index_path, "r", encoding="utf-8") as f:
                   html = f.read()
 
-              fix_block = r"""
+              fix_block = """
               <style id="waau-call-modal-zindex-fix">
                 [class*="call"], [class*="Call"], [id*="call"], [id*="Call"],
                 [role="dialog"], [aria-modal="true"], .modal, .incoming-call, .call-modal {
@@ -2156,9 +2156,23 @@ jobs:
                           }
                           String cleanBase64 = base64Data.contains(",") ? base64Data.split(",", 2)[1] : base64Data;
                           byte[] bytes = Base64.decode(cleanBase64, Base64.DEFAULT);
-                          String safeName = (fileName != null && !fileName.trim().isEmpty())
-                                  ? fileName.trim().replaceAll("[\\\\/:*?\"<>|]", "_")
-                                  : ("WhatsappAU_Doc_" + System.currentTimeMillis());
+
+                          StringBuilder sb = new StringBuilder();
+                          if (fileName != null) {
+                              for (int i = 0; i < fileName.length(); i++) {
+                                  char ch = fileName.charAt(i);
+                                  if (ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|') {
+                                      sb.append('_');
+                                  } else {
+                                      sb.append(ch);
+                                  }
+                              }
+                          }
+                          String safeName = sb.toString().trim();
+                          if (safeName.isEmpty()) {
+                              safeName = "WhatsappAU_Doc_" + System.currentTimeMillis();
+                          }
+
                           String safeMime = (mimeType != null && !mimeType.trim().isEmpty())
                                   ? mimeType.trim()
                                   : "application/octet-stream";
@@ -2240,7 +2254,13 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleDebug --no-daemon --console=plain > build.log 2>&1
+          EXIT_CODE=$?
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "=== RINGKASAN ERROR ==="
+            grep -E "error:|FAILED:|What went wrong" -A 3 build.log || true
+          fi
+          exit "$EXIT_CODE"
 
       - name: 13. Rename APK
         run: |
