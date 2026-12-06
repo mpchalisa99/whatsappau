@@ -30,7 +30,7 @@ jobs:
       - name: 4. Install Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: 5. Build Web App & Inject Doc Download + Auto QR Add + Lockscreen Call + Audio + Emoji + GPS
+      - name: 5. Build Web App & Inject Universal Doc Download + Lockscreen Call Bring-To-Front + QR + Audio + Emoji + GPS
         run: |
           npm run build
           python3 -c '
@@ -131,17 +131,37 @@ jobs:
                   return base;
                 }
 
-                // Rekam setiap Blob yang dibuat saat user baru saja mengetuk tombol unduh dokumen
+                // 1. Rekam setiap Blob yang dibuat React/WebView agar selalu tersedia saat diunduh
                 let lastDownloadIntentTime = 0;
                 let lastDownloadSuggestedName = "";
                 const blobRegistry = new Map();
+                const recentDocumentBlobs = [];
+
+                const OrigBlob = window.Blob;
+                window.Blob = function(parts, options) {
+                  const instance = new OrigBlob(parts, options);
+                  try {
+                    const t = (options && options.type ? options.type : "").toLowerCase();
+                    if (instance.size > 0 && !t.includes("javascript") && !t.includes("html") && !t.includes("css")) {
+                      recentDocumentBlobs.unshift({ blob: instance, time: Date.now() });
+                      if (recentDocumentBlobs.length > 10) recentDocumentBlobs.pop();
+                      if (Date.now() - lastDownloadIntentTime < 3500) {
+                        lastDownloadIntentTime = 0;
+                        sendBlobToAndroid(instance, lastDownloadSuggestedName);
+                      }
+                    }
+                  } catch (e) {}
+                  return instance;
+                };
+                window.Blob.prototype = OrigBlob.prototype;
+
                 const origCreateObjectURL = URL.createObjectURL.bind(URL);
                 URL.createObjectURL = function(obj) {
                   const blobUrl = origCreateObjectURL(obj);
                   try {
-                    if (obj instanceof Blob) {
+                    if (obj instanceof OrigBlob || obj instanceof Blob) {
                       blobRegistry.set(blobUrl, obj);
-                      if (Date.now() - lastDownloadIntentTime < 4000) {
+                      if (Date.now() - lastDownloadIntentTime < 3500) {
                         lastDownloadIntentTime = 0;
                         sendBlobToAndroid(obj, lastDownloadSuggestedName);
                       }
@@ -192,7 +212,7 @@ jobs:
                   return false;
                 }
 
-                // Intersep programatik anchor.click() saat React memicu download dokumen secara dinamis
+                // Intersep programatik anchor.click()
                 const origAnchorClick = HTMLAnchorElement.prototype.click;
                 HTMLAnchorElement.prototype.click = function() {
                   try {
@@ -209,7 +229,7 @@ jobs:
                   return origAnchorClick.apply(this, arguments);
                 };
 
-                // Intersep window.open untuk link data: atau blob: dokumen
+                // Intersep window.open
                 const origWindowOpen = window.open;
                 window.open = function(url) {
                   try {
@@ -222,7 +242,59 @@ jobs:
                   return origWindowOpen ? origWindowOpen.apply(this, arguments) : null;
                 };
 
-                // Helper untuk mengisi hasil Scan QR NRP Prajurit DAN langsung memicu tombol tambah/simpan kontak
+                // Cari data file di dalam props React Fiber pada kartu pesan dokumen yang diklik
+                function findPayloadInReactTree(domNode) {
+                  try {
+                    let cur = domNode;
+                    for (let depth = 0; depth < 8 && cur; depth++) {
+                      const fiberKey = Object.keys(cur).find(k => k.startsWith("__reactFiber$") || k.startsWith("__reactProps$"));
+                      if (fiberKey) {
+                        const obj = cur[fiberKey];
+                        const stack = [obj, obj && obj.memoizedProps, obj && obj.return && obj.return.memoizedProps];
+                        for (const item of stack) {
+                          if (!item || typeof item !== "object") continue;
+                          const candidates = [item, item.message, item.msg, item.file, item.attachment, item.data];
+                          for (const c of candidates) {
+                            if (!c || typeof c !== "object") continue;
+                            const raw = c.fileData || c.fileUrl || c.url || c.dataUrl || c.base64 || c.content || c.src || c.href;
+                            const name = c.fileName || c.filename || c.name || c.title || "";
+                            if (typeof raw === "string" && (raw.startsWith("data:") || raw.startsWith("blob:") || raw.startsWith("http"))) {
+                              return { payload: raw, name };
+                            }
+                            if (raw instanceof OrigBlob || raw instanceof Blob) {
+                              return { blob: raw, name };
+                            }
+                          }
+                        }
+                      }
+                      cur = cur.parentElement;
+                    }
+                  } catch (e) {}
+                  return null;
+                }
+
+                // 2. Deteksi Panggilan Masuk dari WebView (PeerJS / WebSocket) dan bawa ke depan layar kunci
+                let lastBroughtCallTime = 0;
+                function checkAndBringIncomingCallToFront() {
+                  try {
+                    if (!window.AndroidBridge || typeof window.AndroidBridge.bringCallToFront !== "function") return;
+                    const bodyText = (document.body && document.body.innerText ? document.body.innerText : "").toLowerCase();
+                    const hasIncomingKeyword =
+                      bodyText.includes("panggilan masuk") ||
+                      bodyText.includes("incoming call") ||
+                      bodyText.includes("sedang memanggil") ||
+                      (bodyText.includes("terima") && bodyText.includes("tolak")) ||
+                      (bodyText.includes("jawab") && bodyText.includes("tolak"));
+
+                    if (hasIncomingKeyword && Date.now() - lastBroughtCallTime > 8000) {
+                      lastBroughtCallTime = Date.now();
+                      window.AndroidBridge.bringCallToFront("Panggilan Masuk", "", "audio");
+                    }
+                  } catch (e) {}
+                }
+                setInterval(checkAndBringIncomingCallToFront, 700);
+
+                // 3. Helper Scan QR NRP Prajurit & auto-submit ke kontak
                 window.__WAAU_ON_QR_SCANNED__ = function(rawQrText) {
                   try {
                     if (!rawQrText) return;
@@ -254,7 +326,6 @@ jobs:
                       targetInput.dispatchEvent(new Event("input", { bubbles: true }));
                       targetInput.dispatchEvent(new Event("change", { bubbles: true }));
 
-                      // Jika ada input nama terpisah dan QR memuat nama, isi sekalian
                       if (nameValue) {
                         const nameInput = inputs.find(inp => inp !== targetInput && ((inp.placeholder || "").toLowerCase().includes("nama") || (inp.name || "").toLowerCase().includes("name")));
                         if (nameInput) {
@@ -264,7 +335,6 @@ jobs:
                         }
                       }
 
-                      // Otomatis tekan tombol Tambah / Cari / Simpan kontak setelah state React ter-update
                       const triggerAutoSubmit = () => {
                         const container = targetInput.closest("form, [role=dialog], .modal, div") || document.body;
                         const buttons = Array.from(container.querySelectorAll("button, [role=button]")).filter(b => b.offsetParent !== null && !b.disabled);
@@ -286,7 +356,7 @@ jobs:
                   } catch (err) {}
                 };
 
-                // Audio Routing Native: Speaker On vs Earphone On
+                // 4. Audio Routing Native: Speaker On vs Earphone On
                 let isSpeakerEnabled = false;
                 function applyNativeAudioRoute(enableSpeaker) {
                   isSpeakerEnabled = !!enableSpeaker;
@@ -297,7 +367,7 @@ jobs:
                   } catch (e) {}
                 }
 
-                // Pemilih Emoji/Emote untuk kotak pesan chat
+                // 5. Pemilih Emoji/Emote untuk kotak pesan chat
                 const EMOJI_LIST = [
                   "😀","😁","😂","🤣","😊","😇","🙂","😉",
                   "😍","😘","😎","🫡","🤝","👍","👎","👏",
@@ -400,7 +470,6 @@ jobs:
                     const txt = (el.innerText || el.getAttribute("aria-label") || el.title || "").toLowerCase().trim();
                     const cls = (typeof el.className === "string" ? el.className : "").toLowerCase();
 
-                    // Deteksi tombol Speaker / Earphone pada layar panggilan
                     if (txt.length < 45) {
                       if (txt.includes("earphone") || txt.includes("earpiece") || txt.includes("speaker off") || txt.includes("matikan speaker") || txt.includes("gagang") || txt.includes("handset")) {
                         applyNativeAudioRoute(false);
@@ -421,7 +490,6 @@ jobs:
                       }
                     }
 
-                    // Deteksi klik tombol Scan QR NRP Prajurit
                     if ((txt.includes("scan qr") || txt.includes("pindai") || txt.includes("qr nrp") || txt.includes("kartu identitas")) && txt.length < 120) {
                       if (window.AndroidBridge && typeof window.AndroidBridge.startNativeQrScanner === "function") {
                         e.preventDefault();
@@ -437,13 +505,14 @@ jobs:
                     }
                   }
 
-                  const btn = e.target.closest("button, [role=button], label, a, [data-filename]");
-                  if (!btn) return;
+                  // Tangkap unduh dokumen dari klik di area bubble pesan / tombol file / nama file
+                  const clickTarget = e.target.closest("button, [role=button], label, a, [data-filename], div");
+                  if (!clickTarget) return;
 
-                  if (btn.tagName === "A") {
-                    const href = btn.getAttribute("href") || "";
-                    const dlName = btn.getAttribute("download") || btn.getAttribute("data-filename") || btn.innerText || "";
-                    if (href.startsWith("blob:") || href.startsWith("data:") || btn.hasAttribute("download")) {
+                  if (clickTarget.tagName === "A") {
+                    const href = clickTarget.getAttribute("href") || "";
+                    const dlName = clickTarget.getAttribute("download") || clickTarget.getAttribute("data-filename") || clickTarget.innerText || "";
+                    if (href.startsWith("blob:") || href.startsWith("data:") || clickTarget.hasAttribute("download")) {
                       e.preventDefault();
                       e.stopPropagation();
                       saveUrlPayload(href, dlName);
@@ -451,11 +520,10 @@ jobs:
                     }
                   }
 
-                  // Tangkap intent unduh dokumen dari bubble chat (baik lewat link, Blob dinamis, maupun tombol kartu file)
-                  const labelText = (btn.innerText || btn.getAttribute("aria-label") || btn.title || "").toLowerCase();
-                  const btnClass = (typeof btn.className === "string" ? btn.className : "").toLowerCase();
-                  const card = btn.closest("[class*=\\"message\\"], [class*=\\"bubble\\"], [class*=\\"file\\"], [class*=\\"doc\\"], [class*=\\"attachment\\"], [class*=\\"rounded\\"]") || btn.parentElement;
+                  const card = clickTarget.closest("[class*=\\"message\\"], [class*=\\"bubble\\"], [class*=\\"file\\"], [class*=\\"doc\\"], [class*=\\"attachment\\"], [class*=\\"rounded\\"]") || clickTarget;
                   const detectedFileName = extractFileNameFromCard(card);
+                  const labelText = (clickTarget.innerText || clickTarget.getAttribute("aria-label") || clickTarget.title || "").toLowerCase();
+                  const btnClass = (typeof clickTarget.className === "string" ? clickTarget.className : "").toLowerCase();
                   const isDocNameMatch = /\\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip|rar|7z)$/i.test(labelText.trim());
                   const looksLikeDownloadBtn =
                     labelText.includes("download") ||
@@ -464,7 +532,7 @@ jobs:
                     labelText.includes("save") ||
                     btnClass.includes("download") ||
                     isDocNameMatch ||
-                    (detectedFileName && (btn.querySelector("svg") || btn === card));
+                    Boolean(detectedFileName);
 
                   if (looksLikeDownloadBtn) {
                     lastDownloadIntentTime = Date.now();
@@ -482,7 +550,7 @@ jobs:
                           return;
                         }
                       }
-                      // Cek atribut data-url / data-file / data-base64 pada kartu pesan
+
                       const dataEl = card.querySelector("[data-url], [data-file], [data-base64]") || card;
                       const rawPayload = dataEl.getAttribute("data-url") || dataEl.getAttribute("data-file") || dataEl.getAttribute("data-base64") || "";
                       if (rawPayload && (rawPayload.startsWith("data:") || rawPayload.startsWith("blob:") || rawPayload.startsWith("http"))) {
@@ -491,7 +559,34 @@ jobs:
                         saveUrlPayload(rawPayload, lastDownloadSuggestedName);
                         return;
                       }
+
+                      // Periksa state/props React Fiber di kartu pesan tersebut
+                      const reactData = findPayloadInReactTree(clickTarget);
+                      if (reactData) {
+                        const finalName = reactData.name || lastDownloadSuggestedName;
+                        if (reactData.blob && sendBlobToAndroid(reactData.blob, finalName)) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          return;
+                        }
+                        if (reactData.payload && saveUrlPayload(reactData.payload, finalName)) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          return;
+                        }
+                      }
                     }
+
+                    // Fallback: jika React tidak menjalankan handler sendiri, gunakan Blob dokumen terbaru yang dibuat < 30 detik lalu
+                    setTimeout(() => {
+                      if (Date.now() - lastDownloadIntentTime < 3500 && recentDocumentBlobs.length > 0) {
+                        const latest = recentDocumentBlobs[0];
+                        if (Date.now() - latest.time < 30000) {
+                          lastDownloadIntentTime = 0;
+                          sendBlobToAndroid(latest.blob, lastDownloadSuggestedName);
+                        }
+                      }
+                    }, 350);
                   }
                 }, true);
 
@@ -794,8 +889,8 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v12";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v12";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v13";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v13";
 
               @Override
               public void onNewToken(String token) {
@@ -1034,8 +1129,8 @@ jobs:
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
               private long pendingCallTimestamp = 0;
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v12";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v12";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v13";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v13";
               private ValueCallback<Uri[]> fileUploadCallback;
               private static final int FILE_CHOOSER_REQ_CODE = 2002;
               private static final int CAMERA_CAPTURE_REQ_CODE = 2003;
@@ -1163,6 +1258,12 @@ jobs:
                   startKeepAliveServiceSafe();
                   fetchFcmTokenSafe();
                   handleIncomingIntent(getIntent());
+              }
+
+              @Override
+              public void onResume() {
+                  super.onResume();
+                  applyLockScreenFlags();
               }
 
               private void applyAudioHardwareRoute(boolean speakerOn) {
@@ -1480,7 +1581,6 @@ jobs:
                           ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 1001);
                       }
 
-                      // Izin Muncul di Atas Aplikasi Lain (wajib agar panggilan membuka layar kunci)
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
                           try {
                               Intent overlayIntent = new Intent(
@@ -1491,7 +1591,6 @@ jobs:
                           } catch (Exception ignored) {}
                       }
 
-                      // Izin Notifikasi Layar Penuh khusus Android 14+ (API 34+)
                       if (Build.VERSION.SDK_INT >= 34) {
                           NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                           if (nm != null && !nm.canUseFullScreenIntent()) {
@@ -1508,6 +1607,27 @@ jobs:
               }
 
               public class AndroidBridge {
+                  @JavascriptInterface
+                  public void bringCallToFront(String callerName, String callerNrp, String callType) {
+                      runOnUiThread(() -> {
+                          try {
+                              wakeAndUnlockScreen();
+                              Intent frontIntent = new Intent(MainActivity.this, MainActivity.class);
+                              frontIntent.addFlags(
+                                      Intent.FLAG_ACTIVITY_NEW_TASK |
+                                      Intent.FLAG_ACTIVITY_SINGLE_TOP |
+                                      Intent.FLAG_ACTIVITY_REORDER_TO_FRONT |
+                                      Intent.FLAG_ACTIVITY_NO_USER_ACTION
+                              );
+                              frontIntent.putExtra("incoming_call", true);
+                              frontIntent.putExtra("callerName", callerName != null ? callerName : "Panggilan Masuk");
+                              frontIntent.putExtra("callerNrp", callerNrp != null ? callerNrp : "");
+                              frontIntent.putExtra("callType", callType != null ? callType : "audio");
+                              startActivity(frontIntent);
+                          } catch (Exception ignored) {}
+                      });
+                  }
+
                   @JavascriptInterface
                   public void setSpeakerphoneOn(boolean enabled) {
                       setNativeSpeakerRoute(enabled);
