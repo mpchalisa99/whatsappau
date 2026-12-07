@@ -108,9 +108,37 @@ jobs:
                   callerNrp: "",
                   callerName: "",
                   callType: "audio",
-                  expiresAt: 0,
-                  callbackTriggered: false
+                  expiresAt: 0
                 };
+
+                // Pastikan akses mikrofon & kamera menunggu fokus layar penuh dan otomatis mencoba ulang jika tertahan lockscreen
+                if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
+                  const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+                  navigator.mediaDevices.getUserMedia = async function(constraints) {
+                    let waitCount = 0;
+                    while ((document.hidden || !document.hasFocus()) && waitCount < 15) {
+                      await new Promise(r => setTimeout(r, 200));
+                      waitCount++;
+                    }
+                    let lastErr = null;
+                    for (let attempt = 0; attempt < 4; attempt++) {
+                      try {
+                        return await origGetUserMedia(constraints);
+                      } catch (err) {
+                        lastErr = err;
+                        await new Promise(r => setTimeout(r, 450));
+                      }
+                    }
+                    if (constraints && constraints.video && constraints.audio) {
+                      try {
+                        return await origGetUserMedia({ audio: true, video: false });
+                      } catch (audioErr) {
+                        lastErr = audioErr;
+                      }
+                    }
+                    throw lastErr;
+                  };
+                }
 
                 function isCallScreenVisible() {
                   const bodyText = (document.body && document.body.innerText ? document.body.innerText : "").toLowerCase();
@@ -125,6 +153,7 @@ jobs:
                 }
 
                 function clickWebAcceptButton() {
+                  if (document.hidden || !document.hasFocus()) return false;
                   if (typeof window.__WAAU_NATIVE_ANSWER__ === "function") {
                     try { window.__WAAU_NATIVE_ANSWER__(); } catch (e) {}
                   }
@@ -143,47 +172,6 @@ jobs:
                   return false;
                 }
 
-                function autoDialBackIfMissed(callerNrp, callerName, callType) {
-                  try {
-                    if (isCallScreenVisible()) return true;
-                    const targetKey = (callerNrp || callerName || "").trim().toLowerCase();
-                    if (!targetKey) return false;
-
-                    const candidates = Array.from(document.querySelectorAll("div, li, button, a")).filter(el => {
-                      if (el.offsetParent === null) return false;
-                      const txt = (el.innerText || "").toLowerCase();
-                      return txt.includes(targetKey) && txt.length < 180;
-                    });
-                    if (candidates.length > 0) {
-                      candidates.sort((a, b) => (a.innerText || "").length - (b.innerText || "").length);
-                      candidates[0].click();
-                    }
-
-                    setTimeout(() => {
-                      if (isCallScreenVisible()) return;
-                      const wantVideo = (callType || "").toLowerCase() === "video";
-                      const headerBtns = Array.from(document.querySelectorAll("header button, nav button, button")).filter(b => b.offsetParent !== null);
-                      const callBtn = headerBtns.find(b => {
-                        const rect = b.getBoundingClientRect();
-                        if (rect.top > 130) return false;
-                        const label = (b.getAttribute("aria-label") || b.title || b.innerText || "").toLowerCase();
-                        const svgHtml = (b.innerHTML || "").toLowerCase();
-                        if (wantVideo) {
-                          return label.includes("video") || svgHtml.includes("video") || svgHtml.includes("polygon");
-                        }
-                        return label.includes("telepon") || label.includes("panggil") || label.includes("call") || label.includes("voice") ||
-                               (svgHtml.includes("path") && (rect.right > window.innerWidth - 130));
-                      });
-                      if (callBtn) {
-                        callBtn.click();
-                      }
-                    }, 450);
-                    return true;
-                  } catch (e) {
-                    return false;
-                  }
-                }
-
                 function hookAndroidBridgeIncoming() {
                   try {
                     if (!window.AndroidBridge || window.AndroidBridge.__waauHooked) return;
@@ -194,12 +182,13 @@ jobs:
                     window.AndroidBridge.onIncomingCallNative = function(callerName, callerNrp, callType) {
                       const pending = window.__WAAU_AUTO_ANSWER_PENDING__;
                       if (pending && pending.active && Date.now() < pending.expiresAt) {
-                        pending.active = false;
                         let tries = 0;
                         const ansLoop = setInterval(() => {
                           tries++;
-                          clickWebAcceptButton();
-                          if (isCallScreenVisible() || tries > 20) {
+                          if (clickWebAcceptButton() || isCallScreenVisible() || tries > 25) {
+                            if (isCallScreenVisible()) {
+                              pending.active = false;
+                            }
                             clearInterval(ansLoop);
                             try {
                               if (window.AndroidBridge && typeof window.AndroidBridge.dismissCallNotification === "function") {
@@ -210,7 +199,7 @@ jobs:
                               }
                             } catch (err) {}
                           }
-                        }, 200);
+                        }, 300);
                         return;
                       }
                       if (origIncoming) {
@@ -519,17 +508,13 @@ jobs:
                 window.__WAAU_NATIVE_CALL_ACTION__ = function(actionType, callerNrp, callerName, callType) {
                   try {
                     if (actionType === "accept") {
-                      const prev = window.__WAAU_AUTO_ANSWER_PENDING__ || {};
-                      if (!prev.active) {
-                        window.__WAAU_AUTO_ANSWER_PENDING__ = {
-                          active: true,
-                          callerNrp: callerNrp || prev.callerNrp || "",
-                          callerName: callerName || prev.callerName || "",
-                          callType: callType || prev.callType || "audio",
-                          expiresAt: Date.now() + 45000,
-                          callbackTriggered: false
-                        };
-                      }
+                      window.__WAAU_AUTO_ANSWER_PENDING__ = {
+                        active: true,
+                        callerNrp: callerNrp || "",
+                        callerName: callerName || "",
+                        callType: callType || "audio",
+                        expiresAt: Date.now() + 45000
+                      };
 
                       let tries = 0;
                       const retryTimer = setInterval(() => {
@@ -539,20 +524,15 @@ jobs:
                           clearInterval(retryTimer);
                           return;
                         }
-                        clickWebAcceptButton();
-
-                        const p = window.__WAAU_AUTO_ANSWER_PENDING__;
-                        if (tries === 9 && p && !p.callbackTriggered && !isCallScreenVisible()) {
-                          p.callbackTriggered = true;
-                          autoDialBackIfMissed(p.callerNrp || callerNrp, p.callerName || callerName, p.callType || callType);
+                        if (!document.hidden && document.hasFocus()) {
+                          clickWebAcceptButton();
                         }
-
-                        if (tries > 45 || Date.now() > (p ? p.expiresAt : 0)) {
+                        if (tries > 50 || Date.now() > window.__WAAU_AUTO_ANSWER_PENDING__.expiresAt) {
                           clearInterval(retryTimer);
                         }
-                      }, 350);
+                      }, 400);
                     } else if (actionType === "reject") {
-                      window.__WAAU_AUTO_ANSWER_PENDING__ = { active: false, callerNrp: "", callerName: "", callType: "audio", expiresAt: 0, callbackTriggered: false };
+                      window.__WAAU_AUTO_ANSWER_PENDING__ = { active: false, callerNrp: "", callerName: "", callType: "audio", expiresAt: 0 };
                       if (typeof window.__WAAU_NATIVE_REJECT__ === "function") {
                         window.__WAAU_NATIVE_REJECT__();
                       }
@@ -723,7 +703,7 @@ jobs:
                         } catch (ex) {}
                       } else if (txt.includes("tutup") || txt.includes("akhiri") || txt.includes("end call") || txt.includes("hang up") || txt.includes("tolak")) {
                         isSpeakerEnabled = false;
-                        window.__WAAU_AUTO_ANSWER_PENDING__ = { active: false, callerNrp: "", callerName: "", callType: "audio", expiresAt: 0, callbackTriggered: false };
+                        window.__WAAU_AUTO_ANSWER_PENDING__ = { active: false, callerNrp: "", callerName: "", callType: "audio", expiresAt: 0 };
                         try {
                           if (window.AndroidBridge && typeof window.AndroidBridge.dismissCallNotification === "function") {
                             window.AndroidBridge.dismissCallNotification();
@@ -836,8 +816,7 @@ jobs:
                           callerNrp: detail.callerNrp || "",
                           callerName: detail.callerName || "",
                           callType: detail.callType || "audio",
-                          expiresAt: Date.now() + 45000,
-                          callbackTriggered: false
+                          expiresAt: Date.now() + 45000
                         };
                       }
                       window.dispatchEvent(new CustomEvent("native-incoming-call", { detail }));
@@ -848,10 +827,11 @@ jobs:
                   } catch (e) {}
                 }
 
-                window.addEventListener("load", () => setTimeout(forwardPendingCallToApp, 150));
+                window.addEventListener("load", () => setTimeout(forwardPendingCallToApp, 400));
+                window.addEventListener("focus", () => setTimeout(forwardPendingCallToApp, 300));
                 document.addEventListener("visibilitychange", () => {
                   if (document.visibilityState === "visible") {
-                    setTimeout(forwardPendingCallToApp, 100);
+                    setTimeout(forwardPendingCallToApp, 300);
                   }
                 });
                 setInterval(() => {
@@ -859,7 +839,7 @@ jobs:
                   if (!p || !p.active) {
                     forwardPendingCallToApp();
                   }
-                }, 800);
+                }, 900);
               })();
               </script>
               """
@@ -1454,9 +1434,9 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_LOCK_CHANNEL_ID = "whatsappau_call_fullscreen_v22";
-              private static final String CALL_BANNER_CHANNEL_ID = "whatsappau_call_banner_v22";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v22";
+              private static final String CALL_LOCK_CHANNEL_ID = "whatsappau_call_fullscreen_v23";
+              private static final String CALL_BANNER_CHANNEL_ID = "whatsappau_call_banner_v23";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v23";
               private static Ringtone activeRingtone = null;
               private static long lastHandledCallTime = 0;
               private static long lastIncomingCallTime = 0;
@@ -1770,7 +1750,6 @@ jobs:
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
           import android.app.PendingIntent;
-          import android.content.ClipData;
           import android.content.ContentResolver;
           import android.content.ContentValues;
           import android.content.Context;
@@ -1796,8 +1775,6 @@ jobs:
           import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
           import android.webkit.URLUtil;
-          import android.webkit.ValueCallback;
-          import android.webkit.WebChromeClient;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.widget.Toast;
@@ -1807,6 +1784,7 @@ jobs:
           import androidx.core.app.NotificationCompat;
           import androidx.core.content.ContextCompat;
           import com.getcapacitor.BridgeActivity;
+          import com.getcapacitor.BridgeWebChromeClient;
           import com.google.firebase.messaging.FirebaseMessaging;
           import com.google.mlkit.vision.barcode.BarcodeScanner;
           import com.google.mlkit.vision.barcode.BarcodeScanning;
@@ -1826,11 +1804,9 @@ jobs:
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
               private long pendingCallTimestamp = 0;
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v22";
-              private ValueCallback<Uri[]> fileUploadCallback;
+              private String pendingDispatchJs = "";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v23";
 
-              private ActivityResultLauncher<Intent> fileChooserLauncher;
-              private ActivityResultLauncher<Intent> cameraCaptureLauncher;
               private ActivityResultLauncher<Intent> qrFallbackLauncher;
 
               @Override
@@ -1850,6 +1826,7 @@ jobs:
                           ws.setGeolocationEnabled(true);
                           ws.setAllowFileAccess(true);
                           ws.setAllowContentAccess(true);
+                          ws.setMediaPlaybackRequiresUserGesture(false);
                           webView.setLayerType(WebView.LAYER_TYPE_HARDWARE, null);
 
                           webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
@@ -1886,7 +1863,8 @@ jobs:
                               }
                           });
 
-                          webView.setWebChromeClient(new WebChromeClient() {
+                          // Pertahankan BridgeWebChromeClient asli Capacitor agar file upload, kamera, & WebRTC berjalan penuh
+                          webView.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
                               @Override
                               public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
                                   try {
@@ -1908,49 +1886,6 @@ jobs:
                                           request.grant(request.getResources());
                                       } catch (Exception ignored) {}
                                   });
-                              }
-
-                              @Override
-                              public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback, FileChooserParams fileChooserParams) {
-                                  if (fileUploadCallback != null) {
-                                      fileUploadCallback.onReceiveValue(null);
-                                  }
-                                  fileUploadCallback = filePathCallback;
-
-                                  boolean wantCamera = fileChooserParams != null && fileChooserParams.isCaptureEnabled();
-                                  if (wantCamera && cameraCaptureLauncher != null) {
-                                      try {
-                                          if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                                              ActivityCompat.requestPermissions(MainActivity.this, new String[]{Manifest.permission.CAMERA}, 1006);
-                                          }
-                                          Intent camIntent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
-                                          if (camIntent.resolveActivity(getPackageManager()) != null) {
-                                              cameraCaptureLauncher.launch(camIntent);
-                                              return true;
-                                          }
-                                      } catch (Exception ignored) {}
-                                  }
-
-                                  try {
-                                      if (fileChooserParams != null && fileChooserLauncher != null) {
-                                          Intent intent = fileChooserParams.createIntent();
-                                          fileChooserLauncher.launch(intent);
-                                          return true;
-                                      }
-                                  } catch (Exception ignored) {}
-
-                                  try {
-                                      Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
-                                      fallback.addCategory(Intent.CATEGORY_OPENABLE);
-                                      fallback.setType("*/*");
-                                      if (fileChooserLauncher != null) {
-                                          fileChooserLauncher.launch(Intent.createChooser(fallback, "Pilih File / Foto"));
-                                          return true;
-                                      }
-                                  } catch (Exception ignored) {}
-
-                                  fileUploadCallback = null;
-                                  return false;
                               }
                           });
                       }
@@ -1991,57 +1926,6 @@ jobs:
                               }
                           }
                   );
-
-                  cameraCaptureLauncher = registerForActivityResult(
-                          new ActivityResultContracts.StartActivityForResult(),
-                          result -> {
-                              if (fileUploadCallback == null) return;
-                              Uri[] results = null;
-                              if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
-                                  Intent data = result.getData();
-                                  if (data.getData() != null) {
-                                      results = new Uri[]{data.getData()};
-                                  } else if (data.getExtras() != null && data.getExtras().get("data") instanceof Bitmap) {
-                                      try {
-                                          Bitmap bmp = (Bitmap) data.getExtras().get("data");
-                                          File cacheDir = getExternalCacheDir();
-                                          if (cacheDir == null) cacheDir = getCacheDir();
-                                          File photoFile = new File(cacheDir, "WhatsappAU_Cam_" + System.currentTimeMillis() + ".jpg");
-                                          FileOutputStream fos = new FileOutputStream(photoFile);
-                                          bmp.compress(Bitmap.CompressFormat.JPEG, 92, fos);
-                                          fos.flush();
-                                          fos.close();
-                                          results = new Uri[]{Uri.fromFile(photoFile)};
-                                      } catch (Exception ignored) {}
-                                  }
-                              }
-                              fileUploadCallback.onReceiveValue(results);
-                              fileUploadCallback = null;
-                          }
-                  );
-
-                  fileChooserLauncher = registerForActivityResult(
-                          new ActivityResultContracts.StartActivityForResult(),
-                          result -> {
-                              if (fileUploadCallback == null) return;
-                              Uri[] results = null;
-                              if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
-                                  Intent data = result.getData();
-                                  String dataString = data.getDataString();
-                                  ClipData clipData = data.getClipData();
-                                  if (clipData != null) {
-                                      results = new Uri[clipData.getItemCount()];
-                                      for (int i = 0; i < clipData.getItemCount(); i++) {
-                                          results[i] = clipData.getItemAt(i).getUri();
-                                      }
-                                  } else if (dataString != null) {
-                                      results = new Uri[]{Uri.parse(dataString)};
-                                  }
-                              }
-                              fileUploadCallback.onReceiveValue(results);
-                              fileUploadCallback = null;
-                          }
-                  );
               }
 
               @Override
@@ -2053,6 +1937,7 @@ jobs:
                       if (this.bridge != null && this.bridge.getWebView() != null) {
                           this.bridge.getWebView().onResume();
                           this.bridge.getWebView().resumeTimers();
+                          flushPendingDispatchJs();
                       }
                   } catch (Exception ignored) {}
               }
@@ -2073,6 +1958,18 @@ jobs:
                   super.onStart();
                   isAppInForeground = true;
                   applyLockScreenFlags();
+              }
+
+              private void flushPendingDispatchJs() {
+                  if (pendingDispatchJs == null || pendingDispatchJs.isEmpty()) return;
+                  if (this.bridge == null || this.bridge.getWebView() == null) return;
+                  final String jsToRun = pendingDispatchJs;
+                  pendingDispatchJs = "";
+                  this.bridge.getWebView().postDelayed(() -> {
+                      if (this.bridge != null && this.bridge.getWebView() != null) {
+                          this.bridge.getWebView().evaluateJavascript(jsToRun, null);
+                      }
+                  }, 550);
               }
 
               private void applyAudioHardwareRoute(boolean speakerOn) {
@@ -2186,6 +2083,7 @@ jobs:
                   super.onWindowFocusChanged(hasFocus);
                   if (hasFocus) {
                       applyLockScreenFlags();
+                      flushPendingDispatchJs();
                   }
               }
 
@@ -2216,21 +2114,21 @@ jobs:
                               resetNativeAudioRoute();
                           }
 
-                          if (this.bridge != null && this.bridge.getWebView() != null) {
-                              final String payloadJs =
-                                      ("accept".equals(autoAction)
-                                          ? "window.__WAAU_AUTO_ANSWER_PENDING__={active:true,callerNrp:'" + safeJs(callerNrp) + "',callerName:'" + safeJs(callerName) + "',callType:'" + safeJs(callType) + "',expiresAt:Date.now()+45000,callbackTriggered:false};"
-                                          : "") +
-                                      "window.dispatchEvent(new CustomEvent('native-incoming-call',{" +
-                                      "detail:{callerName:'" + safeJs(callerName) + "'," +
-                                      "callerNrp:'" + safeJs(callerNrp) + "'," +
-                                      "callType:'" + safeJs(callType) + "'," +
-                                      "autoAction:'" + safeJs(autoAction) + "'}}));" +
-                                      "if(window.__WAAU_NATIVE_CALL_ACTION__ && '" + safeJs(autoAction) + "'){" +
-                                      "window.__WAAU_NATIVE_CALL_ACTION__('" + safeJs(autoAction) + "','" + safeJs(callerNrp) + "','" + safeJs(callerName) + "','" + safeJs(callType) + "');}";
-                              this.bridge.getWebView().post(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null));
-                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null), 800);
-                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null), 2000);
+                          final String payloadJs =
+                                  ("accept".equals(autoAction)
+                                      ? "window.__WAAU_AUTO_ANSWER_PENDING__={active:true,callerNrp:'" + safeJs(callerNrp) + "',callerName:'" + safeJs(callerName) + "',callType:'" + safeJs(callType) + "',expiresAt:Date.now()+45000};"
+                                      : "") +
+                                  "window.dispatchEvent(new CustomEvent('native-incoming-call',{" +
+                                  "detail:{callerName:'" + safeJs(callerName) + "'," +
+                                  "callerNrp:'" + safeJs(callerNrp) + "'," +
+                                  "callType:'" + safeJs(callType) + "'," +
+                                  "autoAction:'" + safeJs(autoAction) + "'}}));" +
+                                  "if(window.__WAAU_NATIVE_CALL_ACTION__ && '" + safeJs(autoAction) + "'){" +
+                                  "window.__WAAU_NATIVE_CALL_ACTION__('" + safeJs(autoAction) + "','" + safeJs(callerNrp) + "','" + safeJs(callerName) + "','" + safeJs(callType) + "');}";
+
+                          pendingDispatchJs = payloadJs;
+                          if (hasWindowFocus()) {
+                              flushPendingDispatchJs();
                           }
                       }
                   } catch (Exception ignored) {}
