@@ -47,6 +47,11 @@ jobs:
                 [role="dialog"], [aria-modal="true"], .modal, .incoming-call, .call-modal {
                   z-index: 999999 !important;
                 }
+                body.waau-auto-accepting [class*="incoming"],
+                body.waau-auto-accepting [class*="Incoming"] {
+                  opacity: 0 !important;
+                  pointer-events: none !important;
+                }
                 #waau-emoji-btn {
                   display: inline-flex;
                   align-items: center;
@@ -396,43 +401,72 @@ jobs:
                   } catch (err) {}
                 };
 
+                let autoAcceptDeadline = 0;
                 window.__WAAU_NATIVE_CALL_ACTION__ = function(actionType) {
                   try {
-                    const buttons = Array.from(document.querySelectorAll("button, [role=button]")).filter(b => b.offsetParent !== null);
                     if (actionType === "accept") {
-                      const acceptBtn = buttons.find(b => {
-                        const t = (b.innerText || b.getAttribute("aria-label") || b.title || "").toLowerCase();
-                        return t.includes("terima") || t.includes("jawab") || t.includes("accept") || t.includes("answer");
-                      });
-                      if (acceptBtn) acceptBtn.click();
-                    } else if (actionType === "reject") {
-                      const rejectBtn = buttons.find(b => {
-                        const t = (b.innerText || b.getAttribute("aria-label") || b.title || "").toLowerCase();
-                        return t.includes("tolak") || t.includes("tutup") || t.includes("reject") || t.includes("decline") || t.includes("hang");
-                      });
-                      if (rejectBtn) rejectBtn.click();
+                      autoAcceptDeadline = Date.now() + 8000;
+                      document.body.classList.add("waau-auto-accepting");
                     }
-                  } catch (e) {}
+                    const attemptClick = () => {
+                      const buttons = Array.from(document.querySelectorAll("button, [role=button]")).filter(b => b.offsetParent !== null);
+                      if (actionType === "accept") {
+                        const acceptBtn = buttons.find(b => {
+                          const t = (b.innerText || b.getAttribute("aria-label") || b.title || "").toLowerCase();
+                          const cls = (typeof b.className === "string" ? b.className : "").toLowerCase();
+                          return t.includes("terima") || t.includes("jawab") || t.includes("accept") || t.includes("answer") || cls.includes("emerald") || cls.includes("green-500") || cls.includes("green-600");
+                        });
+                        if (acceptBtn) {
+                          acceptBtn.click();
+                          setTimeout(() => document.body.classList.remove("waau-auto-accepting"), 500);
+                          return true;
+                        }
+                      } else if (actionType === "reject") {
+                        const rejectBtn = buttons.find(b => {
+                          const t = (b.innerText || b.getAttribute("aria-label") || b.title || "").toLowerCase();
+                          const cls = (typeof b.className === "string" ? b.className : "").toLowerCase();
+                          return t.includes("tolak") || t.includes("tutup") || t.includes("reject") || t.includes("decline") || t.includes("hang") || cls.includes("red-500") || cls.includes("red-600");
+                        });
+                        if (rejectBtn) {
+                          rejectBtn.click();
+                          return true;
+                        }
+                      }
+                      return false;
+                    };
+
+                    if (!attemptClick()) {
+                      let tries = 0;
+                      const retryTimer = setInterval(() => {
+                        tries++;
+                        if (attemptClick() || tries > 16 || Date.now() > autoAcceptDeadline + 2000) {
+                          clearInterval(retryTimer);
+                          document.body.classList.remove("waau-auto-accepting");
+                        }
+                      }, 350);
+                    }
+                  } catch (e) {
+                    document.body.classList.remove("waau-auto-accepting");
+                  }
                 };
 
                 let lastBroughtCallTime = 0;
                 function checkAndBringIncomingCallToFront() {
                   try {
+                    if (Date.now() < autoAcceptDeadline) return;
                     if (!window.AndroidBridge || typeof window.AndroidBridge.bringCallToFront !== "function") return;
                     const bodyText = (document.body && document.body.innerText ? document.body.innerText : "").toLowerCase();
                     const hasIncomingKeyword =
                       bodyText.includes("panggilan masuk") ||
-                      bodyText.includes("incoming call") ||
-                      (bodyText.includes("terima") && bodyText.includes("tolak")) ||
-                      (bodyText.includes("jawab") && bodyText.includes("tolak"));
+                      bodyText.includes("incoming call");
 
-                    if (hasIncomingKeyword && Date.now() - lastBroughtCallTime > 10000) {
+                    if (hasIncomingKeyword && Date.now() - lastBroughtCallTime > 15000) {
                       lastBroughtCallTime = Date.now();
                       window.AndroidBridge.bringCallToFront("Panggilan Masuk", "", "audio");
                     }
                   } catch (e) {}
                 }
-                setInterval(checkAndBringIncomingCallToFront, 800);
+                setInterval(checkAndBringIncomingCallToFront, 1200);
 
                 let isSpeakerEnabled = false;
                 function applyNativeAudioRoute(enableSpeaker) {
@@ -590,6 +624,7 @@ jobs:
                         } catch (ex) {}
                       } else if (txt.includes("tutup") || txt.includes("akhiri") || txt.includes("end call") || txt.includes("hang up") || txt.includes("tolak")) {
                         isSpeakerEnabled = false;
+                        document.body.classList.remove("waau-auto-accepting");
                         try {
                           if (window.AndroidBridge && typeof window.AndroidBridge.dismissCallNotification === "function") {
                             window.AndroidBridge.dismissCallNotification();
@@ -696,6 +731,10 @@ jobs:
                     if (!raw || raw.length <= 2) return;
                     const detail = JSON.parse(raw);
                     if (detail && (detail.callerName || detail.callerNrp)) {
+                      if (detail.autoAction === "accept") {
+                        autoAcceptDeadline = Date.now() + 8000;
+                        document.body.classList.add("waau-auto-accepting");
+                      }
                       let count = 0;
                       const fire = () => {
                         window.dispatchEvent(new CustomEvent("native-incoming-call", { detail }));
@@ -710,10 +749,10 @@ jobs:
                   } catch (e) {}
                 }
 
-                window.addEventListener("load", () => setTimeout(forwardPendingCallToApp, 300));
+                window.addEventListener("load", () => setTimeout(forwardPendingCallToApp, 250));
                 document.addEventListener("visibilitychange", () => {
                   if (document.visibilityState === "visible") {
-                    setTimeout(forwardPendingCallToApp, 200);
+                    setTimeout(forwardPendingCallToApp, 150);
                   }
                 });
               })();
@@ -987,6 +1026,7 @@ jobs:
                   String callerNrp = intent.getStringExtra("callerNrp");
                   String callType = intent.getStringExtra("callType");
 
+                  MyFirebaseMessagingService.markCallHandled();
                   MyFirebaseMessagingService.stopActiveRingtone();
 
                   NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -1060,6 +1100,8 @@ jobs:
           import android.graphics.drawable.GradientDrawable;
           import android.os.Build;
           import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.os.PowerManager;
           import android.view.Gravity;
           import android.view.WindowManager;
@@ -1073,6 +1115,7 @@ jobs:
               private String callerNrp = "";
               private String callType = "audio";
               private PowerManager.WakeLock screenWakeLock;
+              private boolean actionTaken = false;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
@@ -1092,6 +1135,15 @@ jobs:
                   }
 
                   buildCallScreenUi();
+
+                  new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                      if (!isFinishing() && !actionTaken) {
+                          MyFirebaseMessagingService.stopActiveRingtone();
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          if (nm != null) nm.cancel(202);
+                          finish();
+                      }
+                  }, 35000);
               }
 
               @Override
@@ -1121,7 +1173,7 @@ jobs:
                                   PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
                                   "WhatsappAU:IncomingActivityWake"
                           );
-                          screenWakeLock.acquire(30000);
+                          screenWakeLock.acquire(35000);
                       }
                   } catch (Exception ignored) {}
               }
@@ -1177,13 +1229,19 @@ jobs:
                   btnRow.setGravity(Gravity.CENTER);
 
                   Button rejectBtn = createRoundActionButton("TOLAK", "#EF4444");
-                  rejectBtn.setOnClickListener(v -> triggerAction(CallActionReceiver.ACTION_REJECT));
+                  rejectBtn.setOnClickListener(v -> {
+                      rejectBtn.setEnabled(false);
+                      triggerAction(CallActionReceiver.ACTION_REJECT);
+                  });
 
                   LinearLayout gap = new LinearLayout(this);
                   LinearLayout.LayoutParams gapParams = new LinearLayout.LayoutParams(72, 1);
 
                   Button acceptBtn = createRoundActionButton("TERIMA", "#22C55E");
-                  acceptBtn.setOnClickListener(v -> triggerAction(CallActionReceiver.ACTION_ACCEPT));
+                  acceptBtn.setOnClickListener(v -> {
+                      acceptBtn.setEnabled(false);
+                      triggerAction(CallActionReceiver.ACTION_ACCEPT);
+                  });
 
                   btnRow.addView(rejectBtn);
                   btnRow.addView(gap, gapParams);
@@ -1208,6 +1266,9 @@ jobs:
               }
 
               private void triggerAction(String action) {
+                  if (actionTaken) return;
+                  actionTaken = true;
+                  MyFirebaseMessagingService.markCallHandled();
                   MyFirebaseMessagingService.stopActiveRingtone();
                   NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                   if (nm != null) nm.cancel(202);
@@ -1239,6 +1300,7 @@ jobs:
           cat << 'EOF' > "$PKG_DIR/MyFirebaseMessagingService.java"
           package id.mil.tniau.whatsappau;
 
+          import android.app.KeyguardManager;
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
           import android.app.PendingIntent;
@@ -1260,9 +1322,17 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v16";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v16";
+              private static final String CALL_LOCK_CHANNEL_ID = "whatsappau_call_fullscreen_v17";
+              private static final String CALL_BANNER_CHANNEL_ID = "whatsappau_call_banner_v17";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v17";
               private static Ringtone activeRingtone = null;
+              private static long lastHandledCallTime = 0;
+              private static long lastIncomingCallTime = 0;
+              private static String lastIncomingCallKey = "";
+
+              public static synchronized void markCallHandled() {
+                  lastHandledCallTime = System.currentTimeMillis();
+              }
 
               public static synchronized void stopActiveRingtone() {
                   try {
@@ -1285,7 +1355,7 @@ jobs:
                           }
                           rt.play();
                           activeRingtone = rt;
-                          new Handler(Looper.getMainLooper()).postDelayed(MyFirebaseMessagingService::stopActiveRingtone, 30000);
+                          new Handler(Looper.getMainLooper()).postDelayed(MyFirebaseMessagingService::stopActiveRingtone, 32000);
                       }
                   } catch (Exception ignored) {}
               }
@@ -1317,8 +1387,6 @@ jobs:
                       String messagePreview = data.get("message");
                       if (messagePreview == null) messagePreview = data.get("body");
 
-                      wakeScreenNow();
-
                       boolean isMessage = "message".equalsIgnoreCase(type) || "chat".equalsIgnoreCase(type);
                       boolean isCall = !isMessage && (
                               (type != null && type.toLowerCase().contains("call")) ||
@@ -1328,12 +1396,21 @@ jobs:
                       );
 
                       if (isCall) {
-                          showCallStyleNotificationAndLaunch(
+                          long now = System.currentTimeMillis();
+                          String callKey = (callerNrp != null ? callerNrp : "") + "|" + (callerName != null ? callerName : "");
+                          if (now - lastHandledCallTime < 6000) return;
+                          if (callKey.equals(lastIncomingCallKey) && (now - lastIncomingCallTime < 15000)) return;
+                          lastIncomingCallKey = callKey;
+                          lastIncomingCallTime = now;
+
+                          wakeScreenNow();
+                          showSingleIncomingCallUi(
                                   callerName != null ? callerName : "Panggilan Masuk",
                                   callerNrp != null ? callerNrp : "",
                                   callType != null ? callType : "audio"
                           );
                       } else {
+                          wakeScreenNow();
                           showIncomingMessageNotification(
                                   callerName != null ? callerName : "Pesan Baru WhatsappAU",
                                   callerNrp != null ? callerNrp : "",
@@ -1356,43 +1433,93 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
-              private void showCallStyleNotificationAndLaunch(String callerName, String callerNrp, String callType) {
+              private void showSingleIncomingCallUi(String callerName, String callerNrp, String callType) {
                   NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                   Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-                  playCallRingtone(ringtoneUri);
 
+                  KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                  PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                  boolean isScreenLockedOrOff = (km != null && km.isKeyguardLocked()) || (pm != null && !pm.isInteractive());
+
+                  if (isScreenLockedOrOff) {
+                      playCallRingtone(ringtoneUri);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          NotificationChannel lockCh = new NotificationChannel(
+                                  CALL_LOCK_CHANNEL_ID,
+                                  "Panggilan Layar Terkunci WhatsappAU",
+                                  NotificationManager.IMPORTANCE_DEFAULT
+                          );
+                          lockCh.setSound(null, null);
+                          lockCh.enableVibration(true);
+                          lockCh.setVibrationPattern(new long[]{0, 800, 400, 800});
+                          lockCh.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
+                          if (manager != null) manager.createNotificationChannel(lockCh);
+                      }
+
+                      Intent fullScreenIntent = new Intent(this, IncomingCallActivity.class);
+                      fullScreenIntent.addFlags(
+                              Intent.FLAG_ACTIVITY_NEW_TASK |
+                              Intent.FLAG_ACTIVITY_CLEAR_TOP |
+                              Intent.FLAG_ACTIVITY_SINGLE_TOP |
+                              Intent.FLAG_ACTIVITY_NO_USER_ACTION
+                      );
+                      fullScreenIntent.putExtra("callerName", callerName);
+                      fullScreenIntent.putExtra("callerNrp", callerNrp);
+                      fullScreenIntent.putExtra("callType", callType);
+
+                      PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(
+                              this, 202, fullScreenIntent,
+                              PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                      );
+
+                      NotificationCompat.Builder lockBuilder = new NotificationCompat.Builder(this, CALL_LOCK_CHANNEL_ID)
+                              .setSmallIcon(android.R.drawable.sym_call_incoming)
+                              .setContentTitle(callerName)
+                              .setContentText("video".equalsIgnoreCase(callType) ? "Panggilan Video Masuk" : "Panggilan Suara Masuk")
+                              .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                              .setCategory(NotificationCompat.CATEGORY_CALL)
+                              .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                              .setOngoing(true)
+                              .setFullScreenIntent(fullScreenPendingIntent, true)
+                              .setContentIntent(fullScreenPendingIntent);
+
+                      if (manager != null) {
+                          manager.notify(202, lockBuilder.build());
+                      }
+                      try {
+                          if (IncomingCallActivity.activeInstance == null) {
+                              startActivity(fullScreenIntent);
+                          }
+                      } catch (Exception ignored) {}
+                      return;
+                  }
+
+                  if (MainActivity.isAppInForeground) {
+                      return;
+                  }
+
+                  playCallRingtone(ringtoneUri);
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                      NotificationChannel channel = new NotificationChannel(
-                              CALL_CHANNEL_ID,
-                              "Panggilan Masuk Layar Penuh WhatsappAU",
+                      NotificationChannel bannerCh = new NotificationChannel(
+                              CALL_BANNER_CHANNEL_ID,
+                              "Banner Panggilan Masuk WhatsappAU",
                               NotificationManager.IMPORTANCE_HIGH
                       );
-                      channel.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
-                      channel.setBypassDnd(true);
-                      channel.enableVibration(true);
-                      channel.setVibrationPattern(new long[]{0, 800, 400, 800});
+                      bannerCh.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
+                      bannerCh.enableVibration(true);
+                      bannerCh.setVibrationPattern(new long[]{0, 700, 350, 700});
                       AudioAttributes audioAttr = new AudioAttributes.Builder()
                               .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                               .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                               .build();
-                      channel.setSound(ringtoneUri, audioAttr);
-                      if (manager != null) manager.createNotificationChannel(channel);
+                      bannerCh.setSound(ringtoneUri, audioAttr);
+                      if (manager != null) manager.createNotificationChannel(bannerCh);
                   }
 
-                  Intent fullScreenIntent = new Intent(this, IncomingCallActivity.class);
-                  fullScreenIntent.addFlags(
-                          Intent.FLAG_ACTIVITY_NEW_TASK |
-                          Intent.FLAG_ACTIVITY_CLEAR_TOP |
-                          Intent.FLAG_ACTIVITY_SINGLE_TOP |
-                          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT |
-                          Intent.FLAG_ACTIVITY_NO_USER_ACTION
-                  );
-                  fullScreenIntent.putExtra("callerName", callerName);
-                  fullScreenIntent.putExtra("callerNrp", callerNrp);
-                  fullScreenIntent.putExtra("callType", callType);
-
-                  PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(
-                          this, 202, fullScreenIntent,
+                  Intent openAppIntent = new Intent(this, MainActivity.class);
+                  openAppIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                  PendingIntent openAppPending = PendingIntent.getActivity(
+                          this, 205, openAppIntent,
                           PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                   );
 
@@ -1430,30 +1557,21 @@ jobs:
                   callStyle.setAnswerButtonColorHint(Color.parseColor("#22C55E"));
                   callStyle.setDeclineButtonColorHint(Color.parseColor("#EF4444"));
 
-                  String label = "video".equalsIgnoreCase(callType) ? "Panggilan Video Masuk" : "Panggilan Suara Masuk";
-
-                  NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CALL_CHANNEL_ID)
+                  NotificationCompat.Builder bannerBuilder = new NotificationCompat.Builder(this, CALL_BANNER_CHANNEL_ID)
                           .setSmallIcon(android.R.drawable.sym_call_incoming)
                           .setContentTitle(callerName)
-                          .setContentText(label)
+                          .setContentText("video".equalsIgnoreCase(callType) ? "Panggilan Video Masuk" : "Panggilan Suara Masuk")
                           .setStyle(callStyle)
-                          .setPriority(NotificationCompat.PRIORITY_MAX)
+                          .setPriority(NotificationCompat.PRIORITY_HIGH)
                           .setCategory(NotificationCompat.CATEGORY_CALL)
                           .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                           .setSound(ringtoneUri)
-                          .setVibrate(new long[]{0, 800, 400, 800})
                           .setOngoing(true)
-                          .setAutoCancel(false)
-                          .setFullScreenIntent(fullScreenPendingIntent, true)
-                          .setContentIntent(fullScreenPendingIntent);
+                          .setContentIntent(openAppPending);
 
                   if (manager != null) {
-                      manager.notify(202, builder.build());
+                      manager.notify(202, bannerBuilder.build());
                   }
-
-                  try {
-                      startActivity(fullScreenIntent);
-                  } catch (Exception ignored) {}
               }
 
               private void showIncomingMessageNotification(String senderName, String senderNrp, String preview) {
@@ -1560,10 +1678,11 @@ jobs:
           import java.util.List;
 
           public class MainActivity extends BridgeActivity {
+              public static volatile boolean isAppInForeground = false;
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
               private long pendingCallTimestamp = 0;
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v16";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v17";
               private ValueCallback<Uri[]> fileUploadCallback;
 
               private ActivityResultLauncher<Intent> fileChooserLauncher;
@@ -1784,12 +1903,20 @@ jobs:
               @Override
               public void onResume() {
                   super.onResume();
+                  isAppInForeground = true;
                   applyLockScreenFlags();
+              }
+
+              @Override
+              public void onPause() {
+                  super.onPause();
+                  isAppInForeground = false;
               }
 
               @Override
               public void onStart() {
                   super.onStart();
+                  isAppInForeground = true;
                   applyLockScreenFlags();
               }
 
@@ -1944,8 +2071,8 @@ jobs:
                                       "if(window.__WAAU_NATIVE_CALL_ACTION__ && '" + safeJs(autoAction) + "'){" +
                                       "window.__WAAU_NATIVE_CALL_ACTION__('" + safeJs(autoAction) + "');}";
                               this.bridge.getWebView().post(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null));
-                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null), 500);
-                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null), 1200);
+                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null), 450);
+                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null), 1000);
                           }
                       }
                   } catch (Exception ignored) {}
@@ -2064,6 +2191,7 @@ jobs:
                   public void bringCallToFront(String callerName, String callerNrp, String callType) {
                       runOnUiThread(() -> {
                           try {
+                              if (isAppInForeground) return;
                               KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
                               boolean isLocked = km != null && km.isKeyguardLocked();
                               if (isLocked && IncomingCallActivity.activeInstance == null) {
@@ -2073,15 +2201,6 @@ jobs:
                                   callScreen.putExtra("callerNrp", callerNrp != null ? callerNrp : "");
                                   callScreen.putExtra("callType", callType != null ? callType : "audio");
                                   startActivity(callScreen);
-                              } else if (!isLocked) {
-                                  Intent frontIntent = new Intent(MainActivity.this, MainActivity.class);
-                                  frontIntent.addFlags(
-                                          Intent.FLAG_ACTIVITY_NEW_TASK |
-                                          Intent.FLAG_ACTIVITY_SINGLE_TOP |
-                                          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT |
-                                          Intent.FLAG_ACTIVITY_NO_USER_ACTION
-                                  );
-                                  startActivity(frontIntent);
                               }
                           } catch (Exception ignored) {}
                       });
@@ -2152,6 +2271,7 @@ jobs:
                   public void dismissCallNotification() {
                       try {
                           pendingCallJson = "";
+                          MyFirebaseMessagingService.markCallHandled();
                           MyFirebaseMessagingService.stopActiveRingtone();
                           resetNativeAudioRoute();
                           NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
