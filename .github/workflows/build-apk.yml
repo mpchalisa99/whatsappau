@@ -109,7 +109,7 @@ jobs:
                   "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
                   "application/vnd.ms-excel": "xls",
                   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
-                  "application/vnd.ms-powerpoint": "ppt",
+                  "application/vnd.powerpoint": "ppt",
                   "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
                   "text/plain": "txt",
                   "text/csv": "csv",
@@ -126,7 +126,7 @@ jobs:
                   "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                   "xls": "application/vnd.ms-excel",
                   "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                  "ppt": "application/vnd.ms-powerpoint",
+                  "ppt": "application/vnd.powerpoint",
                   "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
                   "txt": "text/plain",
                   "csv": "text/csv",
@@ -787,7 +787,7 @@ jobs:
           if "com.google.gms.google-services" not in ab:
               ab += "\napply plugin: \"com.google.gms.google-services\"\n"
           if "firebase-messaging" not in ab:
-              ab = ab.replace("dependencies {", "dependencies {\n    implementation platform(\"com.google.firebase:firebase-bom:33.7.0\")\n    implementation \"com.google.firebase:firebase-messaging\"\n    implementation \"androidx.core:core:1.15.0\"\n    implementation \"com.google.android.gms:play-services-code-scanner:16.1.0\"\n    implementation \"com.google.mlkit:barcode-scanning:17.3.0\"")
+              ab = ab.replace("dependencies {", "dependencies {\n    implementation platform(\"com.google.firebase:firebase-bom:33.7.0\")\n    implementation \"com.google.firebase:firebase-messaging\"\n    implementation \"com.google.android.gms:play-services-code-scanner:16.1.0\"\n    implementation \"com.google.mlkit:barcode-scanning:17.3.0\"")
           with open("android/app/build.gradle", "w") as f:
               f.write(ab)
           '
@@ -824,7 +824,6 @@ jobs:
               "android.permission.READ_MEDIA_IMAGES",
               "android.permission.READ_EXTERNAL_STORAGE",
               "android.permission.WRITE_EXTERNAL_STORAGE",
-              "android.permission.DISABLE_KEYGUARD",
           ]
 
           existing_perms = {el.get(ns + "name") for el in root.findall("uses-permission")}
@@ -1097,8 +1096,7 @@ jobs:
                   getWindow().addFlags(
                       WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
                       WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
-                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON |
-                      WindowManager.LayoutParams.FLAG_ALLOW_LOCK_WHILE_SCREEN_ON
+                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
                   );
               }
 
@@ -1898,8 +1896,7 @@ jobs:
                       getWindow().addFlags(
                           WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
                           WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
-                          WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON |
-                          WindowManager.LayoutParams.FLAG_ALLOW_LOCK_WHILE_SCREEN_ON
+                          WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
                       );
                   } catch (Exception ignored) {}
               }
@@ -2330,15 +2327,7 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --console=plain > build.log 2>&1
-          EXIT_CODE=$?
-          if [ "$EXIT_CODE" -ne 0 ]; then
-            echo "=== RINGKASAN ERROR ==="
-            grep -E "error:|FAILED:|What went wrong" -A 4 build.log || true
-            echo "=== 80 BARIS TERAKHIR LOG ==="
-            tail -n 80 build.log || true
-          fi
-          exit "$EXIT_CODE"
+          ./gradlew assembleDebug --no-daemon --console=plain
 
       - name: 13. Rename APK
         run: |
