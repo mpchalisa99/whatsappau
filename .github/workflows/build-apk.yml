@@ -814,7 +814,6 @@ jobs:
               "android.permission.WAKE_LOCK",
               "android.permission.VIBRATE",
               "android.permission.FOREGROUND_SERVICE",
-              "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
               "android.permission.POST_NOTIFICATIONS",
               "android.permission.USE_FULL_SCREEN_INTENT",
               "android.permission.SYSTEM_ALERT_WINDOW",
@@ -872,7 +871,6 @@ jobs:
                   ka_srv.set(ns + "name", ".KeepAliveService")
                   ka_srv.set(ns + "enabled", "true")
                   ka_srv.set(ns + "exported", "false")
-                  ka_srv.set(ns + "foregroundServiceType", "dataSync")
 
           ET.indent(tree, space="    ")
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
@@ -892,7 +890,6 @@ jobs:
           import android.app.PendingIntent;
           import android.app.Service;
           import android.content.Intent;
-          import android.content.pm.ServiceInfo;
           import android.os.Build;
           import android.os.IBinder;
           import androidx.core.app.NotificationCompat;
@@ -917,11 +914,7 @@ jobs:
                               .setOngoing(true)
                               .build();
 
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                          startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-                      } else {
-                          startForeground(101, notification);
-                      }
+                      startForeground(101, notification);
                   } catch (Exception ignored) {
                       stopSelf();
                   }
@@ -1504,7 +1497,6 @@ jobs:
           import android.graphics.Bitmap;
           import android.location.Location;
           import android.location.LocationManager;
-          import android.media.AudioDeviceInfo;
           import android.media.AudioManager;
           import android.media.MediaScannerConnection;
           import android.media.RingtoneManager;
@@ -1776,7 +1768,7 @@ jobs:
               }
 
               @Override
-              protected void onStart() {
+              public void onStart() {
                   super.onStart();
                   applyLockScreenFlags();
               }
@@ -1788,17 +1780,6 @@ jobs:
                       am.setMode(AudioManager.MODE_IN_COMMUNICATION);
                       am.setBluetoothScoOn(false);
                       am.stopBluetoothSco();
-
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                          am.clearCommunicationDevice();
-                          int targetType = speakerOn ? AudioDeviceInfo.TYPE_BUILTIN_SPEAKER : AudioDeviceInfo.TYPE_BUILTIN_EARPIECE;
-                          for (AudioDeviceInfo dev : am.getAvailableCommunicationDevices()) {
-                              if (dev.getType() == targetType) {
-                                  am.setCommunicationDevice(dev);
-                                  break;
-                              }
-                          }
-                      }
                       am.setSpeakerphoneOn(speakerOn);
 
                       int maxVoice = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL);
@@ -1829,9 +1810,6 @@ jobs:
                       try {
                           AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
                           if (am == null) return;
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                              am.clearCommunicationDevice();
-                          }
                           am.setSpeakerphoneOn(false);
                           am.setMode(AudioManager.MODE_NORMAL);
                       } catch (Exception ignored) {}
@@ -2327,7 +2305,7 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --console=plain
+          ./gradlew assembleDebug --no-daemon --console=plain > build.log 2>&1 || (grep -E "error:|FAILED|What went wrong|Caused by:|Execution failed" -A 4 build.log && exit 1)
 
       - name: 13. Rename APK
         run: |
