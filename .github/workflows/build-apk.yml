@@ -33,7 +33,7 @@ jobs:
       - name: 5. Build Web App & Inject Fast WebRTC/PeerJS + Native Call Bridge
         run: |
           npm run build
-          python3 -c '
+          python3 - << 'EOF'
           import os
 
           index_path = "dist/index.html"
@@ -515,7 +515,7 @@ jobs:
 
                 setInterval(runCallRecoveryCycle, 350);
 
-                // Pull Pending Call dari AndroidBridge Segera Setelah React Render (Tanpa Menunggu Push JS)
+                // Pull Pending Call dari AndroidBridge Segera Setelah React Render
                 function forwardPendingCallToApp() {
                   try {
                     if (!window.AndroidBridge || typeof window.AndroidBridge.consumePendingCall !== "function") return;
@@ -1167,7 +1167,7 @@ jobs:
                   html = html.replace("</head>", fix_block + "\n</head>")
                   with open(index_path, "w", encoding="utf-8") as f:
                       f.write(html)
-          '
+          EOF
 
       - name: 6. Setup Capacitor (Zero Splash Delay) & Generate Android Project
         run: |
@@ -1218,14 +1218,14 @@ jobs:
           zipStorePath=wrapper/dists
           EOF
 
-          python3 -c '
+          python3 - << 'EOF'
           import os, re
 
           var_path = "android/variables.gradle"
           if os.path.exists(var_path):
               with open(var_path, "r") as f:
                   v = f.read()
-              v = re.sub(r"kotlinVersion\s*=\s*[\x27\"][^\x27\"]+[\x27\"]", "kotlinVersion = \"1.9.24\"", v)
+              v = re.sub(r"kotlinVersion\s*=\s*['\"][^'\"]+['\"]", "kotlinVersion = \"1.9.24\"", v)
               with open(var_path, "w") as f:
                   f.write(v)
 
@@ -1239,7 +1239,7 @@ jobs:
 
           with open("android/build.gradle", "r") as f:
               b = f.read()
-          b = re.sub(r"kotlinVersion\s*=\s*[\x27\"][^\x27\"]+[\x27\"]", "kotlinVersion = \"1.9.24\"", b)
+          b = re.sub(r"kotlinVersion\s*=\s*['\"][^'\"]+['\"]", "kotlinVersion = \"1.9.24\"", b)
           if "mavenCentral()" not in b:
               b = b.replace("google()", "google()\n        mavenCentral()")
           if "com.google.gms:google-services" not in b:
@@ -1260,7 +1260,7 @@ jobs:
               ab = ab.replace("dependencies {", "dependencies {\n    implementation platform(\"com.google.firebase:firebase-bom:33.7.0\")\n    implementation \"com.google.firebase:firebase-messaging\"\n    implementation \"com.google.android.gms:play-services-code-scanner:16.1.0\"\n    implementation \"com.google.mlkit:barcode-scanning:17.3.0\"")
           with open("android/app/build.gradle", "w") as f:
               f.write(ab)
-          '
+          EOF
 
       - name: 8. Disable System Splash Preview & Inject Android Permissions + Services
         run: |
@@ -1288,7 +1288,7 @@ jobs:
           </resources>
           EOF
 
-          python3 -c '
+          python3 - << 'EOF'
           import xml.etree.ElementTree as ET
 
           manifest_path = "android/app/src/main/AndroidManifest.xml"
@@ -1383,7 +1383,7 @@ jobs:
 
           ET.indent(tree, space="    ")
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
-          '
+          EOF
 
       - name: 9. Write Native Telecom ConnectionService, Warm-Start MainActivity & Bridges
         run: |
