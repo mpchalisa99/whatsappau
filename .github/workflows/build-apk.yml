@@ -1315,6 +1315,7 @@ jobs:
           import android.os.Handler;
           import android.os.Looper;
           import android.os.PowerManager;
+          import android.provider.Settings;
           import androidx.core.app.NotificationCompat;
           import androidx.core.app.Person;
           import com.google.firebase.messaging.FirebaseMessagingService;
@@ -1322,9 +1323,9 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_LOCK_CHANNEL_ID = "whatsappau_call_fullscreen_v17";
-              private static final String CALL_BANNER_CHANNEL_ID = "whatsappau_call_banner_v17";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v17";
+              private static final String CALL_LOCK_CHANNEL_ID = "whatsappau_call_fullscreen_v18";
+              private static final String CALL_BANNER_CHANNEL_ID = "whatsappau_call_banner_v18";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v18";
               private static Ringtone activeRingtone = null;
               private static long lastHandledCallTime = 0;
               private static long lastIncomingCallTime = 0;
@@ -1447,7 +1448,7 @@ jobs:
                           NotificationChannel lockCh = new NotificationChannel(
                                   CALL_LOCK_CHANNEL_ID,
                                   "Panggilan Layar Terkunci WhatsappAU",
-                                  NotificationManager.IMPORTANCE_DEFAULT
+                                  NotificationManager.IMPORTANCE_HIGH
                           );
                           lockCh.setSound(null, null);
                           lockCh.enableVibration(true);
@@ -1475,8 +1476,8 @@ jobs:
                       NotificationCompat.Builder lockBuilder = new NotificationCompat.Builder(this, CALL_LOCK_CHANNEL_ID)
                               .setSmallIcon(android.R.drawable.sym_call_incoming)
                               .setContentTitle(callerName)
-                              .setContentText("video".equalsIgnoreCase(callType) ? "Panggilan Video Masuk" : "Panggilan Suara Masuk")
-                              .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                              .setContentText("video".equalsIgnoreCase(callType) ? "Panggilan Video Masuk — Ketuk untuk buka" : "Panggilan Suara Masuk — Ketuk untuk buka")
+                              .setPriority(NotificationCompat.PRIORITY_MAX)
                               .setCategory(NotificationCompat.CATEGORY_CALL)
                               .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                               .setOngoing(true)
@@ -1488,13 +1489,24 @@ jobs:
                       }
                       try {
                           if (IncomingCallActivity.activeInstance == null) {
-                              startActivity(fullScreenIntent);
+                              if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(this)) {
+                                  startActivity(fullScreenIntent);
+                              }
                           }
                       } catch (Exception ignored) {}
                       return;
                   }
 
                   if (MainActivity.isAppInForeground) {
+                      Intent fgIntent = new Intent(this, MainActivity.class);
+                      fgIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                      fgIntent.putExtra("incoming_call", true);
+                      fgIntent.putExtra("callerName", callerName);
+                      fgIntent.putExtra("callerNrp", callerNrp);
+                      fgIntent.putExtra("callType", callType);
+                      try {
+                          startActivity(fgIntent);
+                      } catch (Exception ignored) {}
                       return;
                   }
 
@@ -1562,7 +1574,7 @@ jobs:
                           .setContentTitle(callerName)
                           .setContentText("video".equalsIgnoreCase(callType) ? "Panggilan Video Masuk" : "Panggilan Suara Masuk")
                           .setStyle(callStyle)
-                          .setPriority(NotificationCompat.PRIORITY_HIGH)
+                          .setPriority(NotificationCompat.PRIORITY_MAX)
                           .setCategory(NotificationCompat.CATEGORY_CALL)
                           .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                           .setSound(ringtoneUri)
@@ -1682,7 +1694,7 @@ jobs:
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
               private long pendingCallTimestamp = 0;
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v17";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v18";
               private ValueCallback<Uri[]> fileUploadCallback;
 
               private ActivityResultLauncher<Intent> fileChooserLauncher;
