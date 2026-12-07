@@ -769,16 +769,36 @@ jobs:
           EOF
 
           python3 -c '
+          import os, re
+
+          var_path = "android/variables.gradle"
+          if os.path.exists(var_path):
+              with open(var_path, "r") as f:
+                  v = f.read()
+              v = re.sub(r"kotlinVersion\s*=\s*[\x27\"][^\x27\"]+[\x27\"]", "kotlinVersion = \"1.9.24\"", v)
+              with open(var_path, "w") as f:
+                  f.write(v)
+
           with open("android/settings.gradle", "r") as f:
               s = f.read()
           s = s.replace("RepositoriesMode.FAIL_ON_PROJECT_REPOS", "RepositoriesMode.PREFER_SETTINGS")
+          if "mavenCentral()" not in s:
+              s = s.replace("google()", "google()\n        mavenCentral()")
           with open("android/settings.gradle", "w") as f:
               f.write(s)
 
           with open("android/build.gradle", "r") as f:
               b = f.read()
+          b = re.sub(r"kotlinVersion\s*=\s*[\x27\"][^\x27\"]+[\x27\"]", "kotlinVersion = \"1.9.24\"", b)
+          if "mavenCentral()" not in b:
+              b = b.replace("google()", "google()\n        mavenCentral()")
           if "com.google.gms:google-services" not in b:
-              b = b.replace("dependencies {", "dependencies {\n        classpath \"com.google.gms:google-services:4.4.2\"")
+              b = re.sub(
+                  r"(buildscript\s*\{[\s\S]*?dependencies\s*\{)",
+                  r"\1\n        classpath \"com.google.gms:google-services:4.4.2\"",
+                  b,
+                  count=1
+              )
           with open("android/build.gradle", "w") as f:
               f.write(b)
 
