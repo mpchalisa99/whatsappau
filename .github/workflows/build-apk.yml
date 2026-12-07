@@ -2243,6 +2243,7 @@ jobs:
                           if (safeName.isEmpty()) {
                               safeName = "WhatsappAU_Doc_" + System.currentTimeMillis();
                           }
+                          final String finalSavedName = safeName;
 
                           String safeMime = (mimeType != null && !mimeType.trim().isEmpty())
                                   ? mimeType.trim()
@@ -2250,7 +2251,7 @@ jobs:
 
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                               ContentValues values = new ContentValues();
-                              values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                              values.put(MediaStore.Downloads.DISPLAY_NAME, finalSavedName);
                               values.put(MediaStore.Downloads.MIME_TYPE, safeMime);
                               values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/WhatsappAU");
                               values.put(MediaStore.Downloads.IS_PENDING, 1);
@@ -2270,7 +2271,7 @@ jobs:
                                   resolver.update(itemUri, values, null, null);
 
                                   runOnUiThread(() ->
-                                      Toast.makeText(MainActivity.this, "Tersimpan di Download/WhatsappAU: " + safeName, Toast.LENGTH_LONG).show()
+                                      Toast.makeText(MainActivity.this, "Tersimpan di Download/WhatsappAU: " + finalSavedName, Toast.LENGTH_LONG).show()
                                   );
                                   return itemUri.toString();
                               }
@@ -2278,14 +2279,14 @@ jobs:
 
                           File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
                           if (!downloadsDir.exists()) downloadsDir.mkdirs();
-                          File outFile = new File(downloadsDir, safeName);
+                          File outFile = new File(downloadsDir, finalSavedName);
                           try (FileOutputStream fos = new FileOutputStream(outFile)) {
                               fos.write(bytes);
                               fos.flush();
                           }
                           MediaScannerConnection.scanFile(MainActivity.this, new String[]{outFile.getAbsolutePath()}, null, null);
                           runOnUiThread(() ->
-                              Toast.makeText(MainActivity.this, "Tersimpan di Download: " + safeName, Toast.LENGTH_LONG).show()
+                              Toast.makeText(MainActivity.this, "Tersimpan di Download: " + finalSavedName, Toast.LENGTH_LONG).show()
                           );
                           return outFile.getAbsolutePath();
                       } catch (Exception e) {
