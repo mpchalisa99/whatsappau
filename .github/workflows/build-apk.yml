@@ -41,7 +41,7 @@ jobs:
               with open(index_path, "r", encoding="utf-8") as f:
                   html = f.read()
 
-              fix_block = """
+              fix_block = r"""
               <style id="waau-call-modal-zindex-fix">
                 [class*="call"], [class*="Call"], [id*="call"], [id*="Call"],
                 [role="dialog"], [aria-modal="true"], .modal, .incoming-call, .call-modal {
@@ -109,7 +109,7 @@ jobs:
                   "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
                   "application/vnd.ms-excel": "xls",
                   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
-                  "application/vnd.powerpoint": "ppt",
+                  "application/vnd.ms-powerpoint": "ppt",
                   "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
                   "text/plain": "txt",
                   "text/csv": "csv",
@@ -126,7 +126,7 @@ jobs:
                   "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                   "xls": "application/vnd.ms-excel",
                   "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                  "ppt": "application/vnd.powerpoint",
+                  "ppt": "application/vnd.ms-powerpoint",
                   "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
                   "txt": "text/plain",
                   "csv": "text/csv",
@@ -703,7 +703,7 @@ jobs:
                           window.__WAAU_NATIVE_CALL_ACTION__(detail.autoAction);
                         }
                         count++;
-                        if (count < 6) setTimeout(fire, 450);
+                        if (count < 8) setTimeout(fire, 450);
                       };
                       fire();
                     }
@@ -824,6 +824,7 @@ jobs:
               "android.permission.READ_MEDIA_IMAGES",
               "android.permission.READ_EXTERNAL_STORAGE",
               "android.permission.WRITE_EXTERNAL_STORAGE",
+              "android.permission.DISABLE_KEYGUARD",
           ]
 
           existing_perms = {el.get(ns + "name") for el in root.findall("uses-permission")}
@@ -974,6 +975,8 @@ jobs:
                   String callerNrp = intent.getStringExtra("callerNrp");
                   String callType = intent.getStringExtra("callType");
 
+                  MyFirebaseMessagingService.stopActiveRingtone();
+
                   NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
                   if (nm != null) {
                       nm.cancel(202);
@@ -1037,7 +1040,6 @@ jobs:
           package id.mil.tniau.whatsappau;
 
           import android.app.Activity;
-          import android.app.KeyguardManager;
           import android.app.NotificationManager;
           import android.content.Context;
           import android.content.Intent;
@@ -1046,6 +1048,7 @@ jobs:
           import android.graphics.drawable.GradientDrawable;
           import android.os.Build;
           import android.os.Bundle;
+          import android.os.PowerManager;
           import android.view.Gravity;
           import android.view.WindowManager;
           import android.widget.Button;
@@ -1057,26 +1060,14 @@ jobs:
               private String callerName = "Panggilan Masuk";
               private String callerNrp = "";
               private String callType = "audio";
+              private PowerManager.WakeLock screenWakeLock;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
+                  applyOverLockscreenFlags();
                   super.onCreate(savedInstanceState);
                   activeInstance = this;
-
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                      setShowWhenLocked(true);
-                      setTurnScreenOn(true);
-                      KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-                      if (km != null) {
-                          km.requestDismissKeyguard(this, null);
-                      }
-                  }
-                  getWindow().addFlags(
-                      WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
-                      WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
-                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON |
-                      WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
-                  );
+                  acquireScreenWakeLock();
 
                   Intent in = getIntent();
                   if (in != null) {
@@ -1089,6 +1080,39 @@ jobs:
                   }
 
                   buildCallScreenUi();
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  applyOverLockscreenFlags();
+                  acquireScreenWakeLock();
+              }
+
+              private void applyOverLockscreenFlags() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                      setShowWhenLocked(true);
+                      setTurnScreenOn(true);
+                  }
+                  getWindow().addFlags(
+                      WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                      WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
+                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON |
+                      WindowManager.LayoutParams.FLAG_ALLOW_LOCK_WHILE_SCREEN_ON
+                  );
+              }
+
+              private void acquireScreenWakeLock() {
+                  try {
+                      PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                      if (pm != null && (screenWakeLock == null || !screenWakeLock.isHeld())) {
+                          screenWakeLock = pm.newWakeLock(
+                                  PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                                  "WhatsappAU:IncomingActivityWake"
+                          );
+                          screenWakeLock.acquire(30000);
+                      }
+                  } catch (Exception ignored) {}
               }
 
               private void buildCallScreenUi() {
@@ -1173,6 +1197,7 @@ jobs:
               }
 
               private void triggerAction(String action) {
+                  MyFirebaseMessagingService.stopActiveRingtone();
                   NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                   if (nm != null) nm.cancel(202);
 
@@ -1188,6 +1213,11 @@ jobs:
               @Override
               protected void onDestroy() {
                   super.onDestroy();
+                  try {
+                      if (screenWakeLock != null && screenWakeLock.isHeld()) {
+                          screenWakeLock.release();
+                      }
+                  } catch (Exception ignored) {}
                   if (activeInstance == this) {
                       activeInstance = null;
                   }
@@ -1205,11 +1235,13 @@ jobs:
           import android.content.Intent;
           import android.graphics.Color;
           import android.media.AudioAttributes;
+          import android.media.Ringtone;
           import android.media.RingtoneManager;
           import android.net.Uri;
           import android.os.Build;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.os.PowerManager;
-          import android.provider.Settings;
           import androidx.core.app.NotificationCompat;
           import androidx.core.app.Person;
           import com.google.firebase.messaging.FirebaseMessagingService;
@@ -1217,8 +1249,35 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v15";
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v15";
+              private static final String CALL_CHANNEL_ID = "whatsappau_call_lockscreen_v16";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v16";
+              private static Ringtone activeRingtone = null;
+
+              public static synchronized void stopActiveRingtone() {
+                  try {
+                      if (activeRingtone != null) {
+                          if (activeRingtone.isPlaying()) {
+                              activeRingtone.stop();
+                          }
+                          activeRingtone = null;
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private synchronized void playCallRingtone(Uri ringtoneUri) {
+                  try {
+                      stopActiveRingtone();
+                      Ringtone rt = RingtoneManager.getRingtone(getApplicationContext(), ringtoneUri);
+                      if (rt != null) {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                              rt.setLooping(true);
+                          }
+                          rt.play();
+                          activeRingtone = rt;
+                          new Handler(Looper.getMainLooper()).postDelayed(MyFirebaseMessagingService::stopActiveRingtone, 30000);
+                      }
+                  } catch (Exception ignored) {}
+              }
 
               @Override
               public void onNewToken(String token) {
@@ -1281,7 +1340,7 @@ jobs:
                                   PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
                                   "WhatsappAU:InstantWakeLock"
                           );
-                          wl.acquire(20000);
+                          wl.acquire(25000);
                       }
                   } catch (Exception ignored) {}
               }
@@ -1289,6 +1348,7 @@ jobs:
               private void showCallStyleNotificationAndLaunch(String callerName, String callerNrp, String callType) {
                   NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                   Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                  playCallRingtone(ringtoneUri);
 
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       NotificationChannel channel = new NotificationChannel(
@@ -1313,6 +1373,7 @@ jobs:
                           Intent.FLAG_ACTIVITY_NEW_TASK |
                           Intent.FLAG_ACTIVITY_CLEAR_TOP |
                           Intent.FLAG_ACTIVITY_SINGLE_TOP |
+                          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT |
                           Intent.FLAG_ACTIVITY_NO_USER_ACTION
                   );
                   fullScreenIntent.putExtra("callerName", callerName);
@@ -1380,9 +1441,7 @@ jobs:
                   }
 
                   try {
-                      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
-                          startActivity(fullScreenIntent);
-                      }
+                      startActivity(fullScreenIntent);
                   } catch (Exception ignored) {}
               }
 
@@ -1494,7 +1553,7 @@ jobs:
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
               private long pendingCallTimestamp = 0;
-              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v15";
+              private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v16";
               private ValueCallback<Uri[]> fileUploadCallback;
 
               private ActivityResultLauncher<Intent> fileChooserLauncher;
@@ -1840,7 +1899,7 @@ jobs:
                           WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
                           WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
                           WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON |
-                          WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+                          WindowManager.LayoutParams.FLAG_ALLOW_LOCK_WHILE_SCREEN_ON
                       );
                   } catch (Exception ignored) {}
               }
@@ -1865,7 +1924,7 @@ jobs:
                   if (intent == null) return;
                   try {
                       if (intent.getBooleanExtra("incoming_call", false)) {
-                          wakeAndUnlockScreen();
+                          wakeScreenWithoutKeyguardPrompt();
                           String callerName = safeText(intent.getStringExtra("callerName"));
                           String callerNrp = safeText(intent.getStringExtra("callerNrp"));
                           String callType = safeText(intent.getStringExtra("callType"));
@@ -1890,14 +1949,14 @@ jobs:
                                       "if(window.__WAAU_NATIVE_CALL_ACTION__ && '" + safeJs(autoAction) + "'){" +
                                       "window.__WAAU_NATIVE_CALL_ACTION__('" + safeJs(autoAction) + "');}";
                               this.bridge.getWebView().post(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null));
-                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null), 600);
-                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null), 1500);
+                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null), 500);
+                              this.bridge.getWebView().postDelayed(() -> this.bridge.getWebView().evaluateJavascript(payloadJs, null), 1200);
                           }
                       }
                   } catch (Exception ignored) {}
               }
 
-              private void wakeAndUnlockScreen() {
+              private void wakeScreenWithoutKeyguardPrompt() {
                   runOnUiThread(() -> {
                       try {
                           applyLockScreenFlags();
@@ -1908,12 +1967,6 @@ jobs:
                                       "WhatsappAU:CallScreenWakeLock"
                               );
                               wl.acquire(20000);
-                          }
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                              KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-                              if (km != null) {
-                                  km.requestDismissKeyguard(this, null);
-                              }
                           }
                       } catch (Exception ignored) {}
                   });
@@ -2018,14 +2071,14 @@ jobs:
                           try {
                               KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
                               boolean isLocked = km != null && km.isKeyguardLocked();
-                              if (isLocked) {
+                              if (isLocked && IncomingCallActivity.activeInstance == null) {
                                   Intent callScreen = new Intent(MainActivity.this, IncomingCallActivity.class);
                                   callScreen.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                                   callScreen.putExtra("callerName", callerName != null ? callerName : "Panggilan Masuk");
                                   callScreen.putExtra("callerNrp", callerNrp != null ? callerNrp : "");
                                   callScreen.putExtra("callType", callType != null ? callType : "audio");
                                   startActivity(callScreen);
-                              } else {
+                              } else if (!isLocked) {
                                   Intent frontIntent = new Intent(MainActivity.this, MainActivity.class);
                                   frontIntent.addFlags(
                                           Intent.FLAG_ACTIVITY_NEW_TASK |
@@ -2096,7 +2149,7 @@ jobs:
 
                   @JavascriptInterface
                   public void onCallConnectionReady(String callerName, String callerNrp, String callType) {
-                      wakeAndUnlockScreen();
+                      wakeScreenWithoutKeyguardPrompt();
                       setNativeSpeakerRoute("video".equalsIgnoreCase(callType));
                   }
 
@@ -2104,6 +2157,7 @@ jobs:
                   public void dismissCallNotification() {
                       try {
                           pendingCallJson = "";
+                          MyFirebaseMessagingService.stopActiveRingtone();
                           resetNativeAudioRoute();
                           NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                           if (nm != null) {
