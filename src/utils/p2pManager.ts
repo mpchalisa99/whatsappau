@@ -134,7 +134,7 @@ export class P2PManager {
         }
       });
 
-      window.addEventListener('native-fcm-incoming-call', (e: any) => {
+      const handleNativeIncomingCall = (e: any) => {
         let detail = e?.detail;
         if (typeof detail === 'string') {
           try {
@@ -145,7 +145,7 @@ export class P2PManager {
         const callerName = detail?.callerName || detail?.name || (callerNrp ? `Prajurit (${callerNrp})` : 'Panggilan Masuk');
         const isVideo = detail?.callType === 'video' || detail?.isVideo === true;
 
-        console.log('native-fcm-incoming-call received:', { callerNrp, callerName, isVideo });
+        console.log('native incoming call wake received:', { callerNrp, callerName, isVideo });
         if (this.bgAudioCtx && this.bgAudioCtx.state === 'suspended') {
           this.bgAudioCtx.resume().catch(() => {});
         }
@@ -154,7 +154,10 @@ export class P2PManager {
         if (callerNrp && !this.activeCall && !this.pendingAnswerStream) {
           this.onFcmIncomingWakeCallback?.(callerNrp, callerName, isVideo);
         }
-      });
+      };
+
+      window.addEventListener('native-fcm-incoming-call', handleNativeIncomingCall);
+      window.addEventListener('native-incoming-call', handleNativeIncomingCall);
     }
   }
 

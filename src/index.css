@@ -1,1 +1,44 @@
 @import "tailwindcss";
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes wauEmblemBreath {
+  0%, 100% {
+    transform: scale(1);
+    filter: drop-shadow(0 0 18px rgba(250, 204, 21, 0.16));
+  }
+  50% {
+    transform: scale(1.022);
+    filter: drop-shadow(0 0 32px rgba(250, 204, 21, 0.34));
+  }
+}
+
+@keyframes wauOpenGlow {
+  0%, 100% {
+    transform: scale(1);
+    filter: drop-shadow(0 0 10px rgba(250, 204, 21, 0.38));
+  }
+  50% {
+    transform: scale(1.055);
+    filter: drop-shadow(0 0 22px rgba(250, 204, 21, 0.72));
+  }
+}
+
+.animate-fadeIn {
+  animation: fadeIn 0.22s ease-out both;
+}
+
+.animate-wau-emblem {
+  animation: wauEmblemBreath 2.6s ease-in-out infinite;
+}
+
+.animate-wau-open {
+  animation: wauOpenGlow 1.9s ease-in-out infinite;
+}

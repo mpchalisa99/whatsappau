@@ -348,6 +348,9 @@ export default function App() {
           });
         } else if (action === 'HANGUP') {
           soundManager.stopAllRingtones();
+          try {
+            (window as any).AndroidBridge?.dismissCallNotification?.();
+          } catch (e) {}
           p2pManager.cleanupCallTracks();
 
           // If incoming call was still ringing (caller cancelled before answer), log as missed
@@ -563,6 +566,7 @@ export default function App() {
     soundManager.stopAllRingtones();
     try {
       (window as any).AndroidBridge?.stopRingtone?.();
+      (window as any).AndroidBridge?.dismissCallNotification?.();
     } catch (e) {}
 
     try {
@@ -574,6 +578,13 @@ export default function App() {
       callConnectedAtRef.current = Date.now();
       p2pManager.answerIncomingCall(stream);
       p2pManager.sendCallSignal(incomingCall.callerNrp, 'ANSWERED');
+      try {
+        (window as any).AndroidBridge?.onCallConnectionReady?.(
+          incomingCall.callerName,
+          incomingCall.callerNrp,
+          incomingCall.isVideo ? 'video' : 'audio'
+        );
+      } catch (e) {}
 
       setActiveCall({
         peerNrp: incomingCall.callerNrp,
@@ -601,6 +612,7 @@ export default function App() {
       soundManager.stopAllRingtones();
       try {
         (window as any).AndroidBridge?.stopRingtone?.();
+        (window as any).AndroidBridge?.dismissCallNotification?.();
       } catch (e) {}
       p2pManager.sendCallSignal(incomingCall.callerNrp, 'HANGUP');
       p2pManager.cleanupCallTracks();
