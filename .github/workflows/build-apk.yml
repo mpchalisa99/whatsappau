@@ -179,8 +179,44 @@ jobs:
                 const trackedPeers = new Set();
                 let prewarmedMediaStream = null;
                 let prewarmedVideo = false;
+                let outgoingCallGuardUntil = 0;
+                let outgoingCallTargetNrp = "";
 
-                // 1. Akselerator RTCPeerConnection (ICE Candidate Pool Size 4 + Fast STUN)
+                function markOutgoingCallActive(targetId) {
+                  outgoingCallGuardUntil = Date.now() + 35000;
+                  outgoingCallTargetNrp = String(targetId || "").trim();
+                  try {
+                    if (window.AndroidBridge && typeof window.AndroidBridge.setOutgoingCallState === "function") {
+                      window.AndroidBridge.setOutgoingCallState(outgoingCallTargetNrp, true);
+                    }
+                  } catch (e) {}
+                }
+
+                function clearOutgoingCallState() {
+                  outgoingCallGuardUntil = 0;
+                  outgoingCallTargetNrp = "";
+                  try {
+                    if (window.AndroidBridge && typeof window.AndroidBridge.setOutgoingCallState === "function") {
+                      window.AndroidBridge.setOutgoingCallState("", false);
+                    }
+                  } catch (e) {}
+                }
+
+                function isOutgoingCallInProgress(incomingNrp) {
+                  if (Date.now() < outgoingCallGuardUntil) {
+                    if (!incomingNrp || !outgoingCallTargetNrp) return true;
+                    if (String(incomingNrp).includes(outgoingCallTargetNrp) || outgoingCallTargetNrp.includes(String(incomingNrp))) {
+                      return true;
+                    }
+                  }
+                  const bodyText = (document.body && document.body.innerText ? document.body.innerText : "").toLowerCase();
+                  if (bodyText.includes("memanggil") || bodyText.includes("calling...") || bodyText.includes("berdering")) {
+                    return true;
+                  }
+                  return false;
+                }
+
+                // 1. Akselerator RTCPeerConnection
                 if (typeof window.RTCPeerConnection === "function") {
                   const OrigRTC = window.RTCPeerConnection;
                   window.RTCPeerConnection = function(config, constraints) {
@@ -198,7 +234,7 @@ jobs:
                   });
                 }
 
-                // 2. Akselerator PeerJS (Pre-gathering ICE, Ping Cepat & Auto-Reconnect Instan)
+                // 2. Akselerator PeerJS + Deteksi Outgoing Call Otomatis
                 function wrapPeerConstructor(OrigPeer) {
                   if (typeof OrigPeer !== "function" || OrigPeer.__waauWrapped) return OrigPeer;
                   const WrappedPeer = function(id, options) {
@@ -217,6 +253,15 @@ jobs:
                     });
                     const instance = peerId !== undefined ? new OrigPeer(peerId, nextOpts) : new OrigPeer(nextOpts);
                     trackedPeers.add(instance);
+
+                    if (typeof instance.call === "function") {
+                      const origPeerCall = instance.call.bind(instance);
+                      instance.call = function(remotePeerId, stream, callOptions) {
+                        markOutgoingCallActive(remotePeerId);
+                        return origPeerCall(remotePeerId, stream, callOptions);
+                      };
+                    }
+
                     try {
                       instance.on("disconnected", () => {
                         setTimeout(() => {
@@ -287,8 +332,7 @@ jobs:
                   callerName: "",
                   callType: "audio",
                   expiresAt: 0,
-                  chatOpened: false,
-                  redialTriggered: false
+                  chatOpened: false
                 };
 
                 let hudSpeakerOn = false;
@@ -321,6 +365,7 @@ jobs:
 
                     document.getElementById("waau-hud-end").addEventListener("click", function() {
                       hideCallHud();
+                      clearOutgoingCallState();
                       window.__WAAU_AUTO_ANSWER_PENDING__.active = false;
                       try {
                         if (window.AndroidBridge) {
@@ -440,7 +485,7 @@ jobs:
                   return false;
                 }
 
-                function clickWebAcceptOrCallButton(callType, allowRedial) {
+                function clickWebAcceptButton() {
                   if (typeof window.__WAAU_NATIVE_ANSWER__ === "function") {
                     try { window.__WAAU_NATIVE_ANSWER__(); } catch (e) {}
                   }
@@ -456,21 +501,6 @@ jobs:
                   if (acceptBtn) {
                     acceptBtn.click();
                     return "accepted";
-                  }
-
-                  if (allowRedial) {
-                    const isVideo = (callType || "").toLowerCase() === "video";
-                    const callHeaderBtn = buttons.find(b => {
-                      const t = (b.innerText || b.getAttribute("aria-label") || b.title || "").toLowerCase().trim();
-                      if (isVideo) {
-                        return t.includes("video") || t.includes("panggilan video");
-                      }
-                      return t === "call" || t === "panggil" || t.includes("panggilan suara") || t.includes("voice call") || t.includes("telepon");
-                    });
-                    if (callHeaderBtn) {
-                      callHeaderBtn.click();
-                      return "redialed";
-                    }
                   }
                   return "";
                 }
@@ -507,15 +537,11 @@ jobs:
                     p.chatOpened = openCallerChatIfNeeded(p.callerNrp, p.callerName);
                   }
 
-                  const res = clickWebAcceptOrCallButton(p.callType, p.chatOpened && !p.redialTriggered);
-                  if (res === "redialed") {
-                    p.redialTriggered = true;
-                  }
+                  clickWebAcceptButton();
                 }
 
                 setInterval(runCallRecoveryCycle, 350);
 
-                // Pull Pending Call dari AndroidBridge Segera Setelah React Render
                 function forwardPendingCallToApp() {
                   try {
                     if (!window.AndroidBridge || typeof window.AndroidBridge.consumePendingCall !== "function") return;
@@ -525,6 +551,9 @@ jobs:
                     if (detail && (detail.callerName || detail.callerNrp)) {
                       if (typeof window.AndroidBridge.clearPendingCall === "function") {
                         window.AndroidBridge.clearPendingCall();
+                      }
+                      if (isOutgoingCallInProgress(detail.callerNrp)) {
+                        return;
                       }
                       forceReconnectAllPeers();
                       if (detail.autoAction === "accept") {
@@ -561,6 +590,9 @@ jobs:
                       : null;
 
                     window.AndroidBridge.onIncomingCallNative = function(callerName, callerNrp, callType) {
+                      if (isOutgoingCallInProgress(callerNrp)) {
+                        return;
+                      }
                       const pending = window.__WAAU_AUTO_ANSWER_PENDING__;
                       if (pending && pending.active && Date.now() < pending.expiresAt) {
                         runCallRecoveryCycle();
@@ -879,8 +911,7 @@ jobs:
                         callerName: callerName || "",
                         callType: callType || "audio",
                         expiresAt: Date.now() + 45000,
-                        chatOpened: false,
-                        redialTriggered: false
+                        chatOpened: false
                       };
 
                       prewarmCallMedia(isVid);
@@ -888,7 +919,8 @@ jobs:
                       runCallRecoveryCycle();
                     } else if (actionType === "reject") {
                       hideCallHud();
-                      window.__WAAU_AUTO_ANSWER_PENDING__ = { active: false, callerNrp: "", callerName: "", callType: "audio", expiresAt: 0, chatOpened: false, redialTriggered: false };
+                      clearOutgoingCallState();
+                      window.__WAAU_AUTO_ANSWER_PENDING__ = { active: false, callerNrp: "", callerName: "", callType: "audio", expiresAt: 0, chatOpened: false };
                       if (typeof window.__WAAU_NATIVE_REJECT__ === "function") {
                         window.__WAAU_NATIVE_REJECT__();
                       }
@@ -1045,7 +1077,11 @@ jobs:
                     const cls = (typeof el.className === "string" ? el.className : "").toLowerCase();
 
                     if (txt.length < 45) {
-                      if (txt.includes("earphone") || txt.includes("earpiece") || txt.includes("speaker off") || txt.includes("matikan speaker") || txt.includes("gagang") || txt.includes("handset")) {
+                      if (txt === "call" || txt === "panggil" || txt.includes("panggilan suara") || txt.includes("panggilan video") || txt.includes("voice call") || txt.includes("video call") || txt.includes("telepon")) {
+                        const headerText = (document.body.innerText || "");
+                        const nrpMatch = headerText.match(/\b\d{5,12}\b/);
+                        markOutgoingCallActive(nrpMatch ? nrpMatch[0] : "");
+                      } else if (txt.includes("earphone") || txt.includes("earpiece") || txt.includes("speaker off") || txt.includes("matikan speaker") || txt.includes("gagang") || txt.includes("handset")) {
                         applyNativeAudioRoute(false);
                       } else if (txt.includes("speaker on") || txt.includes("aktifkan speaker") || txt.includes("pengeras suara") || txt.includes("loudspeaker")) {
                         applyNativeAudioRoute(true);
@@ -1061,7 +1097,8 @@ jobs:
                       } else if (txt.includes("tutup") || txt.includes("akhiri") || txt.includes("end call") || txt.includes("hang up") || txt.includes("tolak")) {
                         isSpeakerEnabled = false;
                         hideCallHud();
-                        window.__WAAU_AUTO_ANSWER_PENDING__ = { active: false, callerNrp: "", callerName: "", callType: "audio", expiresAt: 0, chatOpened: false, redialTriggered: false };
+                        clearOutgoingCallState();
+                        window.__WAAU_AUTO_ANSWER_PENDING__ = { active: false, callerNrp: "", callerName: "", callType: "audio", expiresAt: 0, chatOpened: false };
                         try {
                           if (window.AndroidBridge && typeof window.AndroidBridge.dismissCallNotification === "function") {
                             window.AndroidBridge.dismissCallNotification();
@@ -2009,6 +2046,15 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
+              private boolean isNonOfferCallStatus(String raw) {
+                  if (raw == null || raw.isEmpty()) return false;
+                  String s = raw.toLowerCase().trim();
+                  return s.contains("accept") || s.contains("answer") || s.contains("reject") ||
+                         s.contains("decline") || s.contains("end") || s.contains("hangup") ||
+                         s.contains("cancel") || s.contains("miss") || s.contains("busy") ||
+                         s.contains("ringing") || s.contains("connected") || s.contains("terminate");
+              }
+
               @Override
               public void onMessageReceived(RemoteMessage remoteMessage) {
                   super.onMessageReceived(remoteMessage);
@@ -2016,6 +2062,7 @@ jobs:
                       Map<String, String> data = remoteMessage.getData();
                       String type = data.get("type");
                       String action = data.get("action");
+                      String status = data.get("status");
                       String callerName = data.get("callerName");
                       if (callerName == null) callerName = data.get("name");
                       if (callerName == null) callerName = data.get("senderName");
@@ -2025,22 +2072,39 @@ jobs:
                       String messagePreview = data.get("message");
                       if (messagePreview == null) messagePreview = data.get("body");
 
+                      // Abaikan sinyal status panggilan (answered, ringing, rejected, ended) agar tidak memicu layar panggilan masuk palsu
+                      if (isNonOfferCallStatus(type) || isNonOfferCallStatus(action) || isNonOfferCallStatus(status)) {
+                          if (status != null && (status.toLowerCase().contains("end") || status.toLowerCase().contains("reject") || status.toLowerCase().contains("cancel"))) {
+                              stopActiveRingtone();
+                              NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                              if (nm != null) nm.cancel(202);
+                              if (IncomingCallActivity.activeInstance != null) {
+                                  IncomingCallActivity.activeInstance.finish();
+                              }
+                          }
+                          return;
+                      }
+
                       boolean isMessage = "message".equalsIgnoreCase(type) || "chat".equalsIgnoreCase(type);
-                      boolean isCall = !isMessage && (
-                              (type != null && type.toLowerCase().contains("call")) ||
-                              (action != null && action.toLowerCase().contains("call")) ||
-                              (callType != null && !callType.isEmpty()) ||
-                              (type == null && messagePreview == null)
+                      boolean isExplicitCallOffer = !isMessage && (
+                              "incoming_call".equalsIgnoreCase(type) ||
+                              "call".equalsIgnoreCase(type) ||
+                              "voice_call".equalsIgnoreCase(type) ||
+                              "video_call".equalsIgnoreCase(type) ||
+                              "call_offer".equalsIgnoreCase(type) ||
+                              "incoming_call".equalsIgnoreCase(action) ||
+                              "call".equalsIgnoreCase(action) ||
+                              (callType != null && !callType.isEmpty() && messagePreview == null)
                       );
 
-                      if (isCall) {
+                      if (isExplicitCallOffer) {
                           presentIncomingCall(
                                   this,
                                   callerName != null ? callerName : "Panggilan Masuk",
                                   callerNrp != null ? callerNrp : "",
                                   callType != null ? callType : "audio"
                           );
-                      } else {
+                      } else if (isMessage || messagePreview != null) {
                           wakeScreen(this);
                           showIncomingMessageNotification(
                                   callerName != null ? callerName : "Pesan Baru WhatsappAU",
@@ -2070,6 +2134,20 @@ jobs:
                   String safeNrp = callerNrp != null ? callerNrp.trim() : "";
                   String safeType = (callType != null && !callType.trim().isEmpty()) ? callType.trim() : "audio";
 
+                  // Cegah panggilan masuk muncul jika kita sedang menelpon lawan bicara ini
+                  if (MainActivity.isOutgoingCallActive(safeNrp)) {
+                      return;
+                  }
+
+                  KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+                  PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                  boolean isScreenLockedOrOff = (km != null && km.isKeyguardLocked()) || (pm != null && !pm.isInteractive());
+
+                  // Jika aplikasi sudah tampil di layar depan & tidak terkunci, biarkan UI React yang menampilkan tombol Terima/Tolak (hindari duplikasi banner)
+                  if (MainActivity.isAppInForeground && !isScreenLockedOrOff) {
+                      return;
+                  }
+
                   String callKey = safeNrp + "|" + safeName;
                   if (now - lastHandledCallTime < 6000) return;
                   if (callKey.equals(lastIncomingCallKey) && (now - lastIncomingCallTime < 12000)) return;
@@ -2082,10 +2160,6 @@ jobs:
 
                   NotificationManager manager = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
                   Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-
-                  KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
-                  PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
-                  boolean isScreenLockedOrOff = (km != null && km.isKeyguardLocked()) || (pm != null && !pm.isInteractive());
 
                   Intent fullScreenIntent = new Intent(ctx, IncomingCallActivity.class);
                   fullScreenIntent.addFlags(
@@ -2328,12 +2402,27 @@ jobs:
 
           public class MainActivity extends BridgeActivity {
               public static volatile boolean isAppInForeground = false;
+              private static volatile String activeOutgoingTargetNrp = "";
+              private static volatile long activeOutgoingUntil = 0;
               private String cachedFcmToken = "";
               private String pendingCallJson = "";
               private long pendingCallTimestamp = 0;
               private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v26";
 
               private ActivityResultLauncher<Intent> qrFallbackLauncher;
+
+              public static boolean isOutgoingCallActive(String incomingNrp) {
+                  if (System.currentTimeMillis() > activeOutgoingUntil) {
+                      return false;
+                  }
+                  if (activeOutgoingTargetNrp == null || activeOutgoingTargetNrp.isEmpty()) {
+                      return true;
+                  }
+                  if (incomingNrp == null || incomingNrp.isEmpty()) {
+                      return true;
+                  }
+                  return incomingNrp.contains(activeOutgoingTargetNrp) || activeOutgoingTargetNrp.contains(incomingNrp);
+              }
 
               @Override
               public void onCreate(Bundle savedInstanceState) {
@@ -2343,7 +2432,6 @@ jobs:
                   setVolumeControlStream(AudioManager.STREAM_VOICE_CALL);
                   CallConnectionService.registerPhoneAccount(this);
 
-                  // Warm-Start Back Handling: Simpan WebView & PeerJS tetap hangat di RAM
                   getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
                       @Override
                       public void handleOnBackPressed() {
@@ -2780,6 +2868,17 @@ jobs:
 
               public class AndroidBridge {
                   @JavascriptInterface
+                  public void setOutgoingCallState(String targetNrp, boolean active) {
+                      if (active) {
+                          activeOutgoingTargetNrp = targetNrp != null ? targetNrp.trim() : "";
+                          activeOutgoingUntil = System.currentTimeMillis() + 35000;
+                      } else {
+                          activeOutgoingTargetNrp = "";
+                          activeOutgoingUntil = 0;
+                      }
+                  }
+
+                  @JavascriptInterface
                   public void prepareHardwareCallSession(boolean withVideo) {
                       elevateServiceForCallMedia(withVideo);
                       applyAudioHardwareRoute(withVideo);
@@ -2812,6 +2911,8 @@ jobs:
 
                   @JavascriptInterface
                   public void resetAudioMode() {
+                      activeOutgoingTargetNrp = "";
+                      activeOutgoingUntil = 0;
                       restoreServiceStandby();
                       resetNativeAudioRoute();
                   }
@@ -2876,6 +2977,8 @@ jobs:
                   public void dismissCallNotification() {
                       try {
                           pendingCallJson = "";
+                          activeOutgoingTargetNrp = "";
+                          activeOutgoingUntil = 0;
                           MyFirebaseMessagingService.markCallHandled();
                           MyFirebaseMessagingService.stopActiveRingtone();
                           restoreServiceStandby();
