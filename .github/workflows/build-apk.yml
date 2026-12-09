@@ -53,7 +53,7 @@ jobs:
                   left: 0;
                   right: 0;
                   bottom: 0;
-                  background: linear-gradient(180deg, #050811 0%, #0b141a 100%);
+                  background: linear-gradient(180deg, #0b141a 0%, #050811 100%);
                   z-index: 2147483647;
                   display: none;
                   flex-direction: column;
@@ -69,7 +69,7 @@ jobs:
                 .waau-hud-badge {
                   font-size: 11px;
                   letter-spacing: 1.5px;
-                  color: #00ffd5;
+                  color: #10b981;
                   font-weight: 700;
                   text-transform: uppercase;
                 }
@@ -81,14 +81,14 @@ jobs:
                   height: 88px;
                   border-radius: 50%;
                   background: #111827;
-                  border: 2px solid #00ffd5;
+                  border: 2px solid #d4af37;
                   display: flex;
                   align-items: center;
                   justify-content: center;
                   font-size: 34px;
                   font-weight: 700;
                   margin: 0 auto 18px auto;
-                  color: #00ffd5;
+                  color: #d4af37;
                 }
                 .waau-hud-name {
                   font-size: 26px;
@@ -341,7 +341,7 @@ jobs:
                     hud = document.createElement("div");
                     hud.id = "waau-native-call-hud";
                     hud.innerHTML =
-                      '<div class="waau-hud-badge">WHATSAPPAU TACTICAL CHANNEL</div>' +
+                      '<div class="waau-hud-badge">SWA BHUWANA PAKSA • AES-256-GCM</div>' +
                       '<div class="waau-hud-center">' +
                         '<div class="waau-hud-avatar" id="waau-hud-avatar">AU</div>' +
                         '<div class="waau-hud-name" id="waau-hud-name">Panggilan Masuk</div>' +
@@ -1301,21 +1301,21 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <style name="AppTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
-                  <item name="colorPrimary">#050811</item>
-                  <item name="colorPrimaryDark">#050811</item>
-                  <item name="colorAccent">#00ffd5</item>
-                  <item name="android:windowBackground">#050811</item>
+                  <item name="colorPrimary">#0b141a</item>
+                  <item name="colorPrimaryDark">#0b141a</item>
+                  <item name="colorAccent">#10b981</item>
+                  <item name="android:windowBackground">#0b141a</item>
               </style>
               <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
                   <item name="windowActionBar">false</item>
                   <item name="windowNoTitle">true</item>
                   <item name="android:windowDisablePreview">true</item>
-                  <item name="android:windowBackground">#050811</item>
+                  <item name="android:windowBackground">#0b141a</item>
               </style>
               <style name="AppTheme.NoActionBarLaunch" parent="Theme.AppCompat.DayNight.NoActionBar">
                   <item name="android:windowDisablePreview">true</item>
                   <item name="android:windowIsTranslucent">false</item>
-                  <item name="android:windowBackground">#050811</item>
+                  <item name="android:windowBackground">#0b141a</item>
               </style>
           </resources>
           EOF
@@ -1417,7 +1417,7 @@ jobs:
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           EOF
 
-      - name: 9. Write Native Telecom ConnectionService, Swa Bhuwana Paksa Call Screen & Bridges
+      - name: 9. Write Native Telecom ConnectionService, Swa Bhuwana Paksa Call Screen (Gambar 3) & Bridges
         run: |
           PKG_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$PKG_DIR"
@@ -1761,11 +1761,13 @@ jobs:
           package id.mil.tniau.whatsappau;
 
           import android.app.Activity;
+          import android.app.KeyguardManager;
           import android.app.NotificationManager;
           import android.content.Context;
           import android.content.Intent;
           import android.graphics.Color;
           import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
           import android.os.Build;
           import android.os.Bundle;
           import android.os.Handler;
@@ -1826,11 +1828,16 @@ jobs:
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                       setShowWhenLocked(true);
                       setTurnScreenOn(true);
+                      KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                      if (km != null) {
+                          km.requestDismissKeyguard(this, null);
+                      }
                   }
                   getWindow().addFlags(
                       WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
                       WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
-                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON |
+                      WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
                   );
               }
 
@@ -1850,110 +1857,141 @@ jobs:
               private void buildSwaBhuwanaCallUi() {
                   DisplayMetrics dm = getResources().getDisplayMetrics();
                   int screenW = dm.widthPixels;
-                  int swabuanaSize = (int) (screenW * 0.78f);
-                  int petirSize = (int) (screenW * 0.22f);
+                  int logoSize = (int) (screenW * 0.42f);
 
                   LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
-                  root.setBackgroundColor(Color.parseColor("#050811"));
+                  root.setBackgroundColor(Color.parseColor("#0b141a"));
                   root.setGravity(Gravity.CENTER_HORIZONTAL);
-                  root.setPadding(40, 88, 40, 64);
+                  root.setPadding(48, 84, 48, 56);
 
-                  TextView badge = new TextView(this);
-                  badge.setText("WHATSAPPAU TACTICAL ENCRYPTED CALL");
-                  badge.setTextColor(Color.parseColor("#00FFD5"));
-                  badge.setTextSize(12f);
-                  badge.setTypeface(Typeface.DEFAULT_BOLD);
-                  badge.setGravity(Gravity.CENTER);
-                  root.addView(badge);
+                  // Header Status Panggilan
+                  TextView callTypeBadge = new TextView(this);
+                  callTypeBadge.setText("video".equalsIgnoreCase(callType) ? "PANGGILAN VIDEO MASUK" : "PANGGILAN SUARA MASUK");
+                  callTypeBadge.setTextColor(Color.parseColor("#10b981"));
+                  callTypeBadge.setTextSize(13f);
+                  callTypeBadge.setTypeface(Typeface.DEFAULT_BOLD);
+                  callTypeBadge.setLetterSpacing(0.15f);
+                  callTypeBadge.setGravity(Gravity.CENTER);
+                  root.addView(callTypeBadge);
 
-                  TextView subLabel = new TextView(this);
-                  subLabel.setText("video".equalsIgnoreCase(callType) ? "Panggilan Video Masuk..." : "Panggilan Suara Masuk...");
-                  subLabel.setTextColor(Color.parseColor("#94A3B8"));
-                  subLabel.setTextSize(15f);
-                  subLabel.setGravity(Gravity.CENTER);
-                  subLabel.setPadding(0, 26, 0, 12);
-                  root.addView(subLabel);
-
-                  TextView nameView = new TextView(this);
-                  nameView.setText(callerName);
-                  nameView.setTextColor(Color.WHITE);
-                  nameView.setTextSize(28f);
-                  nameView.setTypeface(Typeface.DEFAULT_BOLD);
-                  nameView.setGravity(Gravity.CENTER);
-                  root.addView(nameView);
+                  // Identifikasi Penelpon (Nama + NRP)
+                  TextView callerNameView = new TextView(this);
+                  callerNameView.setText(callerName);
+                  callerNameView.setTextColor(Color.WHITE);
+                  callerNameView.setTextSize(30f);
+                  callerNameView.setTypeface(Typeface.DEFAULT_BOLD);
+                  callerNameView.setGravity(Gravity.CENTER);
+                  callerNameView.setPadding(0, 18, 0, 6);
+                  root.addView(callerNameView);
 
                   if (!callerNrp.isEmpty()) {
-                      TextView nrpView = new TextView(this);
-                      nrpView.setText("NRP: " + callerNrp);
-                      nrpView.setTextColor(Color.parseColor("#CBD5E1"));
-                      nrpView.setTextSize(15f);
-                      nrpView.setGravity(Gravity.CENTER);
-                      nrpView.setPadding(0, 6, 0, 0);
-                      root.addView(nrpView);
+                      TextView callerNrpView = new TextView(this);
+                      callerNrpView.setText("NRP / ID: " + callerNrp);
+                      callerNrpView.setTextColor(Color.parseColor("#D4AF37"));
+                      callerNrpView.setTextSize(16f);
+                      callerNrpView.setTypeface(Typeface.DEFAULT_BOLD);
+                      callerNrpView.setGravity(Gravity.CENTER);
+                      root.addView(callerNrpView);
                   }
 
-                  LinearLayout centerBox = new LinearLayout(this);
-                  centerBox.setOrientation(LinearLayout.VERTICAL);
-                  centerBox.setGravity(Gravity.CENTER);
+                  // Bagian Tengah Bergaya Gambar 3: Logo Swa Bhuwana Paksa + WhatsappAU + AES-256-GCM
+                  LinearLayout centerBrandBox = new LinearLayout(this);
+                  centerBrandBox.setOrientation(LinearLayout.VERTICAL);
+                  centerBrandBox.setGravity(Gravity.CENTER);
                   LinearLayout.LayoutParams centerParams = new LinearLayout.LayoutParams(
                           LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f);
-                  root.addView(centerBox, centerParams);
+                  root.addView(centerBrandBox, centerParams);
 
                   int swaResId = getResources().getIdentifier("logo_swabuana", "drawable", getPackageName());
+                  if (swaResId == 0) {
+                      swaResId = getResources().getIdentifier("ic_launcher", "mipmap", getPackageName());
+                  }
                   if (swaResId != 0) {
                       ImageView swaImg = new ImageView(this);
                       swaImg.setImageResource(swaResId);
                       swaImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                      LinearLayout.LayoutParams swaParams = new LinearLayout.LayoutParams(swabuanaSize, swabuanaSize);
-                      centerBox.addView(swaImg, swaParams);
+                      LinearLayout.LayoutParams swaParams = new LinearLayout.LayoutParams(logoSize, logoSize);
+                      centerBrandBox.addView(swaImg, swaParams);
                   }
 
-                  LinearLayout openActionBox = new LinearLayout(this);
-                  openActionBox.setOrientation(LinearLayout.VERTICAL);
-                  openActionBox.setGravity(Gravity.CENTER);
-                  openActionBox.setPadding(24, 12, 24, 12);
-                  openActionBox.setOnClickListener(v -> {
-                      openActionBox.setEnabled(false);
+                  TextView brandTitle = new TextView(this);
+                  brandTitle.setText("WhatsappAU");
+                  brandTitle.setTextColor(Color.parseColor("#10b981"));
+                  brandTitle.setTextSize(28f);
+                  brandTitle.setTypeface(Typeface.DEFAULT_BOLD);
+                  brandTitle.setGravity(Gravity.CENTER);
+                  brandTitle.setPadding(0, 20, 0, 8);
+                  centerBrandBox.addView(brandTitle);
+
+                  TextView brandSub = new TextView(this);
+                  brandSub.setText("SWA BHUWANA PAKSA  •  AES-256-GCM");
+                  brandSub.setTextColor(Color.parseColor("#94A3B8"));
+                  brandSub.setTextSize(12f);
+                  brandSub.setTypeface(Typeface.DEFAULT_BOLD);
+                  brandSub.setLetterSpacing(0.12f);
+                  brandSub.setGravity(Gravity.CENTER);
+                  centerBrandBox.addView(brandSub);
+
+                  // Tombol Aksi Jawab & Tolak
+                  LinearLayout btnRow = new LinearLayout(this);
+                  btnRow.setOrientation(LinearLayout.HORIZONTAL);
+                  btnRow.setGravity(Gravity.CENTER);
+                  btnRow.setPadding(0, 16, 0, 28);
+
+                  TextView rejectBtn = createPillButton("TOLAK", "#DC2626");
+                  rejectBtn.setOnClickListener(v -> {
+                      rejectBtn.setEnabled(false);
+                      triggerAction(CallActionReceiver.ACTION_REJECT);
+                  });
+
+                  TextView acceptBtn = createPillButton("JAWAB", "#10B981");
+                  acceptBtn.setOnClickListener(v -> {
+                      acceptBtn.setEnabled(false);
                       triggerAction(CallActionReceiver.ACTION_ACCEPT);
                   });
 
-                  int petirResId = getResources().getIdentifier("logo_petir", "drawable", getPackageName());
-                  if (petirResId != 0) {
-                      ImageView petirImg = new ImageView(this);
-                      petirImg.setImageResource(petirResId);
-                      petirImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                      LinearLayout.LayoutParams petirParams = new LinearLayout.LayoutParams(petirSize, petirSize);
-                      openActionBox.addView(petirImg, petirParams);
-                  }
+                  LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+                  btnParams.setMargins(16, 0, 16, 0);
+                  btnRow.addView(rejectBtn, btnParams);
+                  btnRow.addView(acceptBtn, btnParams);
+                  root.addView(btnRow);
 
-                  TextView openLabel = new TextView(this);
-                  openLabel.setText("OPEN");
-                  openLabel.setTextColor(Color.parseColor("#D4AF37"));
-                  openLabel.setTextSize(20f);
-                  openLabel.setTypeface(Typeface.DEFAULT_BOLD);
-                  openLabel.setLetterSpacing(0.15f);
-                  openLabel.setGravity(Gravity.CENTER);
-                  openLabel.setPadding(0, 6, 0, 0);
-                  openActionBox.addView(openLabel);
+                  // Footer Gambar 3
+                  TextView footerTop = new TextView(this);
+                  footerTop.setText("TNI ANGKATAN UDARA");
+                  footerTop.setTextColor(Color.parseColor("#94A3B8"));
+                  footerTop.setTextSize(13f);
+                  footerTop.setLetterSpacing(0.12f);
+                  footerTop.setGravity(Gravity.CENTER);
+                  root.addView(footerTop);
 
-                  root.addView(openActionBox);
-
-                  TextView rejectText = new TextView(this);
-                  rejectText.setText("TOLAK PANGGILAN");
-                  rejectText.setTextColor(Color.parseColor("#EF4444"));
-                  rejectText.setTextSize(12f);
-                  rejectText.setTypeface(Typeface.DEFAULT_BOLD);
-                  rejectText.setLetterSpacing(0.1f);
-                  rejectText.setGravity(Gravity.CENTER);
-                  rejectText.setPadding(32, 20, 32, 8);
-                  rejectText.setOnClickListener(v -> {
-                      rejectText.setEnabled(false);
-                      triggerAction(CallActionReceiver.ACTION_REJECT);
-                  });
-                  root.addView(rejectText);
+                  TextView footerBottom = new TextView(this);
+                  footerBottom.setText("Secure Peer-to-Peer Communication");
+                  footerBottom.setTextColor(Color.parseColor("#64748B"));
+                  footerBottom.setTextSize(11f);
+                  footerBottom.setGravity(Gravity.CENTER);
+                  footerBottom.setPadding(0, 4, 0, 0);
+                  root.addView(footerBottom);
 
                   setContentView(root);
+              }
+
+              private TextView createPillButton(String label, String hexColor) {
+                  TextView btn = new TextView(this);
+                  btn.setText(label);
+                  btn.setTextColor(Color.WHITE);
+                  btn.setTextSize(16f);
+                  btn.setTypeface(Typeface.DEFAULT_BOLD);
+                  btn.setLetterSpacing(0.1f);
+                  btn.setGravity(Gravity.CENTER);
+                  btn.setPadding(24, 42, 24, 42);
+
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(Color.parseColor(hexColor));
+                  bg.setCornerRadius(999f);
+                  btn.setBackground(bg);
+                  return btn;
               }
 
               private void triggerAction(String action) {
@@ -2010,7 +2048,7 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              private static final String CALL_LOCK_CHANNEL_ID = "whatsappau_call_fullscreen_v27";
+              private static final String CALL_LOCK_CHANNEL_ID = "whatsappau_call_fullscreen_v28";
               private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v26";
               private static Ringtone activeRingtone = null;
               private static long lastHandledCallTime = 0;
@@ -2200,10 +2238,11 @@ jobs:
                       if (manager != null) manager.createNotificationChannel(lockCh);
                   }
 
+                  String callerHeader = safeNrp.isEmpty() ? safeName : (safeName + " (" + safeNrp + ")");
                   NotificationCompat.Builder lockBuilder = new NotificationCompat.Builder(ctx, CALL_LOCK_CHANNEL_ID)
                           .setSmallIcon(android.R.drawable.sym_call_incoming)
-                          .setContentTitle(safeName)
-                          .setContentText("video".equalsIgnoreCase(safeType) ? "Panggilan Video Masuk" : "Panggilan Suara Masuk")
+                          .setContentTitle(callerHeader)
+                          .setContentText("video".equalsIgnoreCase(safeType) ? "Panggilan Video Masuk • Ketuk untuk membuka" : "Panggilan Suara Masuk • Ketuk untuk membuka")
                           .setPriority(NotificationCompat.PRIORITY_MAX)
                           .setCategory(NotificationCompat.CATEGORY_CALL)
                           .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -3053,26 +3092,19 @@ jobs:
           }
           EOF
 
-      - name: 10. Apply App Icon & Swa Bhuwana Paksa / Petir Call Screen Drawables
+      - name: 10. Apply App Icon & Swa Bhuwana Paksa Call Screen Drawable (logo.png)
         run: |
           sudo apt-get update && sudo apt-get install -y imagemagick
           mkdir -p android/app/src/main/res/drawable
 
-          SWA_SRC=$(find . -maxdepth 4 -iname "*swabuana*" ! -path "./android/*" ! -path "./node_modules/*" | head -n 1)
-          if [ -n "$SWA_SRC" ]; then
-            echo "Ditemukan logo Swa Bhuwana Paksa di: $SWA_SRC"
-            convert "$SWA_SRC" -auto-orient -strip -resize "720x720>" PNG32:android/app/src/main/res/drawable/logo_swabuana.png
-          fi
-
-          PETIR_SRC=$(find . -maxdepth 4 -iname "*petir*" ! -path "./android/*" ! -path "./node_modules/*" | head -n 1)
-          if [ -n "$PETIR_SRC" ]; then
-            echo "Ditemukan logo Petir di: $PETIR_SRC"
-            convert "$PETIR_SRC" -auto-orient -strip -resize "280x280>" PNG32:android/app/src/main/res/drawable/logo_petir.png
-          fi
-
           ICON_SRC=$(find . -maxdepth 4 -name "logo.png" ! -path "./android/*" ! -path "./node_modules/*" | head -n 1)
+          if [ -z "$ICON_SRC" ]; then
+            ICON_SRC=$(find . -maxdepth 4 -iname "*swabuana*" ! -path "./android/*" ! -path "./node_modules/*" | head -n 1)
+          fi
+
           if [ -n "$ICON_SRC" ]; then
-            echo "Ditemukan logo.png di: $ICON_SRC"
+            echo "Ditemukan logo Swa Bhuwana Paksa di: $ICON_SRC"
+            convert "$ICON_SRC" -auto-orient -strip -resize "640x640>" PNG32:android/app/src/main/res/drawable/logo_swabuana.png
             rm -rf android/app/src/main/res/mipmap-anydpi-v26
             for density in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
               name="${density%%:*}"
