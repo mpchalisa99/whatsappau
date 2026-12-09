@@ -8,7 +8,7 @@ interface CallScreenProps {
   avatar: string;
   type: 'voice' | 'video';
   direction: 'incoming' | 'outgoing';
-  callStatus: 'calling' | 'ringing' | 'connected';
+  callStatus: 'calling' | 'ringing' | 'connecting' | 'connected';
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
   darkMode: boolean;
@@ -21,21 +21,49 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   rank,
   avatar,
   type,
-  direction,
   callStatus,
   localStream,
   remoteStream,
-  darkMode,
   onEndCall,
 }) => {
   const [durationSeconds, setDurationSeconds] = useState(0);
   const [isMuted, setIsMuted] = useState(false);
   const [isVideoOff, setIsVideoOff] = useState(false);
-  const [isSpeakerOn, setIsSpeakerOn] = useState(true);
+  const [isSpeakerOn, setIsSpeakerOn] = useState(type === 'video');
+  const [audioBlocked, setAudioBlocked] = useState(false);
 
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
+
+  const playRemoteMedia = () => {
+    if (!remoteStream) return;
+    if (type === 'video' && remoteVideoRef.current) {
+      if (remoteVideoRef.current.srcObject !== remoteStream) {
+        remoteVideoRef.current.srcObject = remoteStream;
+      }
+      remoteVideoRef.current.muted = false;
+      remoteVideoRef.current.volume = 1.0;
+      remoteVideoRef.current
+        .play()
+        .then(() => setAudioBlocked(false))
+        .catch(() => setAudioBlocked(true));
+    }
+    if (remoteAudioRef.current) {
+      if (remoteAudioRef.current.srcObject !== remoteStream) {
+        remoteAudioRef.current.srcObject = remoteStream;
+      }
+      // For video calls, remoteVideoRef plays audio so avoid double-playback echo on remoteAudioRef
+      remoteAudioRef.current.muted = type === 'video';
+      remoteAudioRef.current.volume = 1.0;
+      if (type === 'voice') {
+        remoteAudioRef.current
+          .play()
+          .then(() => setAudioBlocked(false))
+          .catch(() => setAudioBlocked(true));
+      }
+    }
+  };
 
   // Attach local stream to preview video
   useEffect(() => {
@@ -44,31 +72,39 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     }
   }, [localStream, type]);
 
-  // Attach remote stream to remote video or audio element
+  // Attach remote stream to remote video/audio elements and listen for newly added tracks
   useEffect(() => {
-    if (remoteStream) {
-      if (type === 'video' && remoteVideoRef.current) {
-        remoteVideoRef.current.srcObject = remoteStream;
-      }
-      if (remoteAudioRef.current) {
-        remoteAudioRef.current.srcObject = remoteStream;
-        remoteAudioRef.current.play().catch((e) => console.log('Audio autoplay:', e));
-      }
-    }
+    if (!remoteStream) return;
+    playRemoteMedia();
+
+    const handleAddTrack = () => {
+      playRemoteMedia();
+    };
+    remoteStream.addEventListener('addtrack', handleAddTrack);
+    return () => {
+      remoteStream.removeEventListener('addtrack', handleAddTrack);
+    };
   }, [remoteStream, type]);
 
-  // Call duration timer
+  // Sync native speaker/earpiece routing when speaker state changes or call connects
   useEffect(() => {
-    let interval: any;
-    if (callStatus === 'connected') {
-      interval = setInterval(() => {
-        setDurationSeconds((s) => s + 1);
-      }, 1000);
+    try {
+      (window as any).AndroidBridge?.setSpeakerphoneOn?.(isSpeakerOn);
+    } catch (e) {}
+  }, [isSpeakerOn, callStatus]);
+
+  // Reset & run call duration timer strictly while media is genuinely connected
+  useEffect(() => {
+    if (callStatus !== 'connected') {
+      setDurationSeconds(0);
+      return;
     }
+    const interval = setInterval(() => {
+      setDurationSeconds((s) => s + 1);
+    }, 1000);
     return () => clearInterval(interval);
   }, [callStatus]);
 
-  // Handle Mute toggle
   const toggleMute = () => {
     if (localStream) {
       const nextMuted = !isMuted;
@@ -79,7 +115,6 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     }
   };
 
-  // Handle Video Off toggle
   const toggleVideo = () => {
     if (localStream) {
       const nextOff = !isVideoOff;
@@ -90,6 +125,14 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     }
   };
 
+  const toggleSpeaker = () => {
+    const next = !isSpeakerOn;
+    setIsSpeakerOn(next);
+    try {
+      (window as any).AndroidBridge?.setSpeakerphoneOn?.(next);
+    } catch (e) {}
+  };
+
   const formatDuration = (totalSecs: number) => {
     const mins = Math.floor(totalSecs / 60);
     const secs = totalSecs % 60;
@@ -98,14 +141,17 @@ export const CallScreen: React.FC<CallScreenProps> = ({
 
   return (
     <div
+      onClick={() => {
+        if (audioBlocked) playRemoteMedia();
+      }}
       style={{
         paddingTop: 'max(env(safe-area-inset-top), 24px)',
         paddingBottom: 'max(env(safe-area-inset-bottom), 24px)',
       }}
       className="fixed inset-0 z-[90] bg-[#0B141A] flex flex-col justify-between text-white px-6 select-none animate-fadeIn"
     >
-      {/* Hidden audio element for remote WebRTC audio */}
-      <audio ref={remoteAudioRef} autoPlay playsInline />
+      {/* Hidden audio element for remote WebRTC voice audio */}
+      <audio ref={remoteAudioRef} data-waau-call-media="true" autoPlay playsInline />
 
       {/* Top Header info */}
       <div className="flex flex-col items-center pt-2 z-20">
@@ -118,8 +164,18 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         <p className="text-sm font-medium text-gray-300 mt-2">
           {callStatus === 'calling' && 'Memanggil...'}
           {callStatus === 'ringing' && 'Berdering...'}
+          {callStatus === 'connecting' && 'Menghubungkan audio P2P...'}
           {callStatus === 'connected' && formatDuration(durationSeconds)}
         </p>
+        {audioBlocked && (
+          <button
+            type="button"
+            onClick={playRemoteMedia}
+            className="mt-2 px-3 py-1 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-300 text-xs font-semibold animate-pulse"
+          >
+            Ketuk untuk mengaktifkan suara panggilan
+          </button>
+        )}
       </div>
 
       {/* Center avatar or real video feed */}
@@ -129,6 +185,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             {remoteStream ? (
               <video
                 ref={remoteVideoRef}
+                data-waau-call-media="true"
                 autoPlay
                 playsInline
                 className="w-full h-full object-cover"
@@ -159,7 +216,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           </div>
         ) : (
           <div className="relative flex flex-col items-center">
-            {callStatus === 'ringing' && (
+            {(callStatus === 'ringing' || callStatus === 'connecting') && (
               <div className="absolute inset-0 -m-6 bg-[#00A884]/20 rounded-full animate-ping" />
             )}
             <img
@@ -167,6 +224,12 @@ export const CallScreen: React.FC<CallScreenProps> = ({
               alt=""
               className="w-36 h-36 rounded-full object-cover border-4 border-[#00A884] relative z-10 shadow-2xl"
             />
+            {callStatus === 'connecting' && (
+              <span className="mt-4 text-xs font-semibold text-amber-300 flex items-center gap-1.5 bg-amber-500/10 px-3 py-1 rounded-full border border-amber-400/20">
+                <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+                Menyambungkan Jalur Suara...
+              </span>
+            )}
             {callStatus === 'connected' && (
               <span className="mt-4 text-xs font-semibold text-[#00A884] flex items-center gap-1.5 bg-[#00A884]/10 px-3 py-1 rounded-full border border-[#00A884]/20">
                 <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
@@ -203,7 +266,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           )}
 
           <button
-            onClick={() => setIsSpeakerOn(!isSpeakerOn)}
+            onClick={toggleSpeaker}
             className={`p-4 rounded-full transition-all shadow-lg ${
               isSpeakerOn ? 'bg-[#00A884] text-white' : 'bg-[#222D34] text-white hover:bg-[#2A3942]'
             }`}

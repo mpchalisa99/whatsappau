@@ -22,7 +22,7 @@ import {
   CallRecord,
   CommunityGroup
 } from './types';
-import { p2pManager } from './utils/p2pManager';
+import { p2pManager, normalizeNrp } from './utils/p2pManager';
 import { soundManager } from './utils/audio';
 import { INITIAL_COMMUNITIES } from './utils/p2p';
 
@@ -96,7 +96,7 @@ export default function App() {
     avatar: string;
     type: 'voice' | 'video';
     direction: 'incoming' | 'outgoing';
-    callStatus: 'calling' | 'ringing' | 'connected';
+    callStatus: 'calling' | 'ringing' | 'connecting' | 'connected';
     localStream: MediaStream | null;
     remoteStream: MediaStream | null;
   } | null>(null);
@@ -105,6 +105,8 @@ export default function App() {
   const contactsRef = useRef(contacts);
   const activeChatIdRef = useRef(activeChatId);
   const currentUserRef = useRef(currentUser);
+  const incomingCallRef = useRef(incomingCall);
+  const activeCallRef = useRef(activeCall);
   const callConnectedAtRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -118,6 +120,14 @@ export default function App() {
   useEffect(() => {
     currentUserRef.current = currentUser;
   }, [currentUser]);
+
+  useEffect(() => {
+    incomingCallRef.current = incomingCall;
+  }, [incomingCall]);
+
+  useEffect(() => {
+    activeCallRef.current = activeCall;
+  }, [activeCall]);
 
   // Persistence
   useEffect(() => {
@@ -150,10 +160,16 @@ export default function App() {
 
     p2pManager.initialize(currentUserId, currentUserRef.current, {
       onMessage: (peerNrp, message) => {
-        setMessagesMap((prev) => ({
-          ...prev,
-          [peerNrp]: [...(prev[peerNrp] || []), message],
-        }));
+        setMessagesMap((prev) => {
+          const existing = prev[peerNrp] || [];
+          if (existing.some((m) => m.id === message.id)) {
+            return prev;
+          }
+          return {
+            ...prev,
+            [peerNrp]: [...existing, message],
+          };
+        });
 
         const isViewing = activeChatIdRef.current === peerNrp;
         const previewText =
@@ -328,21 +344,19 @@ export default function App() {
         );
       },
       onCallSignal: (peerNrp, action) => {
+        const cleanPeer = normalizeNrp(peerNrp);
         if (action === 'RINGING') {
           setActiveCall((prev) => {
-            if (prev && prev.peerNrp === peerNrp && prev.callStatus === 'calling') {
+            if (prev && normalizeNrp(prev.peerNrp) === cleanPeer && prev.callStatus === 'calling') {
               return { ...prev, callStatus: 'ringing' };
             }
             return prev;
           });
         } else if (action === 'ANSWERED') {
           soundManager.stopAllRingtones();
-          if (!callConnectedAtRef.current) {
-            callConnectedAtRef.current = Date.now();
-          }
           setActiveCall((prev) => {
-            if (prev && prev.peerNrp === peerNrp) {
-              return { ...prev, callStatus: 'connected' };
+            if (prev && normalizeNrp(prev.peerNrp) === cleanPeer && prev.callStatus !== 'connected') {
+              return { ...prev, callStatus: 'connecting' };
             }
             return prev;
           });
@@ -353,63 +367,70 @@ export default function App() {
           } catch (e) {}
           p2pManager.cleanupCallTracks();
 
-          // If incoming call was still ringing (caller cancelled before answer), log as missed
-          setIncomingCall((prev) => {
-            if (prev && prev.callerNrp === peerNrp) {
-              const missedRecord: CallRecord = {
-                id: 'call-' + Date.now(),
-                peerId: prev.callerNrp,
-                name: prev.callerName,
-                rank: prev.callerRank,
-                avatar: prev.callerAvatar,
-                type: prev.isVideo ? 'video' : 'voice',
-                direction: 'missed',
-                status: 'missed',
-                timestamp: Date.now(),
-                durationSec: 0,
-              };
-              setCalls((old) => [missedRecord, ...old]);
-              return null;
-            }
-            return prev;
-          });
+          const curIncoming = incomingCallRef.current;
+          if (curIncoming && normalizeNrp(curIncoming.callerNrp) === cleanPeer) {
+            const missedRecord: CallRecord = {
+              id: 'call-' + Date.now(),
+              peerId: curIncoming.callerNrp,
+              name: curIncoming.callerName,
+              rank: curIncoming.callerRank,
+              avatar: curIncoming.callerAvatar,
+              type: curIncoming.isVideo ? 'video' : 'voice',
+              direction: 'missed',
+              status: 'missed',
+              timestamp: Date.now(),
+              durationSec: 0,
+            };
+            setCalls((old) => [missedRecord, ...old]);
+            setIncomingCall(null);
+          }
 
-          setActiveCall((prev) => {
-            if (prev && prev.peerNrp === peerNrp) {
-              const durationSec = callConnectedAtRef.current
-                ? Math.max(1, Math.floor((Date.now() - callConnectedAtRef.current) / 1000))
-                : 0;
-              callConnectedAtRef.current = null;
-              const record: CallRecord = {
-                id: 'call-' + Date.now(),
-                peerId: prev.peerNrp,
-                name: prev.peerName,
-                rank: prev.rank,
-                avatar: prev.avatar,
-                type: prev.type,
-                direction: prev.direction,
-                status: durationSec > 0 ? 'answered' : prev.direction === 'incoming' ? 'missed' : 'answered',
-                timestamp: Date.now(),
-                durationSec,
-                duration: durationSec > 0 ? formatDurationMMSS(durationSec) : undefined,
-              };
-              setCalls((old) => [record, ...old]);
-              return null;
-            }
-            return prev;
-          });
+          const curActive = activeCallRef.current;
+          if (curActive && normalizeNrp(curActive.peerNrp) === cleanPeer) {
+            const durationSec = callConnectedAtRef.current
+              ? Math.max(1, Math.floor((Date.now() - callConnectedAtRef.current) / 1000))
+              : 0;
+            callConnectedAtRef.current = null;
+            const record: CallRecord = {
+              id: 'call-' + Date.now(),
+              peerId: curActive.peerNrp,
+              name: curActive.peerName,
+              rank: curActive.rank,
+              avatar: curActive.avatar,
+              type: curActive.type,
+              direction: curActive.direction,
+              status: durationSec > 0 ? 'answered' : curActive.direction === 'incoming' ? 'missed' : 'answered',
+              timestamp: Date.now(),
+              durationSec,
+              duration: durationSec > 0 ? formatDurationMMSS(durationSec) : undefined,
+            };
+            setCalls((old) => [record, ...old]);
+            setActiveCall(null);
+          }
         }
       },
       onRemoteStream: (remoteStream) => {
-        soundManager.stopAllRingtones();
-        if (!callConnectedAtRef.current) {
-          callConnectedAtRef.current = Date.now();
-        }
         setActiveCall((prev) => {
           if (prev) {
             return {
               ...prev,
               remoteStream,
+              callStatus: prev.callStatus === 'connected' ? 'connected' : 'connecting',
+            };
+          }
+          return prev;
+        });
+      },
+      onCallMediaConnected: (peerNrp) => {
+        const cleanPeer = normalizeNrp(peerNrp);
+        soundManager.stopAllRingtones();
+        if (!callConnectedAtRef.current) {
+          callConnectedAtRef.current = Date.now();
+        }
+        setActiveCall((prev) => {
+          if (prev && normalizeNrp(prev.peerNrp) === cleanPeer) {
+            return {
+              ...prev,
               callStatus: 'connected',
             };
           }
@@ -575,9 +596,9 @@ export default function App() {
         video: incomingCall.isVideo,
       });
 
-      callConnectedAtRef.current = Date.now();
+      callConnectedAtRef.current = null;
       p2pManager.answerIncomingCall(stream);
-      p2pManager.sendCallSignal(incomingCall.callerNrp, 'ANSWERED');
+      void p2pManager.sendCallSignal(incomingCall.callerNrp, 'ANSWERED');
       try {
         (window as any).AndroidBridge?.onCallConnectionReady?.(
           incomingCall.callerName,
@@ -593,7 +614,7 @@ export default function App() {
         avatar: incomingCall.callerAvatar,
         type: incomingCall.isVideo ? 'video' : 'voice',
         direction: 'incoming',
-        callStatus: 'connected',
+        callStatus: 'connecting',
         localStream: stream,
         remoteStream: null,
       });
@@ -638,6 +659,9 @@ export default function App() {
   const handleEndActiveCall = () => {
     if (!activeCall) return;
     soundManager.stopAllRingtones();
+    try {
+      (window as any).AndroidBridge?.dismissCallNotification?.();
+    } catch (e) {}
     p2pManager.hangup(activeCall.peerNrp);
 
     const durationSec = callConnectedAtRef.current

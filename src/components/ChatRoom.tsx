@@ -9,6 +9,7 @@ import {
   Mic,
   Send,
   Lock,
+  Check,
   CheckCheck,
   FileText,
   Camera as CameraIcon,
@@ -615,9 +616,13 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   <span>{new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
                   {isMe && (
                     <span>
-                      <CheckCheck
-                        className={`w-3.5 h-3.5 ${msg.status === 'read' ? 'text-[#53BDEB]' : 'text-gray-400'}`}
-                      />
+                      {msg.status === 'sent' ? (
+                        <Check className="w-3.5 h-3.5 text-gray-400" />
+                      ) : (
+                        <CheckCheck
+                          className={`w-3.5 h-3.5 ${msg.status === 'read' ? 'text-[#53BDEB]' : 'text-gray-400'}`}
+                        />
+                      )}
                     </span>
                   )}
                 </div>

@@ -30,6 +30,15 @@ export function formatPeerId(nrp: string): string {
 interface OutboxItem {
   peerNrp: string;
   packet: any;
+  createdAt: number;
+  attempts: number;
+}
+
+interface PendingAckItem {
+  peerNrp: string;
+  packet: any;
+  sentAt: number;
+  attempts: number;
 }
 
 export class P2PManager {
@@ -39,15 +48,27 @@ export class P2PManager {
   private myNrp: string = '';
   private myProfile: UserProfile | null = null;
   private connections: Map<string, DataConnection> = new Map();
+  private connCreatedAt: WeakMap<DataConnection, number> = new WeakMap();
   private processedMsgIds: Set<string> = new Set();
   private outboxQueue: OutboxItem[] = [];
+  private pendingAckMap: Map<string, PendingAckItem> = new Map();
+  private outboxRetryInterval: any = null;
 
   public activeCall: MediaConnection | null = null;
   public localStream: MediaStream | null = null;
+  private remoteStream: MediaStream | null = null;
   private pendingAnswerStream: MediaStream | null = null;
   private cachedFcmToken: string = '';
   private isCallConnected: boolean = false;
+  private isMediaActuallyConnected: boolean = false;
+  private hasPeerSignaledCall: boolean = false;
+  private isEndingCall: boolean = false;
+  private activeCallPeerNrp: string = '';
+  private callAnsweredAt: number = 0;
+  private iceRestartTried: boolean = false;
   private callRetryTimers: any[] = [];
+  private callMonitorInterval: any = null;
+  private iceDisconnectedTimer: any = null;
 
   // Background KeepAlive (AudioContext micro-oscillator + Web Lock)
   private bgAudioCtx: AudioContext | null = null;
@@ -64,6 +85,7 @@ export class P2PManager {
   private onFcmIncomingWakeCallback?: (callerNrp: string, callerName: string, isVideo: boolean) => void;
   private onCallSignalCallback?: (peerNrp: string, action: CallAction) => void;
   private onRemoteStreamCallback?: (remoteStream: MediaStream) => void;
+  private onCallMediaConnectedCallback?: (peerNrp: string) => void;
 
   private retryTimer: any = null;
   private connectGuardTimer: any = null;
@@ -79,7 +101,11 @@ export class P2PManager {
 
       window.addEventListener('online', () => {
         console.log('Network online detected -> ensuring PeerJS connection');
-        this.destroyAndScheduleReconnect(400);
+        if (!this.activeCall) {
+          this.destroyAndScheduleReconnect(400);
+        } else {
+          this.ensureConnected();
+        }
       });
 
       window.addEventListener('offline', () => {
@@ -100,6 +126,7 @@ export class P2PManager {
             this.bgAudioCtx.resume().catch(() => {});
           }
           this.ensureConnected();
+          this.flushOutboxQueue();
         }
       });
 
@@ -118,6 +145,7 @@ export class P2PManager {
           this.bgAudioCtx.resume().catch(() => {});
         }
         this.ensureConnected();
+        this.flushOutboxQueue();
       });
 
       window.addEventListener('native-fcm-token', (e: any) => {
@@ -255,6 +283,17 @@ export class P2PManager {
     this.callRetryTimers = [];
   }
 
+  private clearCallMonitor() {
+    if (this.callMonitorInterval) {
+      clearInterval(this.callMonitorInterval);
+      this.callMonitorInterval = null;
+    }
+    if (this.iceDisconnectedTimer) {
+      clearTimeout(this.iceDisconnectedTimer);
+      this.iceDisconnectedTimer = null;
+    }
+  }
+
   private clearReconnectTimers() {
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
@@ -266,12 +305,70 @@ export class P2PManager {
     }
   }
 
+  private clearAllDataConnections() {
+    this.connections.forEach((conn) => {
+      try {
+        conn.removeAllListeners?.();
+        conn.close();
+      } catch (e) {}
+    });
+    this.connections.clear();
+  }
+
+  private isDataConnHealthy(conn?: DataConnection | null): conn is DataConnection {
+    if (!conn || !conn.open) return false;
+    const dc: RTCDataChannel | undefined = (conn as any).dataChannel;
+    if (dc && dc.readyState !== 'open') return false;
+    const pc: RTCPeerConnection | undefined = (conn as any).peerConnection;
+    if (pc) {
+      if (
+        pc.connectionState === 'closed' ||
+        pc.connectionState === 'failed' ||
+        pc.iceConnectionState === 'closed' ||
+        pc.iceConnectionState === 'failed'
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private isDataConnConnecting(conn?: DataConnection | null): boolean {
+    if (!conn || conn.open) return false;
+    const createdAt = this.connCreatedAt.get(conn) || 0;
+    if (Date.now() - createdAt > 6500) return false;
+    const pc: RTCPeerConnection | undefined = (conn as any).peerConnection;
+    if (
+      pc &&
+      (pc.connectionState === 'closed' ||
+        pc.connectionState === 'failed' ||
+        pc.iceConnectionState === 'closed' ||
+        pc.iceConnectionState === 'failed')
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private evictDataConn(peerNrp: string, targetConn?: DataConnection) {
+    const existing = this.connections.get(peerNrp);
+    if (!existing) return;
+    if (targetConn && existing !== targetConn) return;
+    this.connections.delete(peerNrp);
+    try {
+      existing.removeAllListeners?.();
+      existing.close();
+    } catch (e) {}
+  }
+
   private destroyAndScheduleReconnect(delayMs: number = RECONNECT_DELAY_MS) {
     if (!this.myNrp) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       this.onConnectionStatusCallback?.('disconnected');
       return;
     }
+
+    this.clearAllDataConnections();
 
     if (this.peerRef.current) {
       try {
@@ -311,8 +408,15 @@ export class P2PManager {
         peer.socket.send({ type: 'HEARTBEAT' });
       } catch (e) {
         console.warn('Active socket HEARTBEAT failed -> recreating Peer in 1.5s', e);
-        this.destroyAndScheduleReconnect(RECONNECT_DELAY_MS);
+        if (!this.activeCall) {
+          this.destroyAndScheduleReconnect(RECONNECT_DELAY_MS);
+        }
       }
+    } else if (peer && !peer.destroyed && this.activeCall) {
+      // Preserve live WebRTC call if only signaling websocket paused; try soft reconnect first
+      try {
+        peer.reconnect();
+      } catch (e) {}
     } else {
       console.warn(
         `PeerJS socket inactive (readyState=${readyState}, disconnected=${peer?.disconnected}) -> recreating Peer in 1.5s`
@@ -335,6 +439,13 @@ export class P2PManager {
     const readyState = peer?.socket?._socket?.readyState;
     if (peer && !peer.destroyed && !peer.disconnected && peer.open && readyState === 1) {
       this.onConnectionStatusCallback?.('connected');
+      return;
+    }
+
+    if (peer && !peer.destroyed && this.activeCall) {
+      try {
+        peer.reconnect();
+      } catch (e) {}
       return;
     }
 
@@ -413,6 +524,7 @@ export class P2PManager {
       onFcmIncomingWake?: (callerNrp: string, callerName: string, isVideo: boolean) => void;
       onCallSignal: (peerNrp: string, action: CallAction) => void;
       onRemoteStream: (remoteStream: MediaStream) => void;
+      onCallMediaConnected?: (peerNrp: string) => void;
     }
   ) {
     this.myNrp = normalizeNrp(nrp);
@@ -425,6 +537,7 @@ export class P2PManager {
     this.onFcmIncomingWakeCallback = callbacks.onFcmIncomingWake;
     this.onCallSignalCallback = callbacks.onCallSignal;
     this.onRemoteStreamCallback = callbacks.onRemoteStream;
+    this.onCallMediaConnectedCallback = callbacks.onCallMediaConnected;
 
     this.connectPeer();
     void this.registerFcmToken();
@@ -442,7 +555,7 @@ export class P2PManager {
   public updateLocalProfile(profile: UserProfile) {
     this.myProfile = profile;
     this.connections.forEach((conn) => {
-      if (conn.open) {
+      if (this.isDataConnHealthy(conn)) {
         try {
           conn.send({
             type: 'WAU_PROFILE_SYNC',
@@ -457,6 +570,48 @@ export class P2PManager {
     });
   }
 
+  private ensureOutboxRetryLoop() {
+    if (this.outboxRetryInterval) return;
+    if (this.outboxQueue.length === 0 && this.pendingAckMap.size === 0) return;
+
+    this.outboxRetryInterval = setInterval(() => {
+      const now = Date.now();
+
+      // Drop expired HANGUP signals (> 8s) so old hangup never leaks into future calls
+      this.outboxQueue = this.outboxQueue.filter((item) => {
+        if (item.packet?.type === 'CALL_SIGNAL' && item.packet?.action === 'HANGUP') {
+          return now - item.createdAt < 8000;
+        }
+        return item.attempts < 25;
+      });
+
+      // Re-queue sent chat messages whose WAU_ACK hasn't arrived within 4s
+      this.pendingAckMap.forEach((pending, msgId) => {
+        if (now - pending.sentAt >= 4000) {
+          this.pendingAckMap.delete(msgId);
+          if (pending.attempts < 15) {
+            console.warn(`No WAU_ACK for ${msgId} after 4s (attempt ${pending.attempts}) -> resetting DataConn & retrying`);
+            this.evictDataConn(pending.peerNrp);
+            this.outboxQueue.push({
+              peerNrp: pending.peerNrp,
+              packet: pending.packet,
+              createdAt: now,
+              attempts: pending.attempts,
+            });
+          }
+        }
+      });
+
+      if (this.outboxQueue.length === 0 && this.pendingAckMap.size === 0) {
+        clearInterval(this.outboxRetryInterval);
+        this.outboxRetryInterval = null;
+        return;
+      }
+
+      this.flushOutboxQueue();
+    }, 3000);
+  }
+
   private connectPeer() {
     if (!this.myNrp) return;
     if (this.isConnectingRef.current) {
@@ -468,6 +623,7 @@ export class P2PManager {
     }
 
     this.clearReconnectTimers();
+    this.clearAllDataConnections();
 
     // Always destroy old Peer instance cleanly before creating a new one
     if (this.peerRef.current) {
@@ -539,37 +695,39 @@ export class P2PManager {
       }
 
       if (this.peerRef.current !== peer) return;
+
+      // Replace any previous stale unanswered call cleanly without triggering HANGUP
+      if (this.activeCall && this.activeCall !== incomingCall) {
+        const prev = this.activeCall;
+        this.activeCall = null;
+        try {
+          prev.removeAllListeners?.();
+          prev.close();
+        } catch (e) {}
+      }
+
       this.activeCall = incomingCall;
+      this.activeCallPeerNrp = callerNrp;
+      this.remoteStream = null;
+      this.isCallConnected = false;
+      this.isMediaActuallyConnected = false;
+      this.hasPeerSignaledCall = true;
+      this.isEndingCall = false;
+      this.iceRestartTried = false;
+      this.clearPendingHangupSignals(callerNrp);
 
-      incomingCall.on('stream', (remoteStream) => {
-        if (this.activeCall !== incomingCall) return;
-        console.log('Received remote stream from incoming caller');
-        this.isCallConnected = true;
-        this.clearCallRetryTimers();
-        soundManager.stopAllRingtones();
-        if (this.onRemoteStreamCallback) {
-          this.onRemoteStreamCallback(remoteStream);
-        }
-      });
-
-      incomingCall.on('close', () => {
-        if (this.activeCall !== incomingCall) return;
-        soundManager.stopAllRingtones();
-        this.cleanupCallTracks();
-        if (this.onCallSignalCallback) {
-          this.onCallSignalCallback(callerNrp, 'HANGUP');
-        }
-      });
+      this.bindMediaCallEvents(incomingCall, callerNrp);
 
       if (this.pendingAnswerStream) {
         const streamToAnswer = this.pendingAnswerStream;
         this.pendingAnswerStream = null;
-        this.isCallConnected = true;
+        this.callAnsweredAt = Date.now();
         soundManager.stopAllRingtones();
         try {
           (window as any).AndroidBridge?.stopRingtone?.();
         } catch (e) {}
         incomingCall.answer(streamToAnswer);
+        this.attachMediaConnectionMonitor(incomingCall, callerNrp);
         void this.sendCallSignal(callerNrp, 'ANSWERED');
         return;
       }
@@ -581,8 +739,15 @@ export class P2PManager {
 
     peer.on('disconnected', () => {
       if (this.peerRef.current !== peer) return;
-      console.warn('PeerJS disconnected -> destroying & recreating instance in 1.5s');
       this.isConnectingRef.current = false;
+      if (this.activeCall && !peer.destroyed) {
+        console.warn('PeerJS signaling disconnected during active call -> attempting soft reconnect()');
+        try {
+          peer.reconnect();
+        } catch (e) {}
+        return;
+      }
+      console.warn('PeerJS disconnected -> destroying & recreating instance in 1.5s');
       this.destroyAndScheduleReconnect(RECONNECT_DELAY_MS);
     });
 
@@ -595,6 +760,11 @@ export class P2PManager {
       if (this.peerRef.current !== peer) return;
       console.error('PeerJS error:', err.type, err);
       this.isConnectingRef.current = false;
+
+      if (err.type === 'peer-unavailable') {
+        // Target peer ID may still be booting from FCM wake or momentarily offline; retry timers handle calls
+        return;
+      }
 
       if (
         err.type === 'unavailable-id' ||
@@ -609,6 +779,246 @@ export class P2PManager {
     });
   }
 
+  private clearPendingHangupSignals(peerNrp: string) {
+    this.outboxQueue = this.outboxQueue.filter(
+      (item) =>
+        !(
+          item.peerNrp === peerNrp &&
+          item.packet?.type === 'CALL_SIGNAL' &&
+          item.packet?.action === 'HANGUP'
+        )
+    );
+  }
+
+  private handleRemoteCallTerminated(peerNrp: string) {
+    if (this.isEndingCall) return;
+    this.isEndingCall = true;
+    console.log('Call terminated by remote / WebRTC disconnect for NRP:', peerNrp);
+    soundManager.stopAllRingtones();
+    this.cleanupCallTracks();
+    this.onCallSignalCallback?.(peerNrp, 'HANGUP');
+  }
+
+  private async checkMediaConnected(call: MediaConnection, peerNrp: string) {
+    if (this.activeCall !== call || this.isMediaActuallyConnected || !this.remoteStream) {
+      return;
+    }
+
+    const pc: RTCPeerConnection | undefined = (call as any).peerConnection;
+    if (!pc) {
+      this.isCallConnected = true;
+      this.isMediaActuallyConnected = true;
+      this.clearCallRetryTimers();
+      soundManager.stopAllRingtones();
+      this.onCallMediaConnectedCallback?.(peerNrp);
+      return;
+    }
+
+    const iceOk =
+      pc.iceConnectionState === 'connected' ||
+      pc.iceConnectionState === 'completed' ||
+      pc.connectionState === 'connected';
+
+    let hasInboundBytes = false;
+    if (!iceOk && typeof pc.getStats === 'function') {
+      try {
+        const stats = await pc.getStats();
+        stats.forEach((report: any) => {
+          if (
+            report.type === 'inbound-rtp' &&
+            (report.kind === 'audio' || report.kind === 'video') &&
+            report.bytesReceived > 0
+          ) {
+            hasInboundBytes = true;
+          }
+          if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+            hasInboundBytes = true;
+          }
+        });
+      } catch (e) {}
+    }
+
+    if (this.activeCall !== call || this.isMediaActuallyConnected || !this.remoteStream) {
+      return;
+    }
+
+    if (iceOk || hasInboundBytes) {
+      this.isCallConnected = true;
+      this.isMediaActuallyConnected = true;
+      this.clearCallRetryTimers();
+      soundManager.stopAllRingtones();
+      console.log('WebRTC call media genuinely connected for NRP:', peerNrp, {
+        ice: pc.iceConnectionState,
+        conn: pc.connectionState,
+        hasInboundBytes,
+      });
+      this.onCallMediaConnectedCallback?.(peerNrp);
+    }
+  }
+
+  private attachMediaConnectionMonitor(call: MediaConnection, peerNrp: string) {
+    const bindPcListeners = () => {
+      const pc: RTCPeerConnection | undefined = (call as any).peerConnection;
+      if (!pc || (pc as any).__waauPcBound) return pc;
+      (pc as any).__waauPcBound = true;
+
+      const evaluatePcState = () => {
+        if (this.activeCall !== call) return;
+        const ice = pc.iceConnectionState;
+        const conn = pc.connectionState;
+        const sig = pc.signalingState;
+
+        if (ice === 'checking') {
+          this.hasPeerSignaledCall = true;
+        }
+
+        if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
+          this.hasPeerSignaledCall = true;
+          if (this.iceDisconnectedTimer) {
+            clearTimeout(this.iceDisconnectedTimer);
+            this.iceDisconnectedTimer = null;
+          }
+          void this.checkMediaConnected(call, peerNrp);
+          return;
+        }
+
+        if (
+          sig === 'closed' ||
+          ice === 'closed' ||
+          ice === 'failed' ||
+          conn === 'closed' ||
+          conn === 'failed'
+        ) {
+          if (!this.isMediaActuallyConnected && this.callRetryTimers.length > 0 && !this.hasPeerSignaledCall) {
+            return;
+          }
+          this.handleRemoteCallTerminated(peerNrp);
+          return;
+        }
+
+        if (ice === 'disconnected' || conn === 'disconnected') {
+          if (this.isMediaActuallyConnected || this.hasPeerSignaledCall) {
+            if (!this.iceDisconnectedTimer) {
+              this.iceDisconnectedTimer = setTimeout(() => {
+                this.iceDisconnectedTimer = null;
+                if (this.activeCall !== call) return;
+                const curIce = pc.iceConnectionState;
+                const curConn = pc.connectionState;
+                if (
+                  curIce === 'disconnected' ||
+                  curIce === 'failed' ||
+                  curIce === 'closed' ||
+                  curConn === 'disconnected' ||
+                  curConn === 'failed' ||
+                  curConn === 'closed'
+                ) {
+                  this.handleRemoteCallTerminated(peerNrp);
+                }
+              }, 2500);
+            }
+          }
+        }
+      };
+
+      pc.addEventListener('iceconnectionstatechange', evaluatePcState);
+      pc.addEventListener('connectionstatechange', evaluatePcState);
+      pc.addEventListener('signalingstatechange', evaluatePcState);
+      evaluatePcState();
+      return pc;
+    };
+
+    bindPcListeners();
+
+    if (this.callMonitorInterval) {
+      clearInterval(this.callMonitorInterval);
+    }
+    this.callMonitorInterval = setInterval(() => {
+      if (this.activeCall !== call) {
+        this.clearCallMonitor();
+        return;
+      }
+      const pc = bindPcListeners();
+      if (!pc) return;
+
+      if (
+        pc.signalingState === 'closed' ||
+        pc.iceConnectionState === 'closed' ||
+        pc.connectionState === 'closed'
+      ) {
+        this.handleRemoteCallTerminated(peerNrp);
+        return;
+      }
+
+      if (this.remoteStream && !this.isMediaActuallyConnected) {
+        void this.checkMediaConnected(call, peerNrp);
+      }
+
+      // If call was answered but ICE hasn't connected after 10s, try one ICE restart
+      if (
+        !this.isMediaActuallyConnected &&
+        this.callAnsweredAt > 0 &&
+        !this.iceRestartTried &&
+        Date.now() - this.callAnsweredAt > 10000
+      ) {
+        this.iceRestartTried = true;
+        try {
+          if (typeof (pc as any).restartIce === 'function') {
+            console.warn('WebRTC ICE stalled > 10s -> triggering restartIce()');
+            (pc as any).restartIce();
+          }
+        } catch (e) {}
+      }
+    }, 450);
+  }
+
+  private bindMediaCallEvents(call: MediaConnection, peerNrp: string) {
+    this.attachMediaConnectionMonitor(call, peerNrp);
+
+    call.on('stream', (remoteStream) => {
+      if (this.activeCall !== call) return;
+      console.log('Received remote stream for call with NRP:', peerNrp);
+      this.remoteStream = remoteStream;
+      this.hasPeerSignaledCall = true;
+      this.clearCallRetryTimers();
+
+      // Detect remote hangup if all remote tracks end
+      remoteStream.getTracks().forEach((track) => {
+        track.addEventListener('ended', () => {
+          if (this.activeCall !== call) return;
+          const allEnded = remoteStream.getTracks().every((t) => t.readyState === 'ended');
+          if (allEnded && this.isMediaActuallyConnected) {
+            setTimeout(() => {
+              if (this.activeCall === call) {
+                this.handleRemoteCallTerminated(peerNrp);
+              }
+            }, 600);
+          }
+        });
+      });
+
+      this.onRemoteStreamCallback?.(remoteStream);
+      void this.checkMediaConnected(call, peerNrp);
+    });
+
+    call.on('close', () => {
+      if (this.activeCall !== call) return;
+      if (!this.isMediaActuallyConnected && !this.hasPeerSignaledCall && this.callRetryTimers.length > 0) {
+        this.activeCall = null;
+        return;
+      }
+      this.handleRemoteCallTerminated(peerNrp);
+    });
+
+    call.on('error', (err) => {
+      console.warn('MediaConnection error:', err);
+      if (this.activeCall !== call) return;
+      if (!this.isMediaActuallyConnected && this.callRetryTimers.length > 0) {
+        return;
+      }
+      this.handleRemoteCallTerminated(peerNrp);
+    });
+  }
+
   public flushOutboxQueue() {
     if (!this.peerRef.current || !this.peerRef.current.open || this.outboxQueue.length === 0) {
       return;
@@ -616,47 +1026,119 @@ export class P2PManager {
 
     const pending = [...this.outboxQueue];
     this.outboxQueue = [];
+    const connectAttemptedForPeer = new Set<string>();
 
-    pending.forEach(async (item) => {
+    for (const item of pending) {
       try {
         let conn = this.connections.get(item.peerNrp);
-        if (!conn && this.myProfile) {
-          conn = await this.connectToPeer(item.peerNrp, this.myProfile);
-        }
-        if (conn && conn.open) {
+        if (this.isDataConnHealthy(conn)) {
           conn.send(item.packet);
-          this.onMessageStatusCallback?.(item.peerNrp, item.packet.msgId, 'delivered');
-        } else {
-          this.outboxQueue.push(item);
+          if (item.packet?.type === 'WAU_CHAT') {
+            this.pendingAckMap.set(item.packet.msgId, {
+              peerNrp: item.peerNrp,
+              packet: item.packet,
+              sentAt: Date.now(),
+              attempts: item.attempts + 1,
+            });
+          }
+          continue;
+        }
+
+        if (conn && !this.isDataConnConnecting(conn)) {
+          this.evictDataConn(item.peerNrp, conn);
+          conn = undefined;
+        }
+
+        this.outboxQueue.push({ ...item, attempts: item.attempts + 1 });
+
+        if (!conn && this.myProfile && !connectAttemptedForPeer.has(item.peerNrp)) {
+          connectAttemptedForPeer.add(item.peerNrp);
+          void this.connectToPeer(item.peerNrp, this.myProfile);
         }
       } catch (e) {
-        this.outboxQueue.push(item);
+        this.evictDataConn(item.peerNrp);
+        this.outboxQueue.push({ ...item, attempts: item.attempts + 1 });
       }
-    });
+    }
+
+    if (this.outboxQueue.length > 0 || this.pendingAckMap.size > 0) {
+      this.ensureOutboxRetryLoop();
+    }
   }
 
   private flushOutboxForPeer(peerNrp: string, conn: DataConnection) {
-    if (!conn.open || this.outboxQueue.length === 0) return;
-    const remaining: OutboxItem[] = [];
-    for (const item of this.outboxQueue) {
-      if (item.peerNrp === peerNrp) {
-        try {
-          conn.send(item.packet);
-          this.onMessageStatusCallback?.(peerNrp, item.packet.msgId, 'delivered');
-        } catch (e) {
+    if (!this.isDataConnHealthy(conn)) return;
+
+    // 1. Flush queued outbox packets for this peer
+    if (this.outboxQueue.length > 0) {
+      const remaining: OutboxItem[] = [];
+      for (const item of this.outboxQueue) {
+        if (item.peerNrp === peerNrp) {
+          try {
+            conn.send(item.packet);
+            if (item.packet?.type === 'WAU_CHAT') {
+              this.pendingAckMap.set(item.packet.msgId, {
+                peerNrp,
+                packet: item.packet,
+                sentAt: Date.now(),
+                attempts: item.attempts + 1,
+              });
+            }
+          } catch (e) {
+            remaining.push(item);
+          }
+        } else {
           remaining.push(item);
         }
-      } else {
-        remaining.push(item);
       }
+      this.outboxQueue = remaining;
     }
-    this.outboxQueue = remaining;
+
+    // 2. Also resend any unacknowledged chat packets (> 2s old) on the fresh open connection
+    const now = Date.now();
+    this.pendingAckMap.forEach((pending) => {
+      if (pending.peerNrp === peerNrp && now - pending.sentAt >= 2000 && pending.attempts < 15) {
+        try {
+          conn.send(pending.packet);
+          pending.sentAt = now;
+          pending.attempts += 1;
+        } catch (e) {}
+      }
+    });
+
+    if (this.outboxQueue.length > 0 || this.pendingAckMap.size > 0) {
+      this.ensureOutboxRetryLoop();
+    }
+  }
+
+  private sendChatAck(peerNrp: string, msgId: string, conn?: DataConnection) {
+    if (!msgId) return;
+    const ackPacket = {
+      type: 'WAU_ACK',
+      msgId,
+      fromNrp: this.myNrp,
+    };
+    try {
+      if (this.isDataConnHealthy(conn)) {
+        conn.send(ackPacket);
+        return;
+      }
+      const mapped = this.connections.get(peerNrp);
+      if (this.isDataConnHealthy(mapped)) {
+        mapped.send(ackPacket);
+      }
+    } catch (e) {}
   }
 
   private handleIncomingPacket = async (conn: DataConnection, data: any) => {
     try {
       const peerPeerId = conn.peer;
       const peerNrp = normalizeNrp(data?.fromNrp || data?.nrp || peerPeerId);
+
+      // Keep working incoming DataConnection registered if mapped conn is stale/missing
+      if (peerNrp && !this.isDataConnHealthy(this.connections.get(peerNrp)) && this.isDataConnHealthy(conn)) {
+        this.connections.set(peerNrp, conn);
+      }
 
       if (data && data.type === 'WAU_PROFILE_SYNC') {
         if (this.onContactDiscoveredCallback && peerNrp) {
@@ -675,14 +1157,17 @@ export class P2PManager {
         return;
       }
 
-      if (data && data.type === 'WAU_CHAT') {
-        if (this.processedMsgIds.has(data.msgId)) return;
-        this.processedMsgIds.add(data.msgId);
-        if (this.processedMsgIds.size > 500) {
-          const first = this.processedMsgIds.values().next().value;
-          if (first) this.processedMsgIds.delete(first);
+      if (data && data.type === 'WAU_ACK') {
+        const msgId = data.msgId;
+        if (msgId) {
+          this.pendingAckMap.delete(msgId);
+          this.outboxQueue = this.outboxQueue.filter((it) => it.packet?.msgId !== msgId);
+          this.onMessageStatusCallback?.(peerNrp, msgId, 'delivered');
         }
+        return;
+      }
 
+      if (data && data.type === 'WAU_CHAT') {
         const aesKey = await derivePairAesKey(this.myNrp, peerNrp);
         let decryptedText = '';
         let success = false;
@@ -696,6 +1181,18 @@ export class P2PManager {
 
         if (!success) {
           return;
+        }
+
+        // Always confirm delivery back to sender (even on retries when prior ACK dropped)
+        this.sendChatAck(peerNrp, data.msgId, conn);
+
+        if (this.processedMsgIds.has(data.msgId)) {
+          return;
+        }
+        this.processedMsgIds.add(data.msgId);
+        if (this.processedMsgIds.size > 500) {
+          const first = this.processedMsgIds.values().next().value;
+          if (first) this.processedMsgIds.delete(first);
         }
 
         const msg: Message = {
@@ -745,17 +1242,34 @@ export class P2PManager {
           (window as any).AndroidBridge?.onIncomingMessage?.(msg.senderName, peerNrp, preview);
         } catch (err) {}
       } else if (data && data.type === 'CALL_SIGNAL') {
-        if (data.action === 'ANSWERED') {
-          this.isCallConnected = true;
+        if (data.action === 'RINGING') {
+          this.hasPeerSignaledCall = true;
           this.clearCallRetryTimers();
+          this.onCallSignalCallback?.(peerNrp, 'RINGING');
+        } else if (data.action === 'ANSWERED') {
+          this.hasPeerSignaledCall = true;
+          this.callAnsweredAt = Date.now();
+          this.clearCallRetryTimers();
+          soundManager.stopAllRingtones();
+          this.onCallSignalCallback?.(peerNrp, 'ANSWERED');
+          if (this.activeCall && this.remoteStream) {
+            void this.checkMediaConnected(this.activeCall, peerNrp);
+          }
         } else if (data.action === 'HANGUP') {
+          // Ignore stale HANGUP signals (> 10s old)
+          if (typeof data.sentAt === 'number' && Date.now() - data.sentAt > 10000) {
+            return;
+          }
+          if (this.isEndingCall && !this.activeCall && this.activeCallPeerNrp === peerNrp) {
+            return;
+          }
+          this.isEndingCall = true;
           this.isCallConnected = false;
+          this.isMediaActuallyConnected = false;
           this.clearCallRetryTimers();
           soundManager.stopAllRingtones();
           this.cleanupCallTracks();
-        }
-        if (this.onCallSignalCallback) {
-          this.onCallSignalCallback(peerNrp, data.action);
+          this.onCallSignalCallback?.(peerNrp, 'HANGUP');
         }
       }
     } catch (e) {
@@ -766,11 +1280,17 @@ export class P2PManager {
   private setupConnectionHandlers(conn: DataConnection, myProfile: UserProfile) {
     const peerPeerId = conn.peer;
     const peerNrp = normalizeNrp(peerPeerId);
+    this.connCreatedAt.set(conn, Date.now());
 
-    this.connections.set(peerNrp, conn);
+    // Never overwrite an already healthy open connection with an unopened incoming/outgoing connection
+    const existing = this.connections.get(peerNrp);
+    if (!existing || !this.isDataConnHealthy(existing) || conn.open) {
+      this.connections.set(peerNrp, conn);
+    }
 
     conn.on('open', async () => {
       console.log('DataConnection open with:', peerNrp);
+      this.connections.set(peerNrp, conn);
       const activeProfile = this.myProfile || myProfile;
       try {
         conn.send({
@@ -790,17 +1310,21 @@ export class P2PManager {
       this.handleIncomingPacket(conn, data);
     });
 
-    conn.on('close', () => {
-      console.log('DataConnection closed with:', peerNrp);
+    const handleConnDrop = () => {
+      console.log('DataConnection closed/errored with:', peerNrp);
       if (this.connections.get(peerNrp) === conn) {
         this.connections.delete(peerNrp);
       }
-    });
+    };
+
+    conn.on('close', handleConnDrop);
+    conn.on('error', handleConnDrop);
   }
 
   async resetConnection() {
     console.log('Manual reset connection requested');
     this.clearReconnectTimers();
+    this.clearAllDataConnections();
     this.isConnectingRef.current = false;
     this.onConnectionStatusCallback?.('connecting');
 
@@ -823,7 +1347,7 @@ export class P2PManager {
       return { online: false };
     }
 
-    if (this.connections.has(cleanNrp) && this.connections.get(cleanNrp)?.open) {
+    if (this.isDataConnHealthy(this.connections.get(cleanNrp))) {
       return { online: true };
     }
 
@@ -866,11 +1390,14 @@ export class P2PManager {
 
   async connectToPeer(peerNrp: string, myProfile: UserProfile): Promise<DataConnection | undefined> {
     const peer = this.peerRef.current;
-    if (!peer || peer.destroyed || peer.disconnected) return undefined;
+    if (!peer || peer.destroyed || peer.disconnected || !peer.open) return undefined;
     const cleanNrp = normalizeNrp(peerNrp);
-    if (this.connections.has(cleanNrp)) {
-      const existing = this.connections.get(cleanNrp)!;
-      if (existing.open) return existing;
+    const existing = this.connections.get(cleanNrp);
+    if (this.isDataConnHealthy(existing) || this.isDataConnConnecting(existing)) {
+      return existing;
+    }
+    if (existing) {
+      this.evictDataConn(cleanNrp, existing);
     }
 
     const peerId = formatPeerId(cleanNrp);
@@ -881,30 +1408,59 @@ export class P2PManager {
 
   async sendCallSignal(peerNrp: string, action: CallAction) {
     const cleanNrp = normalizeNrp(peerNrp);
+    if (!cleanNrp) return;
+
+    const signalPacket = {
+      type: 'CALL_SIGNAL',
+      action,
+      fromNrp: this.myNrp,
+      sentAt: Date.now(),
+    };
+
     let conn = this.connections.get(cleanNrp);
-    if (!conn && this.myProfile) {
+    if (this.isDataConnHealthy(conn)) {
+      try {
+        conn.send(signalPacket);
+        return;
+      } catch (e) {
+        this.evictDataConn(cleanNrp, conn);
+        conn = undefined;
+      }
+    }
+
+    if (!this.isDataConnConnecting(conn) && this.myProfile) {
       conn = await this.connectToPeer(cleanNrp, this.myProfile);
     }
-    if (conn && conn.open) {
-      conn.send({
-        type: 'CALL_SIGNAL',
-        action,
-        fromNrp: this.myNrp,
-      });
-    } else if (conn) {
+
+    if (conn) {
       conn.once('open', () => {
         try {
-          conn?.send({
-            type: 'CALL_SIGNAL',
-            action,
-            fromNrp: this.myNrp,
-          });
+          if (this.isDataConnHealthy(conn)) {
+            conn.send(signalPacket);
+          }
         } catch (e) {}
       });
     }
+
+    // For HANGUP, also queue short-lived outbox retry (8s) in case DataConnection is rebuilding
+    if (action === 'HANGUP') {
+      this.outboxQueue.push({
+        peerNrp: cleanNrp,
+        packet: signalPacket,
+        createdAt: Date.now(),
+        attempts: 0,
+      });
+      this.ensureOutboxRetryLoop();
+    }
   }
 
-  async sendMessage(peerNrp: string, text: string, msgType: string = 'text', extra: any = {}, myProfile: UserProfile): Promise<Message> {
+  async sendMessage(
+    peerNrp: string,
+    text: string,
+    msgType: string = 'text',
+    extra: any = {},
+    myProfile: UserProfile
+  ): Promise<Message> {
     const cleanNrp = normalizeNrp(peerNrp);
     const aesKey = await derivePairAesKey(this.myNrp, cleanNrp);
     const encrypted = await encryptMessage(aesKey, text);
@@ -935,17 +1491,38 @@ export class P2PManager {
     };
 
     let conn = this.connections.get(cleanNrp);
-    if (!conn) {
-      conn = await this.connectToPeer(cleanNrp, myProfile);
+    let sentOverOpenConn = false;
+
+    if (this.isDataConnHealthy(conn)) {
+      try {
+        conn.send(packet);
+        sentOverOpenConn = true;
+        this.pendingAckMap.set(msgId, {
+          peerNrp: cleanNrp,
+          packet,
+          sentAt: Date.now(),
+          attempts: 1,
+        });
+      } catch (e) {
+        this.evictDataConn(cleanNrp, conn);
+        conn = undefined;
+      }
     }
 
-    let initialStatus: 'sent' | 'delivered' = 'sent';
-    if (conn && conn.open) {
-      conn.send(packet);
-      initialStatus = 'delivered';
-    } else {
-      this.outboxQueue.push({ peerNrp: cleanNrp, packet });
+    if (!sentOverOpenConn) {
+      if (!this.isDataConnConnecting(conn)) {
+        this.evictDataConn(cleanNrp, conn);
+        await this.connectToPeer(cleanNrp, myProfile);
+      }
+      this.outboxQueue.push({
+        peerNrp: cleanNrp,
+        packet,
+        createdAt: Date.now(),
+        attempts: 0,
+      });
     }
+
+    this.ensureOutboxRetryLoop();
 
     return {
       id: msgId,
@@ -955,7 +1532,7 @@ export class P2PManager {
       text,
       timestamp,
       type: msgType as any,
-      status: initialStatus,
+      status: 'sent',
       mediaUrl: extra.mediaUrl,
       fileName: extra.fileName,
       fileSize: extra.fileSize,
@@ -970,10 +1547,12 @@ export class P2PManager {
     const peer = this.peerRef.current;
     if (!peer || peer.destroyed || peer.disconnected) return null;
 
+    // Close previous unanswered attempt cleanly without triggering HANGUP
     const prevCall = this.activeCall;
     this.activeCall = null;
     if (prevCall) {
       try {
+        prevCall.removeAllListeners?.();
         prevCall.close();
       } catch (e) {}
     }
@@ -988,30 +1567,7 @@ export class P2PManager {
     });
 
     this.activeCall = call;
-
-    call.on('stream', (remoteStream) => {
-      if (this.activeCall !== call) return;
-      console.log('Received remote stream from receiver');
-      this.isCallConnected = true;
-      this.clearCallRetryTimers();
-      soundManager.stopAllRingtones();
-      if (this.onRemoteStreamCallback) {
-        this.onRemoteStreamCallback(remoteStream);
-      }
-    });
-
-    call.on('close', () => {
-      if (this.activeCall !== call) return;
-      if (!this.isCallConnected && this.callRetryTimers.length > 0) {
-        this.activeCall = null;
-        return;
-      }
-      soundManager.stopAllRingtones();
-      this.cleanupCallTracks();
-      if (this.onCallSignalCallback) {
-        this.onCallSignalCallback(cleanNrp, 'HANGUP');
-      }
-    });
+    this.bindMediaCallEvents(call, cleanNrp);
 
     return call;
   }
@@ -1019,19 +1575,35 @@ export class P2PManager {
   startCall(peerNrp: string, stream: MediaStream, type: 'voice' | 'video'): MediaConnection | null {
     const cleanNrp = normalizeNrp(peerNrp);
     this.localStream = stream;
+    this.remoteStream = null;
+    this.activeCallPeerNrp = cleanNrp;
     this.isCallConnected = false;
+    this.isMediaActuallyConnected = false;
+    this.hasPeerSignaledCall = false;
+    this.isEndingCall = false;
+    this.callAnsweredAt = 0;
+    this.iceRestartTried = false;
     this.clearCallRetryTimers();
+    this.clearPendingHangupSignals(cleanNrp);
 
     // Send FCM Push-to-Wake ring signal BEFORE starting PeerJS call
     void this.sendFcmRingSignal(cleanNrp, type);
 
     const initialCall = this.placePeerCall(cleanNrp, stream, type);
 
-    // Retry peer.call automatically 2 times at 2.5s intervals (2500ms & 5000ms) while target wakes from FCM
+    // Retry peer.call only if peer hasn't responded at all (still waking via FCM)
     [2500, 5000].forEach((delay) => {
       const timer = setTimeout(() => {
         this.callRetryTimers = this.callRetryTimers.filter((t) => t !== timer);
-        if (this.isCallConnected || this.localStream !== stream) return;
+        if (
+          this.isCallConnected ||
+          this.isMediaActuallyConnected ||
+          this.hasPeerSignaledCall ||
+          this.isEndingCall ||
+          this.localStream !== stream
+        ) {
+          return;
+        }
         const peer = this.peerRef.current;
         if (!peer || peer.destroyed || peer.disconnected) return;
         console.log(`Retrying peer.call to ${cleanNrp} after ${delay}ms (FCM wake retry)...`);
@@ -1045,7 +1617,12 @@ export class P2PManager {
 
   answerIncomingCall(stream: MediaStream) {
     this.localStream = stream;
-    this.isCallConnected = true;
+    this.callAnsweredAt = Date.now();
+    this.isCallConnected = false;
+    this.isMediaActuallyConnected = false;
+    this.hasPeerSignaledCall = true;
+    this.isEndingCall = false;
+    this.iceRestartTried = false;
     this.clearCallRetryTimers();
     soundManager.stopAllRingtones();
     try {
@@ -1054,6 +1631,7 @@ export class P2PManager {
     if (this.activeCall) {
       this.pendingAnswerStream = null;
       this.activeCall.answer(stream);
+      this.attachMediaConnectionMonitor(this.activeCall, normalizeNrp(this.activeCall.peer));
     } else {
       // If user answered right after native-fcm-incoming-call before peer.call retry arrived
       this.pendingAnswerStream = stream;
@@ -1062,22 +1640,42 @@ export class P2PManager {
 
   hangup(peerNrp: string) {
     const cleanNrp = normalizeNrp(peerNrp);
-    this.sendCallSignal(cleanNrp, 'HANGUP');
+    this.isEndingCall = true;
+    void this.sendCallSignal(cleanNrp, 'HANGUP');
     this.cleanupCallTracks();
   }
 
   cleanupCallTracks() {
     this.clearCallRetryTimers();
+    this.clearCallMonitor();
     this.isCallConnected = false;
+    this.isMediaActuallyConnected = false;
+    this.hasPeerSignaledCall = false;
+    this.callAnsweredAt = 0;
+    this.iceRestartTried = false;
     this.pendingAnswerStream = null;
+    this.remoteStream = null;
+
     if (this.localStream) {
       this.localStream.getTracks().forEach((track) => track.stop());
       this.localStream = null;
     }
+
     const callToClose = this.activeCall;
     this.activeCall = null;
     if (callToClose) {
       try {
+        const pc: RTCPeerConnection | undefined = (callToClose as any).peerConnection;
+        if (pc && typeof pc.getSenders === 'function') {
+          pc.getSenders().forEach((sender) => {
+            try {
+              sender.track?.stop();
+            } catch (e) {}
+          });
+        }
+      } catch (e) {}
+      try {
+        callToClose.removeAllListeners?.();
         callToClose.close();
       } catch (e) {}
     }
@@ -1088,10 +1686,15 @@ export class P2PManager {
       clearInterval(this.heartbeatInterval);
       this.heartbeatInterval = null;
     }
+    if (this.outboxRetryInterval) {
+      clearInterval(this.outboxRetryInterval);
+      this.outboxRetryInterval = null;
+    }
     this.clearReconnectTimers();
     this.stopBackgroundKeepAlive();
     this.isConnectingRef.current = false;
     this.cleanupCallTracks();
+    this.clearAllDataConnections();
     if (this.peerRef.current) {
       try {
         this.peerRef.current.removeAllListeners();
@@ -1099,7 +1702,6 @@ export class P2PManager {
       } catch (e) {}
       this.peerRef.current = null;
     }
-    this.connections.clear();
   }
 }
 

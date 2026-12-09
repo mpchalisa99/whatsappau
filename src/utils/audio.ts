@@ -159,17 +159,6 @@ class SoundManager {
     });
     this.activeOscillators = [];
 
-    // Stop all audio elements on page
-    if (typeof document !== 'undefined') {
-      const audioElements = document.querySelectorAll('audio');
-      audioElements.forEach((audio) => {
-        try {
-          audio.pause();
-          audio.currentTime = 0;
-        } catch (e) {}
-      });
-    }
-
     if (typeof navigator !== 'undefined' && navigator.vibrate) {
       try {
         navigator.vibrate(0);
