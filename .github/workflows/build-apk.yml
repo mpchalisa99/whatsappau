@@ -266,7 +266,7 @@ jobs:
             done
           fi
 
-      - name: 8. Configure Gradle & AndroidManifest.xml (All Authorizations & Anti-Kill)
+      - name: 8. Configure Gradle & AndroidManifest.xml (Safe Android 14 ForegroundService + Permissions)
         run: |
           python3 - << 'EOF'
           import os
@@ -324,9 +324,6 @@ jobs:
               "android.permission.SCHEDULE_EXACT_ALARM",
               "android.permission.RECEIVE_BOOT_COMPLETED",
               "android.permission.FOREGROUND_SERVICE",
-              "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
-              "android.permission.FOREGROUND_SERVICE_MICROPHONE",
-              "android.permission.FOREGROUND_SERVICE_CAMERA",
               "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
               "android.permission.MANAGE_OWN_CALLS"
           ]
@@ -363,7 +360,7 @@ jobs:
                       android:name=".KeepAliveService"
                       android:exported="false"
                       android:stopWithTask="false"
-                      android:foregroundServiceType="dataSync|phoneCall|microphone" />
+                      android:foregroundServiceType="dataSync" />
 
                   <service
                       android:name=".CallConnectionService"
@@ -393,12 +390,12 @@ jobs:
               f.write(mf)
           EOF
 
-      - name: 9. Generate Native Tactical Java Classes (All Permissions + Persistent Ringtone + Lockscreen Animation)
+      - name: 9. Generate Native Tactical Java Classes (Anti-Crash + All Permissions + Ringtone Animation)
         run: |
           JAVA_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$JAVA_DIR"
 
-          # A. MainActivity.java (Meminta Semua Otorisasi Berantai Saat Dibuka + Kunci Layar)
+          # A. MainActivity.java (Anti-Crash Android 14 + Wizard Semua Otorisasi)
           cat << 'EOF' > "$JAVA_DIR/MainActivity.java"
           package id.mil.tniau.whatsappau;
 
@@ -452,29 +449,31 @@ jobs:
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
-                  applyLockScreenFlags();
-                  startKeepAliveService();
-
-                  new Handler(Looper.getMainLooper()).postDelayed(this::setupWebViewBridge, 350);
-                  handleIncomingIntent(getIntent());
+                  try { applyLockScreenFlags(); } catch (Exception ignored) {}
+                  new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                      try { setupWebViewBridge(); } catch (Exception ignored) {}
+                      try { startKeepAliveService(); } catch (Exception ignored) {}
+                  }, 500);
+                  try { handleIncomingIntent(getIntent()); } catch (Exception ignored) {}
               }
 
               @Override
               protected void onNewIntent(Intent intent) {
                   super.onNewIntent(intent);
                   setIntent(intent);
-                  applyLockScreenFlags();
-                  handleIncomingIntent(intent);
+                  try { applyLockScreenFlags(); } catch (Exception ignored) {}
+                  try { handleIncomingIntent(intent); } catch (Exception ignored) {}
               }
 
               @Override
               public void onResume() {
                   super.onResume();
                   isAppInForeground = true;
-                  setupWebViewBridge();
-                  startKeepAliveService();
-                  // Jalankan pemeriksaan seluruh otorisasi berurutan setiap kali layar kembali aktif
-                  new Handler(Looper.getMainLooper()).postDelayed(this::requestAllAuthorizationsSequentially, 500);
+                  new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                      try { setupWebViewBridge(); } catch (Exception ignored) {}
+                      try { startKeepAliveService(); } catch (Exception ignored) {}
+                      try { requestAllAuthorizationsSequentially(); } catch (Exception ignored) {}
+                  }, 600);
               }
 
               @Override
@@ -488,9 +487,7 @@ jobs:
                       setShowWhenLocked(true);
                       setTurnScreenOn(true);
                       KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-                      if (km != null) {
-                          km.requestDismissKeyguard(this, null);
-                      }
+                      if (km != null) km.requestDismissKeyguard(this, null);
                   }
                   getWindow().addFlags(
                       WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
@@ -533,7 +530,7 @@ jobs:
 
                   SharedPreferences prefs = getSharedPreferences("waau_prefs", MODE_PRIVATE);
 
-                  // Tahap 2: Bebaskan dari Pembatasan Baterai (Agar APK Tidak Dimatikan OS)
+                  // Tahap 2: Bebaskan dari Pembatasan Baterai
                   if (permissionStep <= 1) {
                       permissionStep = 2;
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -552,7 +549,7 @@ jobs:
                       }
                   }
 
-                  // Tahap 3: Izin Layar Penuh saat Terkunci (Android 14+ / API 34)
+                  // Tahap 3: Izin Notifikasi Layar Penuh saat Terkunci (Android 14+)
                   if (permissionStep <= 2) {
                       permissionStep = 3;
                       if (Build.VERSION.SDK_INT >= 34) {
@@ -571,7 +568,7 @@ jobs:
                       }
                   }
 
-                  // Tahap 4: Izin Tampil di Atas Aplikasi Lain / Pop-Up Layar Kunci
+                  // Tahap 4: Izin Tampil di Atas Aplikasi Lain / Layar Kunci
                   if (permissionStep <= 3) {
                       permissionStep = 4;
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
@@ -580,7 +577,6 @@ jobs:
                               try {
                                   Intent ov = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
                                   startActivity(ov);
-                                  return;
                               } catch (Exception ignored) {}
                           }
                       }
@@ -680,7 +676,7 @@ jobs:
           }
           EOF
 
-          # B. MyFirebaseMessagingService.java (Nada Dering MediaPlayer Looping Anti-Putus + Layar Kunci)
+          # B. MyFirebaseMessagingService.java (Nada Dering MediaPlayer Looping + Layar Kunci)
           cat << 'EOF' > "$JAVA_DIR/MyFirebaseMessagingService.java"
           package id.mil.tniau.whatsappau;
 
@@ -707,8 +703,8 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              public static final String CALL_LOCK_CHANNEL_ID = "waau_lockscreen_call_v5";
-              public static final String MSG_CHANNEL_ID = "waau_messages_v5";
+              public static final String CALL_LOCK_CHANNEL_ID = "waau_lockscreen_call_v6";
+              public static final String MSG_CHANNEL_ID = "waau_messages_v6";
 
               private static volatile MediaPlayer activeMediaPlayer = null;
               private static volatile Vibrator activeVibrator = null;
@@ -766,7 +762,6 @@ jobs:
                   lastIncomingCallKey = callKey;
                   lastIncomingCallTime = now;
 
-                  // Pastikan KeepAliveService aktif agar proses tidak dimatikan OS
                   try {
                       Intent svc = new Intent(ctx, KeepAliveService.class);
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -875,7 +870,6 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
-              // Menggunakan MediaPlayer Looping + WakeLock agar dering tidak diputus OS setelah beberapa detik
               public static synchronized void startCallRingtone(Context ctx) {
                   stopCallRingtone();
                   Context appCtx = ctx.getApplicationContext();
@@ -919,7 +913,6 @@ jobs:
                       }
                   } catch (Exception ignored) {}
 
-                  // Batas aman 60 detik jika panggilan tidak diangkat sama sekali
                   ringtoneSafetyTimeout = () -> cancelHeldAndActiveCall(appCtx);
                   ringtoneGuardHandler.postDelayed(ringtoneSafetyTimeout, 60000L);
               }
@@ -1291,7 +1284,7 @@ jobs:
           }
           EOF
 
-          # D. KeepAliveService.java (Layanan Siaga Anti-Kill + AlarmManager Watchdog)
+          # D. KeepAliveService.java (Aman untuk Android 14 API 34 + Watchdog Alarm)
           cat << 'EOF' > "$JAVA_DIR/KeepAliveService.java"
           package id.mil.tniau.whatsappau;
 
@@ -1303,6 +1296,7 @@ jobs:
           import android.app.Service;
           import android.content.Context;
           import android.content.Intent;
+          import android.content.pm.ServiceInfo;
           import android.os.Build;
           import android.os.IBinder;
           import android.os.SystemClock;
@@ -1313,30 +1307,36 @@ jobs:
 
               @Override
               public int onStartCommand(Intent intent, int flags, int startId) {
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                      NotificationChannel ch = new NotificationChannel(
-                          CHANNEL_ID,
-                          "Siaga Komunikasi WhatsappAU",
-                          NotificationManager.IMPORTANCE_LOW
-                      );
-                      NotificationManager nm = getSystemService(NotificationManager.class);
-                      if (nm != null) nm.createNotificationChannel(ch);
-                  }
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          NotificationChannel ch = new NotificationChannel(
+                              CHANNEL_ID,
+                              "Siaga Komunikasi WhatsappAU",
+                              NotificationManager.IMPORTANCE_LOW
+                          );
+                          NotificationManager nm = getSystemService(NotificationManager.class);
+                          if (nm != null) nm.createNotificationChannel(ch);
+                      }
 
-                  Intent openIntent = new Intent(this, MainActivity.class);
-                  PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE);
+                      Intent openIntent = new Intent(this, MainActivity.class);
+                      PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE);
 
-                  Notification notif = new NotificationCompat.Builder(this, CHANNEL_ID)
-                      .setSmallIcon(android.R.drawable.ic_dialog_info)
-                      .setContentTitle("WhatsappAU Siaga")
-                      .setContentText("Jalur komunikasi taktis aktif")
-                      .setPriority(NotificationCompat.PRIORITY_LOW)
-                      .setOngoing(true)
-                      .setContentIntent(pi)
-                      .build();
+                      Notification notif = new NotificationCompat.Builder(this, CHANNEL_ID)
+                          .setSmallIcon(android.R.drawable.ic_dialog_info)
+                          .setContentTitle("WhatsappAU Siaga")
+                          .setContentText("Jalur komunikasi taktis aktif")
+                          .setPriority(NotificationCompat.PRIORITY_LOW)
+                          .setOngoing(true)
+                          .setContentIntent(pi)
+                          .build();
 
-                  startForeground(101, notif);
-                  scheduleWatchdogAlarm();
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                          startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                      } else {
+                          startForeground(101, notif);
+                      }
+                      scheduleWatchdogAlarm();
+                  } catch (Exception ignored) {}
                   return START_STICKY;
               }
 
@@ -1362,9 +1362,11 @@ jobs:
               @Override
               public void onTaskRemoved(Intent rootIntent) {
                   scheduleWatchdogAlarm();
-                  Intent broadcast = new Intent(this, BootReceiver.class);
-                  broadcast.setAction("id.mil.tniau.whatsappau.RESTART_SERVICE");
-                  sendBroadcast(broadcast);
+                  try {
+                      Intent broadcast = new Intent(this, BootReceiver.class);
+                      broadcast.setAction("id.mil.tniau.whatsappau.RESTART_SERVICE");
+                      sendBroadcast(broadcast);
+                  } catch (Exception ignored) {}
                   super.onTaskRemoved(rootIntent);
               }
 
