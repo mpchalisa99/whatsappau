@@ -13,7 +13,7 @@ permissions:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
       - name: 1. Checkout Repository
@@ -29,6 +29,16 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '21'
+
+      - name: 3b. Cache Gradle Packages (Anti Rate-Limit 429)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-waau-${{ hashFiles('**/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-waau-
 
       - name: 4. Setup Android SDK & Gradle
         uses: android-actions/setup-android@v3
@@ -297,7 +307,6 @@ jobs:
                 }
               }
 
-              // Fallback: deteksi tombol bundar hijau/merah pada modal panggilan masuk
               if (preferColorHint) {
                 for (const el of candidates) {
                   if (el.offsetParent === null) continue;
@@ -369,7 +378,7 @@ jobs:
               }
 
               let attempts = 0;
-              const maxAttempts = 60; // Pantau hingga 15 detik saat cold-start
+              const maxAttempts = 60;
               const timer = setInterval(function() {
                 attempts++;
                 if (executeDecisionNow(decision, callerNrp)) {
@@ -383,7 +392,7 @@ jobs:
               }, 250);
             };
 
-            // 5. Helper Fitur Lengkap Setara WhatsApp Terkini (Audio Route, Bluetooth, PiP, View-Once Security, File Save & Share)
+            // 5. Helper Fitur Lengkap Setara WhatsApp Terkini
             window.WAAUModern = {
               setCallActive: function(active, isVideo) {
                 try {
@@ -515,14 +524,34 @@ jobs:
             done
           fi
 
-      - name: 8. Configure Gradle & AndroidManifest.xml (Safe Android 14 + PiP + Front IncomingCall + Unified Receiver)
+      - name: 8. Configure Gradle, Mirrors & AndroidManifest.xml (Anti HTTP 429 + Safe Android 14 + PiP)
         run: |
+          cat << 'EOF' >> android/gradle.properties
+
+          # Anti HTTP 429 Too Many Requests (Batasi burst koneksi paralel Gradle)
+          org.gradle.workers.max=2
+          org.gradle.parallel=false
+          org.gradle.internal.http.connectionTimeout=120000
+          org.gradle.internal.http.socketTimeout=120000
+          systemProp.http.keepAlive=true
+          systemProp.http.maxConnections=3
+          EOF
+
           python3 - << 'EOF'
           import os
 
           root_gradle = "android/build.gradle"
           with open(root_gradle, "r") as f:
               rg = f.read()
+
+          mirror_repos = """
+                  maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+                  maven { url 'https://dl.google.com/dl/android/maven2/' }
+                  google()
+                  mavenCentral()
+          """
+          rg = rg.replace("google()", mirror_repos, 2)
+
           if "com.google.gms:google-services" not in rg:
               rg = rg.replace(
                   "dependencies {",
@@ -530,6 +559,14 @@ jobs:
               )
           with open(root_gradle, "w") as f:
               f.write(rg)
+
+          settings_gradle = "android/settings.gradle"
+          if os.path.exists(settings_gradle):
+              with open(settings_gradle, "r") as f:
+                  sg = f.read()
+              sg = sg.replace("google()", mirror_repos, 2)
+              with open(settings_gradle, "w") as f:
+                  f.write(sg)
 
           app_gradle = "android/app/build.gradle"
           with open(app_gradle, "r") as f:
@@ -683,7 +720,6 @@ jobs:
           import android.webkit.WebChromeClient;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
-          import android.webkit.WebViewClient;
           import android.widget.Toast;
           import androidx.core.app.ActivityCompat;
           import androidx.core.content.ContextCompat;
@@ -1187,7 +1223,7 @@ jobs:
           }
           EOF
 
-          # B. CallActionReceiver.java (Penyatuan Jalur Eksekusi Tombol TOLAK & TERIMA + Android 14 Background Start)
+          # B. CallActionReceiver.java
           cat << 'EOF' > "$JAVA_DIR/CallActionReceiver.java"
           package id.mil.tniau.whatsappau;
 
@@ -1252,7 +1288,7 @@ jobs:
           }
           EOF
 
-          # C. MyFirebaseMessagingService.java (Selalu Munculkan Layar Logo Swa Bhuwana Paksa di Paling Depan)
+          # C. MyFirebaseMessagingService.java
           cat << 'EOF' > "$JAVA_DIR/MyFirebaseMessagingService.java"
           package id.mil.tniau.whatsappau;
 
@@ -1423,7 +1459,6 @@ jobs:
                       manager.notify(202, lockBuilder.build());
                   }
 
-                  // SELALU tampilkan layar Logo Swa Bhuwana Paksa di paling depan (baik layar terkunci maupun saat app terbuka)
                   try {
                       if (Build.VERSION.SDK_INT >= 34) {
                           ActivityOptions opts = ActivityOptions.makeBasic();
@@ -1579,7 +1614,7 @@ jobs:
           }
           EOF
 
-          # D. IncomingCallActivity.java (Logo Swa Bhuwana Paksa di Lapisan Paling Depan + Tombol TOLAK & TERIMA Aktif Penuh)
+          # D. IncomingCallActivity.java
           cat << 'EOF' > "$JAVA_DIR/IncomingCallActivity.java"
           package id.mil.tniau.whatsappau;
 
@@ -1676,7 +1711,6 @@ jobs:
                   root.setBackgroundColor(Color.parseColor("#0A1114"));
                   root.setPadding(44, 72, 44, 52);
 
-                  // Bagian Atas: Logo Swa Bhuwana Paksa & Gelombang Radar Ditempatkan di Paling Depan
                   FrameLayout pulseContainer = new FrameLayout(this);
                   int boxSize = 540;
                   LinearLayout.LayoutParams containerParams = new LinearLayout.LayoutParams(boxSize, boxSize);
@@ -1795,7 +1829,6 @@ jobs:
                   View bottomSpacer = new View(this);
                   root.addView(bottomSpacer, new LinearLayout.LayoutParams(1, 0, 1.0f));
 
-                  // HANYA 2 TOMBOL TERPADU: TOLAK & TERIMA
                   LinearLayout btnRow = new LinearLayout(this);
                   btnRow.setOrientation(LinearLayout.HORIZONTAL);
                   btnRow.setGravity(Gravity.CENTER);
@@ -1900,7 +1933,7 @@ jobs:
           }
           EOF
 
-          # E. KeepAliveService.java (Aman untuk Android 14 API 34 + Watchdog Alarm)
+          # E. KeepAliveService.java
           cat << 'EOF' > "$JAVA_DIR/KeepAliveService.java"
           package id.mil.tniau.whatsappau;
 
@@ -2017,12 +2050,25 @@ jobs:
           }
           EOF
 
-      - name: 10. Sync Capacitor & Build Release APK
+      - name: 10. Sync Capacitor & Build Release APK (With Auto-Retry on 429)
         run: |
           npx cap copy android
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          for attempt in 1 2 3; do
+            echo "Build percobaan ke-$attempt..."
+            if ./gradlew assembleDebug --no-daemon --max-workers=2; then
+              echo "Build sukses pada percobaan ke-$attempt!"
+              break
+            else
+              if [ "$attempt" -eq 3 ]; then
+                echo "Build gagal setelah 3 percobaan."
+                exit 1
+              fi
+              echo "Terkena rate-limit 429, jeda 20 detik sebelum lanjut unduh sisa paket..."
+              sleep 20
+            fi
+          done
           cd ..
           cp android/app/build/outputs/apk/debug/app-debug.apk WhatsappAU-latest.apk
 
