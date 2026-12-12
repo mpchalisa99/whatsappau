@@ -35,7 +35,7 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
 
-      - name: 5. Install Dependencies & Inject TURN + Fit-Screen + Ready-Ring Script
+      - name: 5. Install Dependencies & Inject Fit-Screen Lock + TURN + Ready-Ring Script
         run: |
           npm install --legacy-peer-deps || npm install
 
@@ -49,7 +49,7 @@ jobs:
             if (window.__WAAU_BRIDGE_LOADED__) return;
             window.__WAAU_BRIDGE_LOADED__ = true;
 
-            // 1. Kunci Viewport & Safe-Area agar pas di layar HP
+            // 1. Kunci Mutlak Layar HP (Anti Geser Atas-Bawah & Kiri-Kanan)
             function enforceViewport() {
               let meta = document.querySelector('meta[name="viewport"]');
               if (!meta) {
@@ -57,19 +57,34 @@ jobs:
                 meta.name = 'viewport';
                 document.head.appendChild(meta);
               }
-              meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover';
+              meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover';
 
               const styleId = 'waau-fit-screen-style';
               if (!document.getElementById(styleId)) {
                 const st = document.createElement('style');
                 st.id = styleId;
                 st.textContent = `
-                  html, body, #root, #app {
+                  html, body {
+                    position: fixed !important;
+                    inset: 0 !important;
                     width: 100vw !important;
                     max-width: 100vw !important;
                     height: 100dvh !important;
                     max-height: 100dvh !important;
-                    overflow-x: hidden !important;
+                    margin: 0 !important;
+                    padding: 0 !important;
+                    overflow: hidden !important;
+                    overscroll-behavior: none !important;
+                    touch-action: manipulation;
+                    box-sizing: border-box !important;
+                  }
+                  #root, #app, main {
+                    width: 100% !important;
+                    max-width: 100% !important;
+                    height: 100% !important;
+                    max-height: 100% !important;
+                    overflow: hidden !important;
+                    overscroll-behavior: none !important;
                     box-sizing: border-box !important;
                     padding-top: env(safe-area-inset-top, 0px);
                     padding-bottom: env(safe-area-inset-bottom, 0px);
@@ -87,7 +102,7 @@ jobs:
               enforceViewport();
             }
 
-            // 2. Konfigurasi STUN + TURN Server untuk menembus CGNAT Data Seluler
+            // 2. Konfigurasi STUN + TURN Server untuk Data Seluler
             const FAST_ICE_SERVERS = [
               { urls: "stun:stun.l.google.com:19302" },
               { urls: "stun:stun1.l.google.com:19302" },
@@ -134,7 +149,7 @@ jobs:
               });
             }
 
-            // 3. Pantau PeerJS & laporkan kesiapan ke Android sebelum dering berbunyi
+            // 3. Pantau PeerJS & laporkan kesiapan ke Android
             window.__WAAU_PEER_READY__ = false;
             window.__WAAU_ACTIVE_PEER__ = null;
 
@@ -213,7 +228,7 @@ jobs:
                     window.__WAAU_PENDING_WAKE_CALL__ = null;
                     notifySystemReady(p.callerName, p.callerNrp, p.callType);
                   }
-                }, 2200);
+                }, 1500);
               }
             });
           })();
@@ -259,7 +274,6 @@ jobs:
             echo "WARNING: google-services.json tidak ditemukan di repo maupun secrets!"
           fi
 
-          # Cari file logo.png di root, public, src, atau assets
           LOGO_FILE=""
           for candidate in "logo.png" "public/logo.png" "src/logo.png" "src/assets/logo.png" "assets/logo.png"; do
             if [ -f "$candidate" ]; then
@@ -274,20 +288,15 @@ jobs:
 
           if [ -n "$LOGO_FILE" ] && [ -f "$LOGO_FILE" ]; then
             echo "Menggunakan logo dari: $LOGO_FILE"
-            # Hapus adaptive icon bawaan Capacitor agar Android tidak memakai ikon robot default
             rm -rf android/app/src/main/res/mipmap-anydpi-v26
-
             mkdir -p android/app/src/main/res/drawable
             cp "$LOGO_FILE" android/app/src/main/res/drawable/logo_swabhuwana.png
-
             for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
               mkdir -p "android/app/src/main/res/$dir"
               cp "$LOGO_FILE" "android/app/src/main/res/$dir/ic_launcher.png"
               cp "$LOGO_FILE" "android/app/src/main/res/$dir/ic_launcher_round.png"
               cp "$LOGO_FILE" "android/app/src/main/res/$dir/ic_launcher_foreground.png"
             done
-          else
-            echo "WARNING: File logo.png tidak ditemukan di repositori!"
           fi
 
       - name: 8. Configure Gradle & AndroidManifest.xml
@@ -341,6 +350,7 @@ jobs:
               "android.permission.POST_NOTIFICATIONS",
               "android.permission.USE_FULL_SCREEN_INTENT",
               "android.permission.SYSTEM_ALERT_WINDOW",
+              "android.permission.DISABLE_KEYGUARD",
               "android.permission.RECEIVE_BOOT_COMPLETED",
               "android.permission.FOREGROUND_SERVICE",
               "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
@@ -354,16 +364,18 @@ jobs:
 
           mf = mf.replace(
               'android:name=".MainActivity"',
-              'android:name=".MainActivity" android:showWhenLocked="true" android:turnScreenOn="true"'
+              'android:name=".MainActivity" android:showWhenLocked="true" android:showOnLockScreen="true" android:turnScreenOn="true"'
           )
 
           components_xml = """
                   <activity
                       android:name=".IncomingCallActivity"
                       android:exported="true"
-                      android:launchMode="singleTop"
+                      android:launchMode="singleInstance"
+                      android:taskAffinity=""
                       android:excludeFromRecents="true"
                       android:showWhenLocked="true"
+                      android:showOnLockScreen="true"
                       android:turnScreenOn="true"
                       android:screenOrientation="portrait"
                       android:theme="@style/Theme.AppCompat.NoActionBar" />
@@ -397,7 +409,7 @@ jobs:
               f.write(mf)
           EOF
 
-      - name: 9. Generate Native Tactical Java Classes (Silent Wakeup + Ready Ringing + Swa Bhuwana Paksa UI)
+      - name: 9. Generate Native Tactical Java Classes (Lockscreen Popup + WebView Scroll Lock)
         run: |
           JAVA_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$JAVA_DIR"
@@ -408,13 +420,18 @@ jobs:
 
           import android.Manifest;
           import android.app.KeyguardManager;
+          import android.app.NotificationManager;
           import android.content.Context;
           import android.content.Intent;
+          import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
+          import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
+          import android.provider.Settings;
+          import android.view.View;
           import android.view.WindowManager;
           import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
@@ -451,9 +468,10 @@ jobs:
                   super.onCreate(savedInstanceState);
                   applyLockScreenFlags();
                   requestTacticalPermissions();
+                  ensureLockscreenOverlayPermissions();
                   startKeepAliveService();
 
-                  new Handler(Looper.getMainLooper()).postDelayed(this::setupWebViewBridge, 400);
+                  new Handler(Looper.getMainLooper()).postDelayed(this::setupWebViewBridge, 350);
                   handleIncomingIntent(getIntent());
               }
 
@@ -486,14 +504,37 @@ jobs:
                       if (km != null) {
                           km.requestDismissKeyguard(this, null);
                       }
-                  } else {
-                      getWindow().addFlags(
-                          WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
-                          WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
-                          WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD |
-                          WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-                      );
                   }
+                  getWindow().addFlags(
+                      WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                      WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
+                      WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD |
+                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                  );
+              }
+
+              private void ensureLockscreenOverlayPermissions() {
+                  SharedPreferences prefs = getSharedPreferences("waau_prefs", MODE_PRIVATE);
+                  if (prefs.getBoolean("asked_lockscreen_perms_v2", false)) return;
+                  prefs.edit().putBoolean("asked_lockscreen_perms_v2", true).apply();
+
+                  try {
+                      // 1. Izin Full Screen Intent pada Android 14+ (API 34)
+                      if (Build.VERSION.SDK_INT >= 34) {
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          if (nm != null && !nm.canUseFullScreenIntent()) {
+                              Intent fsi = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT);
+                              fsi.setData(Uri.parse("package:" + getPackageName()));
+                              startActivity(fsi);
+                              return;
+                          }
+                      }
+                      // 2. Izin Tampil di Atas Aplikasi Lain / Layar Kunci
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+                          Intent ov = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
+                          startActivity(ov);
+                      }
+                  } catch (Exception ignored) {}
               }
 
               private void requestTacticalPermissions() {
@@ -533,10 +574,19 @@ jobs:
                   try {
                       if (getBridge() != null && getBridge().getWebView() != null) {
                           WebView wv = getBridge().getWebView();
+                          // Matikan efek tarik/geser tepi layar WebView
+                          wv.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                          wv.setVerticalScrollBarEnabled(false);
+                          wv.setHorizontalScrollBarEnabled(false);
+
                           WebSettings ws = wv.getSettings();
                           ws.setJavaScriptEnabled(true);
                           ws.setDomStorageEnabled(true);
                           ws.setMediaPlaybackRequiresUserGesture(false);
+                          ws.setSupportZoom(false);
+                          ws.setBuiltInZoomControls(false);
+                          ws.setDisplayZoomControls(false);
+
                           wv.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
                           wv.setWebChromeClient(new WebChromeClient() {
                               @Override
@@ -554,24 +604,14 @@ jobs:
 
               private void handleIncomingIntent(Intent intent) {
                   if (intent == null) return;
-                  boolean silentWakeup = intent.getBooleanExtra("silent_wakeup_call", false);
                   String action = intent.getStringExtra("waau_call_action");
-                  String callerName = intent.getStringExtra("callerName");
                   String callerNrp = intent.getStringExtra("callerNrp");
-                  String callType = intent.getStringExtra("callType");
 
-                  if (silentWakeup) {
-                      final String safeName = callerName != null ? callerName.replace("'", "") : "Panggilan Masuk";
-                      final String safeNrp = callerNrp != null ? callerNrp.replace("'", "") : "";
-                      final String safeType = callType != null ? callType.replace("'", "") : "audio";
-                      new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                          evalJs("window.dispatchEvent(new CustomEvent('waau-silent-wakeup', { detail: { callerName: '" + safeName + "', callerNrp: '" + safeNrp + "', callType: '" + safeType + "' } }));");
-                      }, 350);
-                  } else if ("answer".equals(action)) {
+                  if ("answer".equals(action)) {
                       final String safeNrp = callerNrp != null ? callerNrp.replace("'", "") : "";
                       new Handler(Looper.getMainLooper()).postDelayed(() -> {
                           evalJs("if(typeof window.__WAAU_NATIVE_ANSWER__==='function'){window.__WAAU_NATIVE_ANSWER__('" + safeNrp + "');}");
-                      }, 500);
+                      }, 450);
                   } else if ("reject".equals(action)) {
                       final String safeNrp = callerNrp != null ? callerNrp.replace("'", "") : "";
                       new Handler(Looper.getMainLooper()).postDelayed(() -> {
@@ -620,7 +660,7 @@ jobs:
           }
           EOF
 
-          # B. MyFirebaseMessagingService.java
+          # B. MyFirebaseMessagingService.java (Langsung Tembak Layar Kunci via FullScreen PendingIntent)
           cat << 'EOF' > "$JAVA_DIR/MyFirebaseMessagingService.java"
           package id.mil.tniau.whatsappau;
 
@@ -646,7 +686,7 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              public static final String CALL_LOCK_CHANNEL_ID = "waau_incoming_call_v2";
+              public static final String CALL_LOCK_CHANNEL_ID = "waau_incoming_call_v3";
               public static final String MSG_CHANNEL_ID = "waau_messages_v2";
 
               private static volatile Ringtone activeRingtone = null;
@@ -703,37 +743,25 @@ jobs:
                   }
 
                   String callKey = safeNrp + "|" + safeName;
-                  if (now - lastHandledCallTime < 5000) return;
-                  if (callKey.equals(lastIncomingCallKey) && (now - lastIncomingCallTime < 10000)) return;
+                  if (now - lastHandledCallTime < 4500) return;
+                  if (callKey.equals(lastIncomingCallKey) && (now - lastIncomingCallTime < 9000)) return;
                   lastIncomingCallKey = callKey;
                   lastIncomingCallTime = now;
 
+                  // Nyalakan layar seketika saat FCM tiba
                   wakeScreen(ctx);
                   heldCallerName = safeName;
                   heldCallerNrp = safeNrp;
                   heldCallType = safeType;
                   pendingReadyAlert = true;
 
-                  try {
-                      Intent wakeWebIntent = new Intent(ctx, MainActivity.class);
-                      wakeWebIntent.addFlags(
-                          Intent.FLAG_ACTIVITY_NEW_TASK |
-                          Intent.FLAG_ACTIVITY_SINGLE_TOP |
-                          Intent.FLAG_ACTIVITY_NO_USER_ACTION
-                      );
-                      wakeWebIntent.putExtra("silent_wakeup_call", true);
-                      wakeWebIntent.putExtra("callerName", safeName);
-                      wakeWebIntent.putExtra("callerNrp", safeNrp);
-                      wakeWebIntent.putExtra("callType", safeType);
-                      ctx.startActivity(wakeWebIntent);
-                  } catch (Exception ignored) {}
-
+                  // Tahan dering singkat 1.2 detik agar koneksi PeerJS bangun, lalu paksa tampil di layar kunci
                   if (readyTimeoutRunnable != null) {
                       readyTimeoutHandler.removeCallbacks(readyTimeoutRunnable);
                   }
                   final Context appCtx = ctx.getApplicationContext();
                   readyTimeoutRunnable = () -> releaseHeldIncomingCall(appCtx, safeName, safeNrp, safeType);
-                  readyTimeoutHandler.postDelayed(readyTimeoutRunnable, 3000);
+                  readyTimeoutHandler.postDelayed(readyTimeoutRunnable, 1200);
               }
 
               public static synchronized void releaseHeldIncomingCall(Context ctx, String callerName, String callerNrp, String callType) {
@@ -747,15 +775,6 @@ jobs:
                   String safeName = (callerName != null && !callerName.trim().isEmpty()) ? callerName.trim() : heldCallerName;
                   String safeNrp = (callerNrp != null && !callerNrp.trim().isEmpty()) ? callerNrp.trim() : heldCallerNrp;
                   String safeType = (callType != null && !callType.trim().isEmpty()) ? callType.trim() : heldCallType;
-
-                  KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
-                  PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
-                  boolean isScreenLockedOrOff = (km != null && km.isKeyguardLocked()) || (pm != null && !pm.isInteractive());
-
-                  if (MainActivity.isAppInForeground && !isScreenLockedOrOff) {
-                      startCallRingtone(ctx);
-                      return;
-                  }
 
                   wakeScreen(ctx);
                   startCallRingtone(ctx);
@@ -783,7 +802,7 @@ jobs:
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       NotificationChannel lockCh = new NotificationChannel(
                           CALL_LOCK_CHANNEL_ID,
-                          "Panggilan Layar Penuh WhatsappAU",
+                          "Panggilan Layar Kunci WhatsappAU",
                           NotificationManager.IMPORTANCE_HIGH
                       );
                       lockCh.setSound(null, null);
@@ -801,12 +820,18 @@ jobs:
                       .setCategory(NotificationCompat.CATEGORY_CALL)
                       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                       .setOngoing(true)
+                      .setAutoCancel(false)
                       .setFullScreenIntent(fullScreenPendingIntent, true)
                       .setContentIntent(fullScreenPendingIntent);
 
                   if (manager != null) {
                       manager.notify(202, lockBuilder.build());
                   }
+
+                  // Paksa luncurkan IncomingCallActivity melewati pembatasan latar belakang
+                  try {
+                      fullScreenPendingIntent.send();
+                  } catch (Exception ignored) {}
 
                   try {
                       if (IncomingCallActivity.activeInstance == null) {
@@ -844,7 +869,7 @@ jobs:
                               PowerManager.ON_AFTER_RELEASE,
                               "WhatsappAU:IncomingCallWakeLock"
                           );
-                          wl.acquire(10000L);
+                          wl.acquire(15000L);
                       }
                   } catch (Exception ignored) {}
               }
@@ -929,7 +954,7 @@ jobs:
           }
           EOF
 
-          # C. IncomingCallActivity.java
+          # C. IncomingCallActivity.java (Tampil Di Atas Layar Kunci & Fit-Screen)
           cat << 'EOF' > "$JAVA_DIR/IncomingCallActivity.java"
           package id.mil.tniau.whatsappau;
 
@@ -967,14 +992,13 @@ jobs:
                       setTurnScreenOn(true);
                       KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
                       if (km != null) km.requestDismissKeyguard(this, null);
-                  } else {
-                      getWindow().addFlags(
-                          WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
-                          WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
-                          WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD |
-                          WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-                      );
                   }
+                  getWindow().addFlags(
+                      WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                      WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
+                      WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD |
+                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                  );
 
                   extractExtras(getIntent());
                   buildTacticalLayout();
@@ -1003,7 +1027,7 @@ jobs:
                   root.setOrientation(LinearLayout.VERTICAL);
                   root.setGravity(Gravity.CENTER_HORIZONTAL);
                   root.setBackgroundColor(Color.parseColor("#0D1517"));
-                  root.setPadding(48, 96, 48, 72);
+                  root.setPadding(48, 84, 48, 64);
 
                   TextView tvCaller = new TextView(this);
                   String headerText = callerNrp.isEmpty() ? callerName.toUpperCase() : (callerName.toUpperCase() + "/" + callerNrp);
@@ -1019,7 +1043,7 @@ jobs:
                   tvSub.setTextColor(Color.parseColor("#94A3B8"));
                   tvSub.setTextSize(17f);
                   tvSub.setGravity(Gravity.CENTER);
-                  tvSub.setPadding(0, 12, 0, 0);
+                  tvSub.setPadding(0, 10, 0, 0);
                   root.addView(tvSub);
 
                   View topSpacer = new View(this);
@@ -1032,7 +1056,7 @@ jobs:
                   } else {
                       ivLogo.setImageResource(android.R.drawable.sym_def_app_icon);
                   }
-                  LinearLayout.LayoutParams logoParams = new LinearLayout.LayoutParams(340, 340);
+                  LinearLayout.LayoutParams logoParams = new LinearLayout.LayoutParams(320, 320);
                   logoParams.gravity = Gravity.CENTER;
                   root.addView(ivLogo, logoParams);
 
@@ -1042,7 +1066,7 @@ jobs:
                   tvAppTitle.setTextSize(32f);
                   tvAppTitle.setTypeface(Typeface.DEFAULT_BOLD);
                   tvAppTitle.setGravity(Gravity.CENTER);
-                  tvAppTitle.setPadding(0, 28, 0, 8);
+                  tvAppTitle.setPadding(0, 24, 0, 8);
                   root.addView(tvAppTitle);
 
                   TextView tvMotto = new TextView(this);
@@ -1059,7 +1083,7 @@ jobs:
                   LinearLayout btnRow = new LinearLayout(this);
                   btnRow.setOrientation(LinearLayout.HORIZONTAL);
                   btnRow.setGravity(Gravity.CENTER);
-                  btnRow.setPadding(0, 16, 0, 36);
+                  btnRow.setPadding(0, 16, 0, 32);
 
                   Button btnReject = createRoundButton("TOLAK", "#DC2626");
                   btnReject.setOnClickListener(v -> dispatchCallDecision("reject"));
@@ -1070,8 +1094,8 @@ jobs:
                   Button btnAnswer = createRoundButton("JAWAB", "#16A34A");
                   btnAnswer.setOnClickListener(v -> dispatchCallDecision("answer"));
 
-                  LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, 148, 1.0f);
-                  bp.setMargins(14, 0, 14, 0);
+                  LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, 144, 1.0f);
+                  bp.setMargins(12, 0, 12, 0);
 
                   btnRow.addView(btnReject, bp);
                   btnRow.addView(btnOpen, bp);
@@ -1107,7 +1131,7 @@ jobs:
                   b.setTypeface(Typeface.DEFAULT_BOLD);
                   GradientDrawable bg = new GradientDrawable();
                   bg.setColor(Color.parseColor(hexColor));
-                  bg.setCornerRadius(74f);
+                  bg.setCornerRadius(72f);
                   b.setBackground(bg);
                   return b;
               }
