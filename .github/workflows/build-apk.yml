@@ -150,8 +150,39 @@ jobs:
               });
             }
 
-            // 3. Auto-Reconnect PeerJS saat jaringan berpindah atau layar bangun
+            // 3. Auto-Reconnect PeerJS + Penangkapan Sesi Panggilan Masuk Langsung
             window.__WAAU_ACTIVE_PEER__ = null;
+            window.__WAAU_INCOMING_MEDIA_CALLS__ = [];
+            window.__WAAU_DATA_CONNECTIONS__ = new Map();
+
+            function registerIncomingMediaCall(callObj) {
+              if (!callObj) return;
+              window.__WAAU_INCOMING_MEDIA_CALLS__.push(callObj);
+              callObj.on('close', function() {
+                window.__WAAU_INCOMING_MEDIA_CALLS__ = window.__WAAU_INCOMING_MEDIA_CALLS__.filter(c => c !== callObj);
+              });
+
+              const pending = getPendingDecision();
+              if (pending && pending.decision === 'reject') {
+                try { callObj.close(); } catch (e) {}
+                sendRejectSignal(pending.callerNrp || callObj.peer);
+                clearPendingDecision();
+              } else if (pending && pending.decision === 'answer') {
+                setTimeout(function() {
+                  executeDecisionNow('answer', pending.callerNrp || callObj.peer);
+                }, 150);
+              }
+            }
+
+            function sendRejectSignal(targetPeerId) {
+              if (!targetPeerId) return;
+              const conn = window.__WAAU_DATA_CONNECTIONS__.get(String(targetPeerId));
+              if (conn && conn.open) {
+                try {
+                  conn.send({ type: 'call-rejected', reason: 'declined', ts: Date.now() });
+                } catch (e) {}
+              }
+            }
 
             function wrapPeerConstructor(OrigPeer) {
               if (typeof OrigPeer !== "function" || OrigPeer.__waauWrapped) return OrigPeer;
@@ -172,6 +203,27 @@ jobs:
 
                 const instance = peerId !== undefined ? new OrigPeer(peerId, nextOpts) : new OrigPeer(nextOpts);
                 window.__WAAU_ACTIVE_PEER__ = instance;
+
+                instance.on('call', function(incomingCall) {
+                  registerIncomingMediaCall(incomingCall);
+                });
+
+                instance.on('connection', function(conn) {
+                  if (conn && conn.peer) {
+                    window.__WAAU_DATA_CONNECTIONS__.set(String(conn.peer), conn);
+                  }
+                });
+
+                const origConnect = instance.connect ? instance.connect.bind(instance) : null;
+                if (origConnect) {
+                  instance.connect = function(dest, connOpts) {
+                    const c = origConnect(dest, connOpts);
+                    if (c && dest) {
+                      window.__WAAU_DATA_CONNECTIONS__.set(String(dest), c);
+                    }
+                    return c;
+                  };
+                }
 
                 instance.on('disconnected', function() {
                   setTimeout(function() {
@@ -201,14 +253,97 @@ jobs:
             });
 
             // 4. Penyatuan Eksekusi Tombol TERIMA & TOLAK (Layar Kunci / Notifikasi / UI Web)
-            window.__WAAU_PENDING_CALL_DECISION__ = null;
+            function savePendingDecision(decision, callerNrp) {
+              const payload = { decision: decision, callerNrp: callerNrp || '', ts: Date.now() };
+              window.__WAAU_PENDING_CALL_DECISION__ = payload;
+              try { sessionStorage.setItem('__waau_call_decision__', JSON.stringify(payload)); } catch (e) {}
+            }
 
-            function tryClickWebCallButton(keywords) {
-              const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
-              for (const btn of buttons) {
-                const txt = ((btn.innerText || btn.textContent || '') + ' ' + (btn.getAttribute('aria-label') || '') + ' ' + (btn.title || '')).toLowerCase();
-                if (keywords.some(k => txt.includes(k))) {
-                  btn.click();
+            function getPendingDecision() {
+              let p = window.__WAAU_PENDING_CALL_DECISION__;
+              if (!p) {
+                try {
+                  const raw = sessionStorage.getItem('__waau_call_decision__');
+                  if (raw) p = JSON.parse(raw);
+                } catch (e) {}
+              }
+              if (p && (Date.now() - p.ts < 25000)) return p;
+              clearPendingDecision();
+              return null;
+            }
+
+            function clearPendingDecision() {
+              window.__WAAU_PENDING_CALL_DECISION__ = null;
+              try { sessionStorage.removeItem('__waau_call_decision__'); } catch (e) {}
+            }
+
+            function findAndClickButton(keywords, preferColorHint) {
+              const candidates = Array.from(document.querySelectorAll('button, [role="button"], a[role="button"]'));
+              for (const el of candidates) {
+                if (el.offsetParent === null && getComputedStyle(el).position !== 'fixed') continue;
+                const label = (
+                  (el.innerText || el.textContent || '') + ' ' +
+                  (el.getAttribute('aria-label') || '') + ' ' +
+                  (el.getAttribute('data-action') || '') + ' ' +
+                  (el.title || '')
+                ).toLowerCase().trim();
+
+                if (keywords.some(k => label.includes(k))) {
+                  el.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+                  el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+                  el.click();
+                  el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+                  return true;
+                }
+              }
+
+              // Fallback: deteksi tombol bundar hijau/merah pada modal panggilan masuk
+              if (preferColorHint) {
+                for (const el of candidates) {
+                  if (el.offsetParent === null) continue;
+                  const cls = (el.className || '').toString().toLowerCase();
+                  const bg = (getComputedStyle(el).backgroundColor || '').toLowerCase();
+                  if (preferColorHint === 'green' && (cls.includes('green') || cls.includes('emerald') || bg.includes('22, 163, 74') || bg.includes('16, 185, 129'))) {
+                    el.click();
+                    return true;
+                  }
+                  if (preferColorHint === 'red' && (cls.includes('red') || cls.includes('rose') || bg.includes('220, 38, 38') || bg.includes('239, 68, 68'))) {
+                    el.click();
+                    return true;
+                  }
+                }
+              }
+              return false;
+            }
+
+            function executeDecisionNow(decision, callerNrp) {
+              if (decision === 'reject') {
+                let handled = false;
+                if (window.__WAAU_INCOMING_MEDIA_CALLS__.length > 0) {
+                  window.__WAAU_INCOMING_MEDIA_CALLS__.forEach(c => {
+                    try { c.close(); } catch (e) {}
+                    sendRejectSignal(c.peer);
+                  });
+                  window.__WAAU_INCOMING_MEDIA_CALLS__ = [];
+                  handled = true;
+                }
+                if (callerNrp) sendRejectSignal(callerNrp);
+                if (typeof window.__WAAU_NATIVE_REJECT__ === 'function') {
+                  window.__WAAU_NATIVE_REJECT__(callerNrp || '');
+                  handled = true;
+                }
+                if (findAndClickButton(['tolak', 'reject', 'decline', 'tutup panggilan', 'batalkan'], 'red')) {
+                  handled = true;
+                }
+                return handled;
+              }
+
+              if (decision === 'answer') {
+                if (typeof window.__WAAU_NATIVE_ANSWER__ === 'function') {
+                  window.__WAAU_NATIVE_ANSWER__(callerNrp || '');
+                  return true;
+                }
+                if (findAndClickButton(['terima', 'jawab', 'answer', 'accept', 'angkat'], 'green')) {
                   return true;
                 }
               }
@@ -222,44 +357,25 @@ jobs:
                 }
               } catch (e) {}
 
-              window.__WAAU_PENDING_CALL_DECISION__ = {
-                decision: decision,
-                callerNrp: callerNrp || '',
-                ts: Date.now()
-              };
+              savePendingDecision(decision, callerNrp);
 
               window.dispatchEvent(new CustomEvent('waau-native-call-decision', {
                 detail: { decision: decision, callerNrp: callerNrp || '' }
               }));
 
+              if (executeDecisionNow(decision, callerNrp)) {
+                clearPendingDecision();
+                return;
+              }
+
               let attempts = 0;
-              const maxAttempts = 20;
+              const maxAttempts = 60; // Pantau hingga 15 detik saat cold-start
               const timer = setInterval(function() {
                 attempts++;
-                if (decision === 'answer') {
-                  if (typeof window.__WAAU_NATIVE_ANSWER__ === 'function') {
-                    window.__WAAU_NATIVE_ANSWER__(callerNrp || '');
-                    window.__WAAU_PENDING_CALL_DECISION__ = null;
-                    clearInterval(timer);
-                    return;
-                  }
-                  if (tryClickWebCallButton(['terima', 'jawab', 'answer', 'accept'])) {
-                    window.__WAAU_PENDING_CALL_DECISION__ = null;
-                    clearInterval(timer);
-                    return;
-                  }
-                } else if (decision === 'reject') {
-                  if (typeof window.__WAAU_NATIVE_REJECT__ === 'function') {
-                    window.__WAAU_NATIVE_REJECT__(callerNrp || '');
-                    window.__WAAU_PENDING_CALL_DECISION__ = null;
-                    clearInterval(timer);
-                    return;
-                  }
-                  if (tryClickWebCallButton(['tolak', 'reject', 'decline', 'tutup'])) {
-                    window.__WAAU_PENDING_CALL_DECISION__ = null;
-                    clearInterval(timer);
-                    return;
-                  }
+                if (executeDecisionNow(decision, callerNrp)) {
+                  clearPendingDecision();
+                  clearInterval(timer);
+                  return;
                 }
                 if (attempts >= maxAttempts) {
                   clearInterval(timer);
@@ -267,7 +383,7 @@ jobs:
               }, 250);
             };
 
-            // 5. Helper Fitur Modern Setara WhatsApp Terkini (Audio Route, Proximity, PiP, Call State)
+            // 5. Helper Fitur Lengkap Setara WhatsApp Terkini (Audio Route, Bluetooth, PiP, View-Once Security, File Save & Share)
             window.WAAUModern = {
               setCallActive: function(active, isVideo) {
                 try {
@@ -283,11 +399,44 @@ jobs:
                   }
                 } catch (e) {}
               },
+              setBluetoothAudio: function(enabled) {
+                try {
+                  if (window.AndroidBridge && typeof window.AndroidBridge.setBluetoothAudio === 'function') {
+                    window.AndroidBridge.setBluetoothAudio(Boolean(enabled));
+                  }
+                } catch (e) {}
+              },
               enterPiP: function() {
                 try {
                   if (window.AndroidBridge && typeof window.AndroidBridge.enterPiPMode === 'function') {
                     window.AndroidBridge.enterPiPMode();
                   }
+                } catch (e) {}
+              },
+              setSecureScreen: function(enabled) {
+                try {
+                  if (window.AndroidBridge && typeof window.AndroidBridge.setSecureScreen === 'function') {
+                    window.AndroidBridge.setSecureScreen(Boolean(enabled));
+                  }
+                } catch (e) {}
+              },
+              shareText: function(title, text) {
+                try {
+                  if (window.AndroidBridge && typeof window.AndroidBridge.shareText === 'function') {
+                    window.AndroidBridge.shareText(String(title || 'WhatsappAU'), String(text || ''));
+                  }
+                } catch (e) {}
+              },
+              saveBase64File: function(base64Data, fileName, mimeType) {
+                try {
+                  if (window.AndroidBridge && typeof window.AndroidBridge.saveBase64File === 'function') {
+                    window.AndroidBridge.saveBase64File(String(base64Data), String(fileName || 'file_waau'), String(mimeType || 'application/octet-stream'));
+                  }
+                } catch (e) {}
+              },
+              vibrate: function(ms) {
+                try {
+                  if (navigator.vibrate) navigator.vibrate(ms || 35);
                 } catch (e) {}
               },
               stopRingtone: function() {
@@ -366,7 +515,7 @@ jobs:
             done
           fi
 
-      - name: 8. Configure Gradle & AndroidManifest.xml (Safe Android 14 + PiP + Unified Call Receiver)
+      - name: 8. Configure Gradle & AndroidManifest.xml (Safe Android 14 + PiP + Front IncomingCall + Unified Receiver)
         run: |
           python3 - << 'EOF'
           import os
@@ -443,7 +592,7 @@ jobs:
                   <activity
                       android:name=".IncomingCallActivity"
                       android:exported="true"
-                      android:launchMode="singleTop"
+                      android:launchMode="singleInstance"
                       android:excludeFromRecents="true"
                       android:showWhenLocked="true"
                       android:showOnLockScreen="true"
@@ -494,12 +643,12 @@ jobs:
               f.write(mf)
           EOF
 
-      - name: 9. Generate Native Tactical Java Classes (Unified TOLAK/TERIMA + WA Modern Features)
+      - name: 9. Generate Native Tactical Java Classes (Front Swa Bhuwana Logo + Reliable TOLAK/TERIMA + WA Modern Features)
         run: |
           JAVA_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$JAVA_DIR"
 
-          # A. MainActivity.java (PiP Video Call + Proximity Sensor + Audio Router + File Chooser + Unified Decision)
+          # A. MainActivity.java
           cat << 'EOF' > "$JAVA_DIR/MainActivity.java"
           package id.mil.tniau.whatsappau;
 
@@ -512,14 +661,18 @@ jobs:
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
+          import android.media.AudioDeviceInfo;
           import android.media.AudioManager;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
+          import android.os.Environment;
           import android.os.Handler;
           import android.os.Looper;
           import android.os.PowerManager;
+          import android.provider.MediaStore;
           import android.provider.Settings;
+          import android.util.Base64;
           import android.util.Rational;
           import android.view.View;
           import android.view.WindowManager;
@@ -530,9 +683,13 @@ jobs:
           import android.webkit.WebChromeClient;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Toast;
           import androidx.core.app.ActivityCompat;
           import androidx.core.content.ContextCompat;
           import com.getcapacitor.BridgeActivity;
+          import java.io.File;
+          import java.io.FileOutputStream;
           import java.util.ArrayList;
           import java.util.List;
 
@@ -542,6 +699,10 @@ jobs:
               private static volatile long activeOutgoingTimestamp = 0L;
               private static volatile boolean isInActiveCall = false;
               private static volatile boolean isInVideoCall = false;
+
+              private static volatile String pendingCallDecision = "";
+              private static volatile String pendingCallerNrp = "";
+              private static volatile long pendingDecisionTimestamp = 0L;
 
               private int permissionStep = 0;
               private PowerManager.WakeLock proximityWakeLock = null;
@@ -562,15 +723,22 @@ jobs:
                   return nrp != null && activeOutgoingNrp.equalsIgnoreCase(nrp.trim());
               }
 
+              public static void storePendingDecision(String decision, String callerNrp) {
+                  pendingCallDecision = decision != null ? decision : "";
+                  pendingCallerNrp = callerNrp != null ? callerNrp : "";
+                  pendingDecisionTimestamp = System.currentTimeMillis();
+              }
+
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
                   try { applyLockScreenFlags(); } catch (Exception ignored) {}
+                  try { handleIncomingIntent(getIntent()); } catch (Exception ignored) {}
                   new Handler(Looper.getMainLooper()).postDelayed(() -> {
                       try { setupWebViewBridge(); } catch (Exception ignored) {}
                       try { startKeepAliveService(); } catch (Exception ignored) {}
+                      try { replayPendingDecision(); } catch (Exception ignored) {}
                   }, 450);
-                  try { handleIncomingIntent(getIntent()); } catch (Exception ignored) {}
               }
 
               @Override
@@ -588,8 +756,9 @@ jobs:
                   new Handler(Looper.getMainLooper()).postDelayed(() -> {
                       try { setupWebViewBridge(); } catch (Exception ignored) {}
                       try { startKeepAliveService(); } catch (Exception ignored) {}
+                      try { replayPendingDecision(); } catch (Exception ignored) {}
                       try { requestAllAuthorizationsSequentially(); } catch (Exception ignored) {}
-                  }, 550);
+                  }, 400);
               }
 
               @Override
@@ -807,9 +976,16 @@ jobs:
                                   }
                                   fileUploadCallback = filePathCallback;
                                   try {
-                                      Intent intent = fileChooserParams.createIntent();
-                                      intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-                                      startActivityForResult(intent, FILE_CHOOSER_REQ);
+                                      Intent contentIntent = fileChooserParams.createIntent();
+                                      contentIntent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+
+                                      Intent cameraIntent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+                                      Intent chooser = new Intent(Intent.ACTION_CHOOSER);
+                                      chooser.putExtra(Intent.EXTRA_INTENT, contentIntent);
+                                      chooser.putExtra(Intent.EXTRA_TITLE, "Pilih Media / Dokumen");
+                                      chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, new Intent[]{cameraIntent});
+
+                                      startActivityForResult(chooser, FILE_CHOOSER_REQ);
                                       return true;
                                   } catch (Exception e) {
                                       fileUploadCallback = null;
@@ -827,12 +1003,24 @@ jobs:
                   String callerNrp = intent.getStringExtra("callerNrp");
 
                   if ("answer".equals(action) || "reject".equals(action)) {
-                      final String safeAction = action;
-                      final String safeNrp = callerNrp != null ? callerNrp.replace("'", "") : "";
-                      new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                          evalJs("if(typeof window.__WAAU_DISPATCH_UNIFIED_CALL__==='function'){window.__WAAU_DISPATCH_UNIFIED_CALL__('" + safeAction + "','" + safeNrp + "');}");
-                      }, 350);
+                      storePendingDecision(action, callerNrp);
+                      replayPendingDecision();
                   }
+              }
+
+              private void replayPendingDecision() {
+                  if (pendingCallDecision.isEmpty()) return;
+                  if (System.currentTimeMillis() - pendingDecisionTimestamp > 25000L) {
+                      pendingCallDecision = "";
+                      return;
+                  }
+                  final String safeAction = pendingCallDecision;
+                  final String safeNrp = pendingCallerNrp.replace("'", "");
+                  pendingCallDecision = "";
+
+                  new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                      evalJs("if(typeof window.__WAAU_DISPATCH_UNIFIED_CALL__==='function'){window.__WAAU_DISPATCH_UNIFIED_CALL__('" + safeAction + "','" + safeNrp + "');}");
+                  }, 250);
               }
 
               private void evalJs(String js) {
@@ -880,9 +1068,54 @@ jobs:
                               AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
                               if (am != null) {
                                   am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                      if (enabled) {
+                                          for (AudioDeviceInfo dev : am.getAvailableCommunicationDevices()) {
+                                              if (dev.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                                                  am.setCommunicationDevice(dev);
+                                                  break;
+                                              }
+                                          }
+                                      } else {
+                                          am.clearCommunicationDevice();
+                                      }
+                                  }
                                   am.setSpeakerphoneOn(enabled);
                               }
                               updateProximitySensor(isInActiveCall && !enabled);
+                          } catch (Exception ignored) {}
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void setBluetoothAudio(boolean enabled) {
+                      runOnUiThread(() -> {
+                          try {
+                              AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                              if (am != null) {
+                                  am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                      if (enabled) {
+                                          for (AudioDeviceInfo dev : am.getAvailableCommunicationDevices()) {
+                                              if (dev.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || dev.getType() == AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                                                  am.setCommunicationDevice(dev);
+                                                  break;
+                                              }
+                                          }
+                                      } else {
+                                          am.clearCommunicationDevice();
+                                      }
+                                  } else {
+                                      if (enabled) {
+                                          am.startBluetoothSco();
+                                          am.setBluetoothScoOn(true);
+                                      } else {
+                                          am.stopBluetoothSco();
+                                          am.setBluetoothScoOn(false);
+                                      }
+                                  }
+                                  updateProximitySensor(!enabled && isInActiveCall);
+                              }
                           } catch (Exception ignored) {}
                       });
                   }
@@ -902,6 +1135,48 @@ jobs:
                   }
 
                   @JavascriptInterface
+                  public void setSecureScreen(boolean enabled) {
+                      runOnUiThread(() -> {
+                          if (enabled) {
+                              getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                          } else {
+                              getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void shareText(String title, String text) {
+                      runOnUiThread(() -> {
+                          try {
+                              Intent sendIntent = new Intent(Intent.ACTION_SEND);
+                              sendIntent.setType("text/plain");
+                              sendIntent.putExtra(Intent.EXTRA_SUBJECT, title);
+                              sendIntent.putExtra(Intent.EXTRA_TEXT, text);
+                              startActivity(Intent.createChooser(sendIntent, "Bagikan via WhatsappAU"));
+                          } catch (Exception ignored) {}
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void saveBase64File(String base64Data, String fileName, String mimeType) {
+                      try {
+                          String cleanBase64 = base64Data.contains(",") ? base64Data.split(",")[1] : base64Data;
+                          byte[] bytes = Base64.decode(cleanBase64, Base64.DEFAULT);
+                          File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                          if (!dir.exists()) dir.mkdirs();
+                          File out = new File(dir, fileName);
+                          FileOutputStream fos = new FileOutputStream(out);
+                          fos.write(bytes);
+                          fos.flush();
+                          fos.close();
+                          runOnUiThread(() -> Toast.makeText(MainActivity.this, "Tersimpan di Download: " + fileName, Toast.LENGTH_SHORT).show());
+                      } catch (Exception e) {
+                          runOnUiThread(() -> Toast.makeText(MainActivity.this, "Gagal menyimpan berkas", Toast.LENGTH_SHORT).show());
+                      }
+                  }
+
+                  @JavascriptInterface
                   public void saveFcmToken(String token) {
                       getSharedPreferences("waau_prefs", MODE_PRIVATE)
                           .edit()
@@ -912,14 +1187,17 @@ jobs:
           }
           EOF
 
-          # B. CallActionReceiver.java (Penyatuan Jalur Eksekusi Tombol TOLAK & TERIMA dari Layar Kunci maupun Notifikasi)
+          # B. CallActionReceiver.java (Penyatuan Jalur Eksekusi Tombol TOLAK & TERIMA + Android 14 Background Start)
           cat << 'EOF' > "$JAVA_DIR/CallActionReceiver.java"
           package id.mil.tniau.whatsappau;
 
+          import android.app.ActivityOptions;
           import android.app.NotificationManager;
           import android.content.BroadcastReceiver;
           import android.content.Context;
           import android.content.Intent;
+          import android.os.Build;
+          import android.os.Bundle;
 
           public class CallActionReceiver extends BroadcastReceiver {
               public static final String ACTION_CALL_DECISION = "id.mil.tniau.whatsappau.ACTION_CALL_DECISION";
@@ -933,6 +1211,7 @@ jobs:
                   String callType = intent.getStringExtra("callType");
 
                   MyFirebaseMessagingService.stopCallRingtone();
+                  MainActivity.storePendingDecision(decision != null ? decision : "answer", callerNrp);
 
                   NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
                   if (nm != null) nm.cancel(202);
@@ -947,22 +1226,37 @@ jobs:
                   mainIntent.addFlags(
                       Intent.FLAG_ACTIVITY_NEW_TASK |
                       Intent.FLAG_ACTIVITY_SINGLE_TOP |
+                      Intent.FLAG_ACTIVITY_CLEAR_TOP |
                       Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                   );
                   mainIntent.putExtra("waau_call_action", decision != null ? decision : "answer");
                   mainIntent.putExtra("callerName", callerName != null ? callerName : "");
                   mainIntent.putExtra("callerNrp", callerNrp != null ? callerNrp : "");
                   mainIntent.putExtra("callType", callType != null ? callType : "audio");
-                  context.startActivity(mainIntent);
+
+                  try {
+                      if (Build.VERSION.SDK_INT >= 34) {
+                          ActivityOptions opts = ActivityOptions.makeBasic();
+                          opts.setPendingIntentBackgroundActivityStartMode(
+                              ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                          );
+                          Bundle bundle = opts.toBundle();
+                          context.startActivity(mainIntent, bundle);
+                      } else {
+                          context.startActivity(mainIntent);
+                      }
+                  } catch (Exception e) {
+                      try { context.startActivity(mainIntent); } catch (Exception ignored) {}
+                  }
               }
           }
           EOF
 
-          # C. MyFirebaseMessagingService.java (Notifikasi & Layar Kunci dengan Tombol TOLAK / TERIMA Seragam)
+          # C. MyFirebaseMessagingService.java (Selalu Munculkan Layar Logo Swa Bhuwana Paksa di Paling Depan)
           cat << 'EOF' > "$JAVA_DIR/MyFirebaseMessagingService.java"
           package id.mil.tniau.whatsappau;
 
-          import android.app.KeyguardManager;
+          import android.app.ActivityOptions;
           import android.app.Notification;
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
@@ -985,8 +1279,8 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              public static final String CALL_LOCK_CHANNEL_ID = "waau_lockscreen_call_v7";
-              public static final String MSG_CHANNEL_ID = "waau_messages_v7";
+              public static final String CALL_LOCK_CHANNEL_ID = "waau_lockscreen_call_v8";
+              public static final String MSG_CHANNEL_ID = "waau_messages_v8";
 
               private static volatile MediaPlayer activeMediaPlayer = null;
               private static volatile Vibrator activeVibrator = null;
@@ -1075,7 +1369,6 @@ jobs:
                       PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                   );
 
-                  // Tombol Seragam TOLAK & TERIMA pada Notifikasi
                   Intent rejectIntent = new Intent(ctx, CallActionReceiver.class);
                   rejectIntent.setAction(CallActionReceiver.ACTION_CALL_DECISION);
                   rejectIntent.putExtra("waau_call_action", "reject");
@@ -1130,16 +1423,19 @@ jobs:
                       manager.notify(202, lockBuilder.build());
                   }
 
-                  KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
-                  PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
-                  boolean isScreenLockedOrOff = (km != null && km.isKeyguardLocked()) || (pm != null && !pm.isInteractive());
-
-                  if (!MainActivity.isAppInForeground || isScreenLockedOrOff) {
-                      try {
-                          if (IncomingCallActivity.activeInstance == null) {
-                              ctx.startActivity(fullScreenIntent);
-                          }
-                      } catch (Exception ignored) {}
+                  // SELALU tampilkan layar Logo Swa Bhuwana Paksa di paling depan (baik layar terkunci maupun saat app terbuka)
+                  try {
+                      if (Build.VERSION.SDK_INT >= 34) {
+                          ActivityOptions opts = ActivityOptions.makeBasic();
+                          opts.setPendingIntentBackgroundActivityStartMode(
+                              ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                          );
+                          ctx.startActivity(fullScreenIntent, opts.toBundle());
+                      } else {
+                          ctx.startActivity(fullScreenIntent);
+                      }
+                  } catch (Exception e) {
+                      try { ctx.startActivity(fullScreenIntent); } catch (Exception ignored) {}
                   }
               }
 
@@ -1283,7 +1579,7 @@ jobs:
           }
           EOF
 
-          # D. IncomingCallActivity.java (Hanya 2 Tombol Besar Terpadu: TOLAK & TERIMA)
+          # D. IncomingCallActivity.java (Logo Swa Bhuwana Paksa di Lapisan Paling Depan + Tombol TOLAK & TERIMA Aktif Penuh)
           cat << 'EOF' > "$JAVA_DIR/IncomingCallActivity.java"
           package id.mil.tniau.whatsappau;
 
@@ -1291,7 +1587,9 @@ jobs:
           import android.animation.ObjectAnimator;
           import android.animation.ValueAnimator;
           import android.app.Activity;
+          import android.app.ActivityOptions;
           import android.app.KeyguardManager;
+          import android.app.NotificationManager;
           import android.content.Context;
           import android.content.Intent;
           import android.graphics.Color;
@@ -1317,12 +1615,14 @@ jobs:
               private String callerName = "Panggilan Masuk";
               private String callerNrp = "";
               private String callType = "audio";
+              private boolean decisionDispatched = false;
               private final List<AnimatorSet> activeAnimators = new ArrayList<>();
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
                   activeInstance = this;
+                  decisionDispatched = false;
 
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                       setShowWhenLocked(true);
@@ -1345,6 +1645,7 @@ jobs:
               protected void onNewIntent(Intent intent) {
                   super.onNewIntent(intent);
                   setIntent(intent);
+                  decisionDispatched = false;
                   extractExtras(intent);
                   buildTacticalLayout();
               }
@@ -1373,29 +1674,9 @@ jobs:
                   root.setOrientation(LinearLayout.VERTICAL);
                   root.setGravity(Gravity.CENTER_HORIZONTAL);
                   root.setBackgroundColor(Color.parseColor("#0A1114"));
-                  root.setPadding(44, 80, 44, 60);
+                  root.setPadding(44, 72, 44, 52);
 
-                  TextView tvCaller = new TextView(this);
-                  String headerText = callerNrp.isEmpty() ? callerName.toUpperCase() : (callerName.toUpperCase() + " / " + callerNrp);
-                  tvCaller.setText(headerText);
-                  tvCaller.setTextColor(Color.parseColor("#F1F5F9"));
-                  tvCaller.setTextSize(25f);
-                  tvCaller.setTypeface(Typeface.DEFAULT_BOLD);
-                  tvCaller.setGravity(Gravity.CENTER);
-                  root.addView(tvCaller);
-
-                  TextView tvSub = new TextView(this);
-                  tvSub.setText("video".equalsIgnoreCase(callType) ? "PANGGILAN VIDEO MASUK..." : "PANGGILAN SUARA MASUK...");
-                  tvSub.setTextColor(Color.parseColor("#34D399"));
-                  tvSub.setTextSize(14f);
-                  tvSub.setTypeface(Typeface.DEFAULT_BOLD);
-                  tvSub.setGravity(Gravity.CENTER);
-                  tvSub.setPadding(0, 10, 0, 0);
-                  root.addView(tvSub);
-
-                  View topSpacer = new View(this);
-                  root.addView(topSpacer, new LinearLayout.LayoutParams(1, 0, 1.0f));
-
+                  // Bagian Atas: Logo Swa Bhuwana Paksa & Gelombang Radar Ditempatkan di Paling Depan
                   FrameLayout pulseContainer = new FrameLayout(this);
                   int boxSize = 540;
                   LinearLayout.LayoutParams containerParams = new LinearLayout.LayoutParams(boxSize, boxSize);
@@ -1437,8 +1718,10 @@ jobs:
                   } else {
                       ivLogo.setImageResource(android.R.drawable.sym_def_app_icon);
                   }
-                  FrameLayout.LayoutParams logoParams = new FrameLayout.LayoutParams(290, 290, Gravity.CENTER);
+                  ivLogo.setElevation(24f);
+                  FrameLayout.LayoutParams logoParams = new FrameLayout.LayoutParams(310, 310, Gravity.CENTER);
                   pulseContainer.addView(ivLogo, logoParams);
+                  ivLogo.bringToFront();
 
                   ObjectAnimator logoBeatX = ObjectAnimator.ofFloat(ivLogo, "scaleX", 0.96f, 1.07f, 0.96f);
                   ObjectAnimator logoBeatY = ObjectAnimator.ofFloat(ivLogo, "scaleY", 0.96f, 1.07f, 0.96f);
@@ -1453,10 +1736,37 @@ jobs:
 
                   root.addView(pulseContainer, containerParams);
 
+                  TextView tvMotto = new TextView(this);
+                  tvMotto.setText("SWA BHUWANA PAKSA  •  AES-256-GCM");
+                  tvMotto.setTextColor(Color.parseColor("#F59E0B"));
+                  tvMotto.setTextSize(12f);
+                  tvMotto.setTypeface(Typeface.DEFAULT_BOLD);
+                  tvMotto.setGravity(Gravity.CENTER);
+                  tvMotto.setPadding(0, 4, 0, 14);
+                  root.addView(tvMotto);
+
+                  TextView tvCaller = new TextView(this);
+                  String headerText = callerNrp.isEmpty() ? callerName.toUpperCase() : (callerName.toUpperCase() + " / " + callerNrp);
+                  tvCaller.setText(headerText);
+                  tvCaller.setTextColor(Color.parseColor("#F1F5F9"));
+                  tvCaller.setTextSize(24f);
+                  tvCaller.setTypeface(Typeface.DEFAULT_BOLD);
+                  tvCaller.setGravity(Gravity.CENTER);
+                  root.addView(tvCaller);
+
+                  TextView tvSub = new TextView(this);
+                  tvSub.setText("video".equalsIgnoreCase(callType) ? "PANGGILAN VIDEO MASUK..." : "PANGGILAN SUARA MASUK...");
+                  tvSub.setTextColor(Color.parseColor("#34D399"));
+                  tvSub.setTextSize(14f);
+                  tvSub.setTypeface(Typeface.DEFAULT_BOLD);
+                  tvSub.setGravity(Gravity.CENTER);
+                  tvSub.setPadding(0, 8, 0, 0);
+                  root.addView(tvSub);
+
                   LinearLayout eqRow = new LinearLayout(this);
                   eqRow.setOrientation(LinearLayout.HORIZONTAL);
                   eqRow.setGravity(Gravity.CENTER);
-                  eqRow.setPadding(0, 12, 0, 16);
+                  eqRow.setPadding(0, 18, 0, 16);
 
                   float[] maxHeights = new float[]{1.8f, 3.0f, 4.2f, 5.0f, 4.2f, 3.0f, 1.8f};
                   long[] eqDurations = new long[]{380L, 310L, 440L, 290L, 420L, 330L, 390L};
@@ -1482,23 +1792,6 @@ jobs:
                   }
                   root.addView(eqRow);
 
-                  TextView tvAppTitle = new TextView(this);
-                  tvAppTitle.setText("WhatsappAU");
-                  tvAppTitle.setTextColor(Color.parseColor("#34D399"));
-                  tvAppTitle.setTextSize(30f);
-                  tvAppTitle.setTypeface(Typeface.DEFAULT_BOLD);
-                  tvAppTitle.setGravity(Gravity.CENTER);
-                  root.addView(tvAppTitle);
-
-                  TextView tvMotto = new TextView(this);
-                  tvMotto.setText("SWA BHUWANA PAKSA  •  AES-256-GCM");
-                  tvMotto.setTextColor(Color.parseColor("#94A3B8"));
-                  tvMotto.setTextSize(12f);
-                  tvMotto.setTypeface(Typeface.DEFAULT_BOLD);
-                  tvMotto.setGravity(Gravity.CENTER);
-                  tvMotto.setPadding(0, 6, 0, 0);
-                  root.addView(tvMotto);
-
                   View bottomSpacer = new View(this);
                   root.addView(bottomSpacer, new LinearLayout.LayoutParams(1, 0, 1.0f));
 
@@ -1506,7 +1799,7 @@ jobs:
                   LinearLayout btnRow = new LinearLayout(this);
                   btnRow.setOrientation(LinearLayout.HORIZONTAL);
                   btnRow.setGravity(Gravity.CENTER);
-                  btnRow.setPadding(16, 12, 16, 32);
+                  btnRow.setPadding(12, 12, 12, 28);
 
                   Button btnReject = createUnifiedButton("TOLAK", "#DC2626");
                   btnReject.setOnClickListener(v -> dispatchUnifiedDecision("reject"));
@@ -1514,8 +1807,8 @@ jobs:
                   Button btnAnswer = createUnifiedButton("TERIMA", "#16A34A");
                   btnAnswer.setOnClickListener(v -> dispatchUnifiedDecision("answer"));
 
-                  LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, 156, 1.0f);
-                  bp.setMargins(20, 0, 20, 0);
+                  LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, 160, 1.0f);
+                  bp.setMargins(18, 0, 18, 0);
 
                   btnRow.addView(btnReject, bp);
                   btnRow.addView(btnAnswer, bp);
@@ -1525,7 +1818,7 @@ jobs:
                   ));
 
                   TextView tvFooter1 = new TextView(this);
-                  tvFooter1.setText("TNI ANGKATAN UDARA");
+                  tvFooter1.setText("WhatsappAU  •  TNI ANGKATAN UDARA");
                   tvFooter1.setTextColor(Color.parseColor("#64748B"));
                   tvFooter1.setTextSize(13f);
                   tvFooter1.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1546,24 +1839,53 @@ jobs:
                   Button b = new Button(this);
                   b.setText(label);
                   b.setTextColor(Color.WHITE);
-                  b.setTextSize(16f);
+                  b.setTextSize(17f);
                   b.setTypeface(Typeface.DEFAULT_BOLD);
+                  b.setAllCaps(true);
+                  b.setElevation(12f);
                   GradientDrawable bg = new GradientDrawable();
                   bg.setColor(Color.parseColor(hexColor));
-                  bg.setCornerRadius(78f);
+                  bg.setCornerRadius(80f);
                   b.setBackground(bg);
                   return b;
               }
 
               private void dispatchUnifiedDecision(String action) {
+                  if (decisionDispatched) return;
+                  decisionDispatched = true;
                   clearAnimations();
-                  Intent decisionIntent = new Intent(this, CallActionReceiver.class);
-                  decisionIntent.setAction(CallActionReceiver.ACTION_CALL_DECISION);
-                  decisionIntent.putExtra("waau_call_action", action);
-                  decisionIntent.putExtra("callerName", callerName);
-                  decisionIntent.putExtra("callerNrp", callerNrp);
-                  decisionIntent.putExtra("callType", callType);
-                  sendBroadcast(decisionIntent);
+
+                  MyFirebaseMessagingService.stopCallRingtone();
+                  MainActivity.storePendingDecision(action, callerNrp);
+
+                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                  if (nm != null) nm.cancel(202);
+
+                  Intent mainIntent = new Intent(this, MainActivity.class);
+                  mainIntent.addFlags(
+                      Intent.FLAG_ACTIVITY_NEW_TASK |
+                      Intent.FLAG_ACTIVITY_SINGLE_TOP |
+                      Intent.FLAG_ACTIVITY_CLEAR_TOP |
+                      Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                  );
+                  mainIntent.putExtra("waau_call_action", action);
+                  mainIntent.putExtra("callerName", callerName);
+                  mainIntent.putExtra("callerNrp", callerNrp);
+                  mainIntent.putExtra("callType", callType);
+
+                  try {
+                      if (Build.VERSION.SDK_INT >= 34) {
+                          ActivityOptions opts = ActivityOptions.makeBasic();
+                          opts.setPendingIntentBackgroundActivityStartMode(
+                              ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                          );
+                          startActivity(mainIntent, opts.toBundle());
+                      } else {
+                          startActivity(mainIntent);
+                      }
+                  } catch (Exception e) {
+                      try { startActivity(mainIntent); } catch (Exception ignored) {}
+                  }
                   finish();
               }
 
