@@ -1,0 +1,258 @@
+import React, { useState } from 'react';
+import { UserProfile } from '../types';
+import {
+  Search,
+  UserPlus,
+  QrCode,
+  Users,
+  Phone,
+  Video,
+  MessageSquare,
+  Lock,
+} from 'lucide-react';
+
+interface ContactsTabProps {
+  contacts: UserProfile[];
+  onlinePeers?: Record<string, boolean>;
+  darkMode: boolean;
+  onSelectContactChat: (contact: UserProfile) => void;
+  onStartCall: (peerId: string, name: string, type: 'voice' | 'video') => void;
+  onOpenNewChatMode: (mode: 'add' | 'scan' | 'group') => void;
+}
+
+export const ContactsTab: React.FC<ContactsTabProps> = ({
+  contacts,
+  onlinePeers = {},
+  darkMode,
+  onSelectContactChat,
+  onStartCall,
+  onOpenNewChatMode,
+}) => {
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const filteredContacts = [...contacts]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .filter((c) => {
+      const q = searchQuery.toLowerCase().trim();
+      if (!q) return true;
+      return (
+        c.name.toLowerCase().includes(q) ||
+        c.id.toLowerCase().includes(q) ||
+        (c.unit && c.unit.toLowerCase().includes(q)) ||
+        (c.rank && c.rank.toLowerCase().includes(q))
+      );
+    });
+
+  const getInitial = (name: string) => (name || 'P').trim().charAt(0).toUpperCase();
+
+  return (
+    <div className="flex flex-col h-full relative overflow-hidden">
+      {/* Search Bar */}
+      <div className={`px-4 pt-2 pb-2.5 sticky top-0 z-20 ${darkMode ? 'bg-[#111B21]' : 'bg-white'}`}>
+        <div
+          className={`flex items-center gap-2 px-3 py-2 rounded-xl border transition-colors ${
+            darkMode
+              ? 'bg-[#202C33] border-[#222D34] text-gray-200'
+              : 'bg-[#F0F2F5] border-gray-100 text-gray-800'
+          }`}
+        >
+          <Search className="w-4 h-4 text-gray-400 flex-shrink-0" />
+          <input
+            type="text"
+            placeholder="Cari nama, satuan, atau NRP kontak..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            className="bg-transparent text-sm w-full focus:outline-none placeholder-gray-400"
+          />
+        </div>
+      </div>
+
+      {/* Scrollable Content */}
+      <div className="flex-1 overflow-y-auto overflow-x-hidden pb-20">
+        {/* Quick Contact Actions */}
+        <div className="px-3 pb-3 space-y-1">
+          <button
+            type="button"
+            onClick={() => onOpenNewChatMode('add')}
+            className={`w-full flex items-center gap-3.5 p-2.5 rounded-xl transition-colors text-left min-h-[56px] ${
+              darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-50'
+            }`}
+          >
+            <div className="w-11 h-11 rounded-full bg-[#00A884] text-white flex items-center justify-center shadow-sm flex-shrink-0">
+              <UserPlus className="w-5 h-5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <h3 className={`text-[15px] font-semibold ${darkMode ? 'text-[#E9EDEF]' : 'text-[#111B21]'}`}>
+                Tambah Kontak NRP Baru
+              </h3>
+              <p className="text-xs text-gray-400 truncate">Masukkan 6 digit NRP rekan prajurit</p>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenNewChatMode('scan')}
+            className={`w-full flex items-center gap-3.5 p-2.5 rounded-xl transition-colors text-left min-h-[56px] ${
+              darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-50'
+            }`}
+          >
+            <div className="w-11 h-11 rounded-full bg-[#005C4B] text-[#25D366] border border-[#00A884]/30 flex items-center justify-center flex-shrink-0">
+              <QrCode className="w-5 h-5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <h3 className={`text-[15px] font-semibold ${darkMode ? 'text-[#E9EDEF]' : 'text-[#111B21]'}`}>
+                Scan QR NRP Prajurit
+              </h3>
+              <p className="text-xs text-gray-400 truncate">Pindai kartu identitas QR rekan secara instan</p>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenNewChatMode('group')}
+            className={`w-full flex items-center gap-3.5 p-2.5 rounded-xl transition-colors text-left min-h-[56px] ${
+              darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-50'
+            }`}
+          >
+            <div className="w-11 h-11 rounded-full bg-[#202C33] text-[#00A884] border border-[#374248] flex items-center justify-center flex-shrink-0">
+              <Users className="w-5 h-5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <h3 className={`text-[15px] font-semibold ${darkMode ? 'text-[#E9EDEF]' : 'text-[#111B21]'}`}>
+                Grup Satuan Baru
+              </h3>
+              <p className="text-xs text-gray-400 truncate">Buat ruang komunikasi taktis multi-NRP</p>
+            </div>
+          </button>
+        </div>
+
+        {/* Section Header */}
+        <div
+          className={`px-4 py-2 border-y text-xs font-semibold tracking-wide ${
+            darkMode
+              ? 'bg-[#0B141A]/60 border-[#222D34] text-gray-400'
+              : 'bg-gray-50 border-gray-100 text-gray-500'
+          }`}
+        >
+          Kontak di WhatsappAU ({filteredContacts.length})
+        </div>
+
+        {/* Contacts List */}
+        {filteredContacts.length === 0 ? (
+          <div className="flex flex-col items-center justify-center py-14 px-6 text-center text-gray-400">
+            <Users className="w-11 h-11 text-gray-600 mb-3" />
+            <p className="text-sm font-medium text-gray-300">
+              {searchQuery ? 'Kontak tidak ditemukan' : 'Belum ada kontak tersimpan'}
+            </p>
+            <p className="text-xs mt-1 text-gray-500">
+              Tambahkan rekan melalui 6 digit NRP atau pindai QR Code.
+            </p>
+          </div>
+        ) : (
+          <div className="divide-y divide-gray-100 dark:divide-[#222D34]">
+            {filteredContacts.map((c) => {
+              const isOnline = onlinePeers[c.id] ?? c.isOnline ?? false;
+              return (
+                <div
+                  key={c.id}
+                  onClick={() => onSelectContactChat(c)}
+                  className={`flex items-center justify-between gap-2 px-4 py-3 cursor-pointer transition-colors ${
+                    darkMode ? 'hover:bg-[#202C33]/60 active:bg-[#202C33]' : 'hover:bg-gray-50'
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <div className="relative flex-shrink-0">
+                      {c.avatar ? (
+                        <img
+                          src={c.avatar}
+                          alt={c.name}
+                          className="w-12 h-12 rounded-full object-cover border border-gray-700"
+                        />
+                      ) : (
+                        <div className="w-12 h-12 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-lg">
+                          {getInitial(c.name)}
+                        </div>
+                      )}
+                      {isOnline && (
+                        <span className="absolute bottom-0 right-0 w-3.5 h-3.5 bg-[#25D366] border-2 border-white dark:border-[#111B21] rounded-full" />
+                      )}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <h4
+                        className={`text-[15px] font-semibold truncate ${
+                          darkMode ? 'text-[#E9EDEF]' : 'text-[#111B21]'
+                        }`}
+                      >
+                        {c.name}
+                      </h4>
+                      <div className="flex items-center gap-1.5 text-xs text-gray-400 mt-0.5 truncate">
+                        <span className="font-mono tabular-nums text-[#00A884]">NRP {c.id}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="truncate">{c.unit || c.rank || 'TNI AU'}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Quick Call & Chat Actions */}
+                  <div className="flex items-center gap-0.5 flex-shrink-0" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      onClick={() => onSelectContactChat(c)}
+                      className={`min-w-[42px] min-h-[42px] rounded-full flex items-center justify-center text-[#00A884] transition-colors ${
+                        darkMode ? 'hover:bg-[#2A3942]' : 'hover:bg-gray-100'
+                      }`}
+                      title="Kirim Pesan"
+                    >
+                      <MessageSquare className="w-[18px] h-[18px]" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onStartCall(c.id, c.name, 'voice')}
+                      className={`min-w-[42px] min-h-[42px] rounded-full flex items-center justify-center text-[#00A884] transition-colors ${
+                        darkMode ? 'hover:bg-[#2A3942]' : 'hover:bg-gray-100'
+                      }`}
+                      title="Panggilan Suara"
+                    >
+                      <Phone className="w-[18px] h-[18px]" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onStartCall(c.id, c.name, 'video')}
+                      className={`min-w-[42px] min-h-[42px] rounded-full flex items-center justify-center text-[#00A884] transition-colors ${
+                        darkMode ? 'hover:bg-[#2A3942]' : 'hover:bg-gray-100'
+                      }`}
+                      title="Panggilan Video"
+                    >
+                      <Video className="w-[18px] h-[18px]" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Floating Add Contact Button */}
+      <button
+        type="button"
+        onClick={() => onOpenNewChatMode('add')}
+        className="absolute bottom-12 right-5 w-14 h-14 bg-[#00A884] hover:bg-[#008f72] text-white rounded-2xl shadow-xl flex items-center justify-center transition-transform active:scale-95 z-30"
+        title="Tambah Kontak NRP"
+      >
+        <UserPlus className="w-6 h-6" />
+      </button>
+
+      {/* Footer note */}
+      <div
+        className={`py-2 px-4 text-center text-[11px] border-t flex items-center justify-center gap-1.5 ${
+          darkMode ? 'bg-[#111B21] border-[#222D34] text-gray-500' : 'bg-gray-50 border-gray-200 text-gray-500'
+        }`}
+      >
+        <Lock className="w-3 h-3 text-[#008069]" />
+        <span>Direktori P2P tersimpan lokal &amp; terenkripsi</span>
+      </div>
+    </div>
+  );
+};

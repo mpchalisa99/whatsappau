@@ -1,6 +1,6 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { CallRecord, UserProfile } from '../types';
-import { Phone, Video, ArrowDownLeft, ArrowUpRight, Plus } from 'lucide-react';
+import { Phone, Video, ArrowDownLeft, ArrowUpRight, PhoneMissed, Plus, Trash2 } from 'lucide-react';
 
 interface CallsTabProps {
   calls: CallRecord[];
@@ -8,6 +8,7 @@ interface CallsTabProps {
   darkMode: boolean;
   onStartCall: (peerId: string, name: string, type: 'voice' | 'video') => void;
   onOpenNewCall: () => void;
+  onClearCalls?: () => void;
 }
 
 export const CallsTab: React.FC<CallsTabProps> = ({
@@ -16,8 +17,19 @@ export const CallsTab: React.FC<CallsTabProps> = ({
   darkMode,
   onStartCall,
   onOpenNewCall,
+  onClearCalls,
 }) => {
-  const sortedCalls = [...calls].sort((a, b) => b.timestamp - a.timestamp);
+  const [filter, setFilter] = useState<'all' | 'incoming' | 'outgoing' | 'missed'>('all');
+
+  const sortedCalls = [...calls]
+    .sort((a, b) => b.timestamp - a.timestamp)
+    .filter((call) => {
+      const isMissed = call.direction === 'missed' || call.status === 'missed' || call.status === 'rejected';
+      if (filter === 'missed') return isMissed;
+      if (filter === 'incoming') return call.direction === 'incoming' && !isMissed;
+      if (filter === 'outgoing') return call.direction === 'outgoing';
+      return true;
+    });
 
   const formatCallTime = (ts: number) => {
     const d = new Date(ts);
@@ -45,111 +57,179 @@ export const CallsTab: React.FC<CallsTabProps> = ({
     return null;
   };
 
+  const getDirectionLabel = (call: CallRecord, isMissed: boolean) => {
+    if (isMissed) return 'Panggilan Tak Terjawab';
+    if (call.direction === 'outgoing') return 'Panggilan Keluar';
+    return 'Panggilan Masuk';
+  };
+
+  const getInitial = (name: string) => (name || 'P').trim().charAt(0).toUpperCase();
+
   return (
-    <div className="flex flex-col h-full overflow-y-auto px-4 py-3 relative">
-      {/* Top Action: Buat panggilan baru */}
+    <div className="flex flex-col h-full overflow-hidden relative">
+      {/* Top Action + Filter Controls */}
+      <div className={`px-4 pt-3 pb-2 border-b ${darkMode ? 'bg-[#111B21] border-[#222D34]' : 'bg-white border-gray-100'}`}>
+        <button
+          type="button"
+          onClick={onOpenNewCall}
+          className={`w-full flex items-center gap-3.5 p-2.5 rounded-xl transition-colors mb-2.5 text-left ${
+            darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-50'
+          }`}
+        >
+          <div className="w-11 h-11 rounded-full bg-[#00A884] text-white flex items-center justify-center shadow-md flex-shrink-0">
+            <Plus className="w-5 h-5" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <h3 className={`text-[15px] font-semibold ${darkMode ? 'text-[#E9EDEF]' : 'text-[#111B21]'}`}>
+              Buat panggilan baru
+            </h3>
+            <p className="text-xs text-gray-400 truncate">Hubungi prajurit via NRP P2P terenkripsi</p>
+          </div>
+        </button>
+
+        {/* Call History Filter */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+            {[
+              { id: 'all', label: 'Semua' },
+              { id: 'incoming', label: 'Masuk' },
+              { id: 'outgoing', label: 'Keluar' },
+              { id: 'missed', label: 'Tak Terjawab' },
+            ].map((chip) => (
+              <button
+                key={chip.id}
+                type="button"
+                onClick={() => setFilter(chip.id as 'all' | 'incoming' | 'outgoing' | 'missed')}
+                className={`px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  filter === chip.id
+                    ? 'bg-[#005C4B] text-white dark:bg-[#00A884]'
+                    : darkMode
+                    ? 'bg-[#202C33] text-gray-300 hover:bg-[#2A3942]'
+                    : 'bg-[#F0F2F5] text-gray-700 hover:bg-gray-200'
+                }`}
+              >
+                {chip.label}
+              </button>
+            ))}
+          </div>
+
+          {calls.length > 0 && onClearCalls && (
+            <button
+              type="button"
+              onClick={onClearCalls}
+              className="p-2 text-gray-400 hover:text-red-400 transition-colors flex-shrink-0"
+              title="Hapus Riwayat Panggilan"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Scrollable Call List */}
+      <div className="flex-1 overflow-y-auto overflow-x-hidden px-3 py-2">
+        <div className="px-2 mb-1.5">
+          <span className={`text-xs font-semibold tracking-wide ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>
+            Terbaru
+          </span>
+        </div>
+
+        {sortedCalls.length === 0 ? (
+          <div className="flex flex-col items-center justify-center h-56 text-gray-400 text-sm text-center px-4">
+            <Phone className="w-12 h-12 text-gray-300 dark:text-gray-700 mb-2" />
+            <p>Belum ada riwayat panggilan.</p>
+            <p className="text-xs mt-1">Riwayat panggilan masuk, keluar, dan tak terjawab akan muncul di sini.</p>
+          </div>
+        ) : (
+          <div className="space-y-1 pb-24">
+            {sortedCalls.map((call) => {
+              const isMissed = call.direction === 'missed' || call.status === 'missed' || call.status === 'rejected';
+              const contactMatch = contacts.find((c) => c.id === call.peerId);
+              const avatarSrc = contactMatch?.avatar || call.avatar;
+              const displayName = contactMatch?.name || call.name;
+              const durationStr = formatDurationStr(call);
+              const dirLabel = getDirectionLabel(call, isMissed);
+
+              return (
+                <div
+                  key={call.id}
+                  onClick={() => onStartCall(call.peerId, displayName, call.type)}
+                  className={`flex items-center justify-between p-2.5 rounded-xl cursor-pointer transition-colors min-h-[68px] ${
+                    darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-50'
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    {avatarSrc ? (
+                      <img
+                        src={avatarSrc}
+                        alt={displayName}
+                        className="w-12 h-12 rounded-full object-cover border border-gray-200 dark:border-gray-700 flex-shrink-0"
+                      />
+                    ) : (
+                      <div className="w-12 h-12 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-lg flex-shrink-0">
+                        {getInitial(displayName)}
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <h4
+                        className={`text-[15px] font-semibold truncate ${
+                          isMissed
+                            ? 'text-[#F15C6D]'
+                            : darkMode
+                            ? 'text-[#E9EDEF]'
+                            : 'text-[#111B21]'
+                        }`}
+                      >
+                        {displayName}
+                        <span className="text-[11px] font-mono font-normal text-gray-400 ml-1.5 tabular-nums">
+                          ({call.peerId})
+                        </span>
+                      </h4>
+
+                      <div className="flex items-center gap-1.5 text-xs mt-0.5">
+                        {call.direction === 'outgoing' ? (
+                          <ArrowUpRight className="w-3.5 h-3.5 text-[#25D366] flex-shrink-0" />
+                        ) : isMissed ? (
+                          <PhoneMissed className="w-3.5 h-3.5 text-[#F15C6D] flex-shrink-0" />
+                        ) : (
+                          <ArrowDownLeft className="w-3.5 h-3.5 text-[#25D366] flex-shrink-0" />
+                        )}
+                        <span className={`font-medium ${isMissed ? 'text-[#F15C6D]' : 'text-gray-300'}`}>
+                          {dirLabel}
+                        </span>
+                        <span className="text-gray-500" aria-hidden="true">·</span>
+                        <span className="text-gray-400 truncate tabular-nums">
+                          {formatCallTime(call.timestamp)}
+                          {durationStr ? ` · ${durationStr}` : ''}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onStartCall(call.peerId, displayName, call.type);
+                    }}
+                    className={`min-w-[44px] min-h-[44px] rounded-full text-[#00A884] flex items-center justify-center transition-colors flex-shrink-0 ${
+                      darkMode ? 'hover:bg-[#2A3942]' : 'hover:bg-gray-100'
+                    }`}
+                    title={call.type === 'video' ? 'Panggil Video Ulang' : 'Panggil Suara Ulang'}
+                  >
+                    {call.type === 'video' ? <Video className="w-5 h-5" /> : <Phone className="w-5 h-5" />}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       <button
         type="button"
         onClick={onOpenNewCall}
-        className={`flex items-center gap-3.5 p-2.5 rounded-xl transition-colors mb-4 text-left ${
-          darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-50'
-        }`}
-      >
-        <div className="w-12 h-12 rounded-full bg-[#00A884] text-white flex items-center justify-center shadow-md flex-shrink-0">
-          <Plus className="w-6 h-6" />
-        </div>
-        <div>
-          <h3 className={`text-[15px] font-semibold ${darkMode ? 'text-[#E9EDEF]' : 'text-[#111B21]'}`}>
-            Buat panggilan baru
-          </h3>
-          <p className="text-xs text-gray-400">Hubungi prajurit via NRP P2P terenkripsi</p>
-        </div>
-      </button>
-
-      {/* Sub-heading Terbaru */}
-      <div className="px-1 mb-2">
-        <span className={`text-xs font-semibold uppercase tracking-wider ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>
-          Terbaru
-        </span>
-      </div>
-
-      {sortedCalls.length === 0 ? (
-        <div className="flex flex-col items-center justify-center h-56 text-gray-400 text-sm text-center px-4">
-          <Phone className="w-12 h-12 text-gray-300 dark:text-gray-700 mb-2" />
-          <p>Belum ada riwayat panggilan.</p>
-          <p className="text-xs mt-1">Gunakan tombol panggilan untuk menghubungi rekan prajurit.</p>
-        </div>
-      ) : (
-        <div className="space-y-1 pb-20">
-          {sortedCalls.map((call) => {
-            const isMissed = call.direction === 'missed' || call.status === 'missed' || call.status === 'rejected';
-            const contactMatch = contacts.find((c) => c.id === call.peerId);
-            const avatarSrc = contactMatch?.avatar || call.avatar;
-            const displayName = contactMatch?.name || call.name;
-            const durationStr = formatDurationStr(call);
-
-            return (
-              <div
-                key={call.id}
-                className={`flex items-center justify-between p-2.5 rounded-xl transition-colors ${
-                  darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-50'
-                }`}
-              >
-                <div className="flex items-center gap-3.5 min-w-0 flex-1">
-                  <img
-                    src={avatarSrc || 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80'}
-                    alt={displayName}
-                    className="w-12 h-12 rounded-full object-cover border border-gray-200 dark:border-gray-700 flex-shrink-0"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <h4
-                      className={`text-[15px] font-semibold truncate ${
-                        isMissed
-                          ? 'text-[#F15C6D]'
-                          : darkMode
-                          ? 'text-[#E9EDEF]'
-                          : 'text-[#111B21]'
-                      }`}
-                    >
-                      {displayName}
-                      <span className="text-[11px] font-mono font-normal text-gray-400 ml-1.5">
-                        ({call.peerId})
-                      </span>
-                    </h4>
-                    <div className="flex items-center gap-1.5 text-xs text-gray-400 mt-0.5">
-                      {call.direction === 'outgoing' ? (
-                        <ArrowUpRight className="w-3.5 h-3.5 text-[#25D366] flex-shrink-0" />
-                      ) : isMissed ? (
-                        <ArrowDownLeft className="w-3.5 h-3.5 text-[#F15C6D] flex-shrink-0" />
-                      ) : (
-                        <ArrowDownLeft className="w-3.5 h-3.5 text-[#25D366] flex-shrink-0" />
-                      )}
-                      <span className="truncate">
-                        {formatCallTime(call.timestamp)}
-                        {durationStr ? ` • ${durationStr}` : ''}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <button
-                  onClick={() => onStartCall(call.peerId, displayName, call.type)}
-                  className={`p-2.5 rounded-full text-[#00A884] transition-colors flex-shrink-0 ${
-                    darkMode ? 'hover:bg-[#2A3942]' : 'hover:bg-gray-100'
-                  }`}
-                  title={call.type === 'video' ? 'Panggil Video Ulang' : 'Panggil Suara Ulang'}
-                >
-                  {call.type === 'video' ? <Video className="w-5 h-5" /> : <Phone className="w-5 h-5" />}
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      <button
-        onClick={onOpenNewCall}
-        className="absolute bottom-6 right-6 w-14 h-14 bg-[#00A884] hover:bg-[#008f72] text-white rounded-2xl shadow-xl flex items-center justify-center transition-transform hover:scale-105 z-30"
+        className="absolute bottom-6 right-5 w-14 h-14 bg-[#00A884] hover:bg-[#008f72] text-white rounded-2xl shadow-xl flex items-center justify-center transition-transform active:scale-95 z-30"
         title="Panggilan Baru"
       >
         <Phone className="w-6 h-6" />

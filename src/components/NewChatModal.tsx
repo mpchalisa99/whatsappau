@@ -6,6 +6,7 @@ import { p2pManager, normalizeNrp } from '../utils/p2pManager';
 interface NewChatModalProps {
   contacts: UserProfile[];
   darkMode: boolean;
+  initialMode?: 'menu' | 'add' | 'scan' | 'group';
   onStartChat: (contact: UserProfile) => void;
   onAddContact: (contact: UserProfile) => void;
   onCreateGroup: (groupName: string, selectedNrps: string[]) => void;
@@ -15,12 +16,13 @@ interface NewChatModalProps {
 export const NewChatModal: React.FC<NewChatModalProps> = ({
   contacts,
   darkMode,
+  initialMode = 'menu',
   onStartChat,
   onAddContact,
   onCreateGroup,
   onClose,
 }) => {
-  const [mode, setMode] = useState<'menu' | 'add' | 'scan' | 'group'>('menu');
+  const [mode, setMode] = useState<'menu' | 'add' | 'scan' | 'group'>(initialMode);
 
   // Add Contact Form State
   const [newNrp, setNewNrp] = useState('');

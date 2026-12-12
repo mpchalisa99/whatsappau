@@ -79,6 +79,8 @@ export class P2PManager {
 
   private onMessageCallback?: (nrp: string, message: Message) => void;
   private onMessageStatusCallback?: (nrp: string, msgId: string, status: 'sent' | 'delivered' | 'read') => void;
+  private onTypingStatusCallback?: (nrp: string, isTyping: boolean) => void;
+  private onPeerPresenceCallback?: (nrp: string, isOnline: boolean) => void;
   private onContactDiscoveredCallback?: (profile: UserProfile) => void;
   private onConnectionStatusCallback?: (status: 'connected' | 'connecting' | 'disconnected') => void;
   private onIncomingCallCallback?: (call: MediaConnection, callerNrp: string, isVideo: boolean) => void;
@@ -139,14 +141,17 @@ export class P2PManager {
         this.sendActiveSocketHeartbeat();
       });
 
-      window.addEventListener('native-wake-reconnect', () => {
-        console.log('native-wake-reconnect received -> ensuring PeerJS open state');
+      const handleWakeReconnect = () => {
+        console.log('native wake reconnect received -> ensuring PeerJS open state');
         if (this.bgAudioCtx && this.bgAudioCtx.state === 'suspended') {
           this.bgAudioCtx.resume().catch(() => {});
         }
         this.ensureConnected();
         this.flushOutboxQueue();
-      });
+      };
+
+      window.addEventListener('native-wake-reconnect', handleWakeReconnect);
+      window.addEventListener('waau-silent-wakeup', handleWakeReconnect);
 
       window.addEventListener('native-fcm-token', (e: any) => {
         const rawToken = typeof e?.detail === 'string' ? e.detail : e?.detail?.token;
@@ -571,6 +576,8 @@ export class P2PManager {
     callbacks: {
       onMessage: (nrp: string, message: Message) => void;
       onMessageStatus?: (nrp: string, msgId: string, status: 'sent' | 'delivered' | 'read') => void;
+      onTypingStatus?: (nrp: string, isTyping: boolean) => void;
+      onPeerPresence?: (nrp: string, isOnline: boolean) => void;
       onContactDiscovered: (profile: UserProfile) => void;
       onConnectionStatus: (status: 'connected' | 'connecting' | 'disconnected') => void;
       onIncomingCall: (call: MediaConnection, callerNrp: string, isVideo: boolean) => void;
@@ -584,6 +591,8 @@ export class P2PManager {
     this.myProfile = profile;
     this.onMessageCallback = callbacks.onMessage;
     this.onMessageStatusCallback = callbacks.onMessageStatus;
+    this.onTypingStatusCallback = callbacks.onTypingStatus;
+    this.onPeerPresenceCallback = callbacks.onPeerPresence;
     this.onContactDiscoveredCallback = callbacks.onContactDiscovered;
     this.onConnectionStatusCallback = callbacks.onConnectionStatus;
     this.onIncomingCallCallback = callbacks.onIncomingCall;
@@ -1190,6 +1199,9 @@ export class P2PManager {
       }
 
       if (data && data.type === 'WAU_PROFILE_SYNC') {
+        if (peerNrp) {
+          this.onPeerPresenceCallback?.(peerNrp, true);
+        }
         if (this.onContactDiscoveredCallback && peerNrp) {
           this.onContactDiscoveredCallback({
             id: peerNrp,
@@ -1203,6 +1215,25 @@ export class P2PManager {
             isOnline: true,
           });
         }
+        return;
+      }
+
+      if (data && data.type === 'WAU_TYPING') {
+        if (peerNrp) {
+          this.onPeerPresenceCallback?.(peerNrp, true);
+          this.onTypingStatusCallback?.(peerNrp, Boolean(data.isTyping));
+        }
+        return;
+      }
+
+      if (data && data.type === 'WAU_READ') {
+        const msgIds: string[] = Array.isArray(data.msgIds) ? data.msgIds : data.msgId ? [data.msgId] : [];
+        msgIds.forEach((msgId) => {
+          if (!msgId) return;
+          this.pendingAckMap.delete(msgId);
+          this.outboxQueue = this.outboxQueue.filter((it) => it.packet?.msgId !== msgId);
+          this.onMessageStatusCallback?.(peerNrp, msgId, 'read');
+        });
         return;
       }
 
@@ -1232,6 +1263,11 @@ export class P2PManager {
           return;
         }
 
+        if (peerNrp) {
+          this.onPeerPresenceCallback?.(peerNrp, true);
+          this.onTypingStatusCallback?.(peerNrp, false);
+        }
+
         // Always confirm delivery back to sender (even on retries when prior ACK dropped)
         this.sendChatAck(peerNrp, data.msgId, conn);
 
@@ -1252,7 +1288,8 @@ export class P2PManager {
           text: decryptedText,
           timestamp: data.timestamp || Date.now(),
           type: data.msgType || 'text',
-          status: 'read',
+          status: 'delivered',
+          replyTo: data.replyTo,
           mediaUrl: data.mediaUrl,
           fileName: data.fileName,
           fileSize: data.fileSize,
@@ -1340,6 +1377,7 @@ export class P2PManager {
     conn.on('open', async () => {
       console.log('DataConnection open with:', peerNrp);
       this.connections.set(peerNrp, conn);
+      this.onPeerPresenceCallback?.(peerNrp, true);
       const activeProfile = this.myProfile || myProfile;
       try {
         conn.send({
@@ -1363,6 +1401,8 @@ export class P2PManager {
       console.log('DataConnection closed/errored with:', peerNrp);
       if (this.connections.get(peerNrp) === conn) {
         this.connections.delete(peerNrp);
+        this.onTypingStatusCallback?.(peerNrp, false);
+        this.onPeerPresenceCallback?.(peerNrp, false);
       }
     };
 
@@ -1503,6 +1543,62 @@ export class P2PManager {
     }
   }
 
+  public isPeerOnline(peerNrp: string): boolean {
+    const cleanNrp = normalizeNrp(peerNrp);
+    return this.isDataConnHealthy(this.connections.get(cleanNrp));
+  }
+
+  public sendTypingStatus(peerNrp: string, isTyping: boolean) {
+    const cleanNrp = normalizeNrp(peerNrp);
+    if (!cleanNrp || !this.myNrp) return;
+    const conn = this.connections.get(cleanNrp);
+    if (this.isDataConnHealthy(conn)) {
+      try {
+        conn.send({
+          type: 'WAU_TYPING',
+          fromNrp: this.myNrp,
+          isTyping,
+          timestamp: Date.now(),
+        });
+      } catch (e) {}
+    }
+  }
+
+  public sendReadReceipt(peerNrp: string, msgIds: string[]) {
+    const cleanNrp = normalizeNrp(peerNrp);
+    const validIds = msgIds.filter(Boolean);
+    if (!cleanNrp || !this.myNrp || validIds.length === 0) return;
+
+    const packet = {
+      type: 'WAU_READ',
+      fromNrp: this.myNrp,
+      msgIds: validIds,
+      timestamp: Date.now(),
+    };
+
+    const conn = this.connections.get(cleanNrp);
+    if (this.isDataConnHealthy(conn)) {
+      try {
+        conn.send(packet);
+        return;
+      } catch (e) {
+        this.evictDataConn(cleanNrp, conn);
+      }
+    }
+
+    // Queue read receipt briefly so sender gets blue double-ticks once connection stabilizes
+    this.outboxQueue.push({
+      peerNrp: cleanNrp,
+      packet,
+      createdAt: Date.now(),
+      attempts: 0,
+    });
+    if (this.myProfile && !this.isDataConnConnecting(this.connections.get(cleanNrp))) {
+      void this.connectToPeer(cleanNrp, this.myProfile);
+    }
+    this.ensureOutboxRetryLoop();
+  }
+
   async sendMessage(
     peerNrp: string,
     text: string,
@@ -1530,6 +1626,7 @@ export class P2PManager {
       data: encrypted.ciphertext,
       msgType,
       timestamp,
+      replyTo: extra.replyTo || undefined,
       mediaUrl: extra.mediaUrl,
       fileName: extra.fileName,
       fileSize: extra.fileSize,
@@ -1582,6 +1679,7 @@ export class P2PManager {
       timestamp,
       type: msgType as any,
       status: 'sent',
+      replyTo: extra.replyTo || undefined,
       mediaUrl: extra.mediaUrl,
       fileName: extra.fileName,
       fileSize: extra.fileSize,
@@ -1685,6 +1783,63 @@ export class P2PManager {
       // If user answered right after native-fcm-incoming-call before peer.call retry arrived
       this.pendingAnswerStream = stream;
     }
+  }
+
+  async switchCamera(targetFacingMode: 'user' | 'environment'): Promise<MediaStream | null> {
+    if (!this.localStream) return null;
+
+    const prevVideoTracks = this.localStream.getVideoTracks();
+    const wasVideoEnabled = prevVideoTracks.length > 0 ? prevVideoTracks[0].enabled : true;
+
+    let newVideoStream: MediaStream | null = null;
+    try {
+      newVideoStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { exact: targetFacingMode } },
+        audio: false,
+      });
+    } catch {
+      try {
+        newVideoStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: targetFacingMode },
+          audio: false,
+        });
+      } catch {
+        return null;
+      }
+    }
+
+    const newVideoTrack = newVideoStream.getVideoTracks()[0];
+    if (!newVideoTrack) return null;
+    newVideoTrack.enabled = wasVideoEnabled;
+
+    // Replace video track in active WebRTC RTCPeerConnection sender
+    if (this.activeCall) {
+      const pc: RTCPeerConnection | undefined = (this.activeCall as any).peerConnection;
+      if (pc && typeof pc.getSenders === 'function') {
+        const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+        if (videoSender && typeof videoSender.replaceTrack === 'function') {
+          try {
+            await videoSender.replaceTrack(newVideoTrack);
+          } catch (err) {
+            console.warn('replaceTrack error during switchCamera:', err);
+          }
+        }
+      }
+    }
+
+    // Stop previous local video tracks cleanly
+    prevVideoTracks.forEach((t) => {
+      try {
+        t.stop();
+      } catch (e) {}
+    });
+
+    const combinedStream = new MediaStream([
+      ...this.localStream.getAudioTracks(),
+      newVideoTrack,
+    ]);
+    this.localStream = combinedStream;
+    return combinedStream;
   }
 
   hangup(peerNrp: string) {

@@ -21,16 +21,20 @@ import {
   Download,
   ExternalLink,
   X,
-  Users
+  Users,
+  Copy,
 } from 'lucide-react';
 
 interface ChatRoomProps {
   chat: Chat;
   messages: Message[];
   currentUser: UserProfile;
+  isPeerOnline?: boolean;
+  isPeerTyping?: boolean;
   darkMode: boolean;
   onBack: () => void;
   onSendMessage: (text: string, type?: any, extra?: any) => void;
+  onTypingChange?: (isTyping: boolean) => void;
   onStartCall: (type: 'voice' | 'video') => void;
   onToggleStarMessage: (msgId: string) => void;
   onDeleteMessage: (msgId: string) => void;
@@ -43,9 +47,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   chat,
   messages,
   currentUser,
+  isPeerOnline = false,
+  isPeerTyping = false,
   darkMode,
   onBack,
   onSendMessage,
+  onTypingChange,
   onStartCall,
   onToggleStarMessage,
   onDeleteMessage,
@@ -57,6 +64,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [showAttachMenu, setShowAttachMenu] = useState(false);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [replyingTo, setReplyingTo] = useState<{ id: string; senderName: string; text: string } | null>(null);
+  const [selectedMessage, setSelectedMessage] = useState<Message | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [showRoomMenu, setShowRoomMenu] = useState(false);
@@ -67,19 +75,35 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const galleryInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const docInputRef = useRef<HTMLInputElement>(null);
+  const textInputRef = useRef<HTMLInputElement>(null);
 
   // MediaRecorder for real voice notes
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
+  // Long press & typing timers
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressTriggeredRef = useRef(false);
+  const touchStartPosRef = useRef<{ x: number; y: number } | null>(null);
+  const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTypingEmitRef = useRef<number>(0);
+
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
+  }, [messages.length, isPeerTyping]);
+
+  // Clear typing signal when leaving chat room
+  useEffect(() => {
+    return () => {
+      if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+      onTypingChange?.(false);
+    };
+  }, [chat.id]);
 
   // Voice recording timer
   useEffect(() => {
-    let timer: any;
+    let timer: ReturnType<typeof setInterval> | undefined;
     if (isRecording) {
       timer = setInterval(() => {
         setRecordingSeconds((s) => s + 1);
@@ -87,16 +111,99 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     } else {
       setRecordingSeconds(0);
     }
-    return () => clearInterval(timer);
+    return () => {
+      if (timer) clearInterval(timer);
+    };
   }, [isRecording]);
+
+  const handleInputChange = (val: string) => {
+    setInputText(val);
+
+    if (!chat.isGroup && onTypingChange) {
+      const now = Date.now();
+      if (val.trim().length > 0) {
+        if (now - lastTypingEmitRef.current > 1500) {
+          onTypingChange(true);
+          lastTypingEmitRef.current = now;
+        }
+        if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = setTimeout(() => {
+          onTypingChange(false);
+          lastTypingEmitRef.current = 0;
+        }, 2400);
+      } else {
+        if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+        onTypingChange(false);
+        lastTypingEmitRef.current = 0;
+      }
+    }
+  };
 
   const handleSendText = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!inputText.trim()) return;
 
-    onSendMessage(inputText.trim(), 'text', { replyTo: replyingTo });
+    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+    onTypingChange?.(false);
+    lastTypingEmitRef.current = 0;
+
+    onSendMessage(inputText.trim(), 'text', { replyTo: replyingTo || undefined });
     setInputText('');
     setReplyingTo(null);
+    setShowEmojiPicker(false);
+  };
+
+  const getReplyPreviewText = (msg: Message): string => {
+    if (msg.type === 'image') return 'Foto';
+    if (msg.type === 'voice') return `Pesan Suara (${msg.duration || 0}s)`;
+    if (msg.type === 'document') return msg.fileName || 'Dokumen';
+    if (msg.type === 'location') return 'Lokasi GPS';
+    return msg.text;
+  };
+
+  const triggerReplyTo = (msg: Message) => {
+    const isMe = msg.senderId === 'ME' || msg.senderId === currentUser.id;
+    setReplyingTo({
+      id: msg.id,
+      senderName: isMe ? 'Anda' : msg.senderName || chat.name,
+      text: getReplyPreviewText(msg),
+    });
+    setSelectedMessage(null);
+    setTimeout(() => textInputRef.current?.focus(), 50);
+  };
+
+  // Long-press handlers for mobile & desktop
+  const startLongPress = (msg: Message, clientX?: number, clientY?: number) => {
+    longPressTriggeredRef.current = false;
+    if (typeof clientX === 'number' && typeof clientY === 'number') {
+      touchStartPosRef.current = { x: clientX, y: clientY };
+    }
+    if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+    longPressTimerRef.current = setTimeout(() => {
+      longPressTriggeredRef.current = true;
+      if (typeof navigator !== 'undefined' && navigator.vibrate) {
+        try {
+          navigator.vibrate(25);
+        } catch (e) {}
+      }
+      setSelectedMessage(msg);
+    }, 420);
+  };
+
+  const cancelLongPress = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const handleTouchMoveCheck = (clientX: number, clientY: number) => {
+    if (!touchStartPosRef.current) return;
+    const dx = Math.abs(clientX - touchStartPosRef.current.x);
+    const dy = Math.abs(clientY - touchStartPosRef.current.y);
+    if (dx > 10 || dy > 10) {
+      cancelLongPress();
+    }
   };
 
   // Image compression via Canvas (max 1280px, quality 0.75)
@@ -149,7 +256,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         fileName: file.name,
         fileSize: sizeStr,
         mimeType: 'image/jpeg',
+        replyTo: replyingTo || undefined,
       });
+      setReplyingTo(null);
     } catch (err) {
       console.error('Failed to compress image:', err);
       alert('Gagal memproses gambar.');
@@ -175,7 +284,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         fileSize: sizeStr,
         mediaUrl: base64,
         mimeType: file.type || 'application/octet-stream',
+        replyTo: replyingTo || undefined,
       });
+      setReplyingTo(null);
     };
     reader.onerror = () => {
       alert('Gagal membaca file dokumen.');
@@ -204,7 +315,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             lng,
             address: `Lat: ${lat.toFixed(6)}, Lng: ${lng.toFixed(6)} (Akurasi: ±${accuracy}m)`,
           },
+          replyTo: replyingTo || undefined,
         });
+        setReplyingTo(null);
       },
       (err) => {
         alert('Gagal mengambil lokasi GPS: ' + err.message);
@@ -237,16 +350,19 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
   const handleStopAndSendVoiceNote = () => {
     if (mediaRecorderRef.current) {
+      const finalSecs = recordingSeconds;
       mediaRecorderRef.current.onstop = () => {
         const blob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
         const reader = new FileReader();
         reader.onload = () => {
           const base64Audio = reader.result as string;
-          onSendMessage(`Pesan Suara (${recordingSeconds} dtk)`, 'voice', {
-            duration: recordingSeconds,
+          onSendMessage(`Pesan Suara (${finalSecs} dtk)`, 'voice', {
+            duration: finalSecs,
             mediaUrl: base64Audio,
             mimeType: 'audio/webm',
+            replyTo: replyingTo || undefined,
           });
+          setReplyingTo(null);
         };
         reader.readAsDataURL(blob);
 
@@ -273,7 +389,6 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     const name = fileName || 'whatsappau_file';
     const type = mimeType || 'application/octet-stream';
 
-    // 1. If AndroidBridge.saveFile exists, ensure dataUrl is valid base64 Data URL
     if ((window as any).AndroidBridge?.saveFile) {
       try {
         let base64Data = dataUrl;
@@ -298,7 +413,6 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       }
     }
 
-    // 2. Browser fallback
     const link = document.createElement('a');
     link.href = dataUrl;
     link.download = name;
@@ -307,10 +421,11 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     document.body.removeChild(link);
   };
 
-  const emojis = ['👍', '❤️', '😂', '🫡', '🙏', '🔥', '✈️'];
+  const emojis = ['👍', '❤️', '😂', '🫡', '🙏', '🔥', '✈️', '🎯', '✅', '🛡️', '💪', '👌'];
+  const getInitial = (name: string) => (name || 'P').trim().charAt(0).toUpperCase();
 
   return (
-    <div className={`flex flex-col h-full relative ${darkMode ? 'bg-[#0B141A]' : 'bg-[#EFEAE2]'}`}>
+    <div className={`flex flex-col h-full w-full relative overflow-hidden ${darkMode ? 'bg-[#0B141A]' : 'bg-[#EFEAE2]'}`}>
       {/* Hidden File Inputs */}
       <input
         ref={galleryInputRef}
@@ -335,119 +450,256 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         onChange={handleDocFileChange}
       />
 
-      {/* Chat Room Header */}
-      <header
-        style={{ paddingTop: 'max(env(safe-area-inset-top), 24px)' }}
-        className={`flex items-center justify-between px-3 pb-2.5 shadow-sm z-20 ${
-          darkMode ? 'bg-[#111B21] text-white' : 'bg-[#FFFFFF] text-gray-900'
-        }`}
-      >
-        <div className="flex items-center gap-3">
-          <button
-            onClick={onBack}
-            className="p-1 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors"
-          >
-            <ArrowLeft className="w-5 h-5" />
-          </button>
-          <div className="relative">
-            <img
-              src={chat.avatar || 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80'}
-              alt={chat.name}
-              className="w-10 h-10 rounded-full object-cover border border-gray-200 dark:border-gray-700"
-            />
-            <span className="absolute bottom-0 right-0 w-3 h-3 bg-green-500 border-2 border-white dark:border-[#111B21] rounded-full" />
-          </div>
-          <div>
-            <h3 className="text-sm font-bold leading-tight">{chat.name}</h3>
-            <p className="text-[11px] text-[#00A884] font-medium">NRP: {chat.id} • Terenkripsi P2P</p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 relative">
-          <button
-            onClick={() => onStartCall('video')}
-            className="p-2 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-[#008069] dark:text-[#00A884]"
-            title="Video Call"
-          >
-            <Video className="w-5 h-5" />
-          </button>
-          <button
-            onClick={() => onStartCall('voice')}
-            className="p-2 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-[#008069] dark:text-[#00A884]"
-            title="Voice Call"
-          >
-            <Phone className="w-5 h-5" />
-          </button>
-          <div className="relative">
+      {/* Chat Room Header (switches to Message Action Bar when a bubble is selected via long-press) */}
+      {selectedMessage ? (
+        <header
+          style={{ paddingTop: 'max(env(safe-area-inset-top), 20px)' }}
+          className={`flex items-center justify-between px-3 pb-2.5 shadow-sm z-30 flex-shrink-0 ${
+            darkMode ? 'bg-[#1F2C34] text-white' : 'bg-[#008069] text-white'
+          }`}
+        >
+          <div className="flex items-center gap-3">
             <button
-              onClick={() => setShowRoomMenu(!showRoomMenu)}
-              className="p-2 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-500 dark:text-gray-300"
-              title="Opsi Chat"
+              type="button"
+              onClick={() => setSelectedMessage(null)}
+              className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center hover:bg-white/10"
+              title="Batal pilih"
             >
-              <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></svg>
+              <X className="w-5 h-5" />
+            </button>
+            <span className="text-sm font-semibold">1 pesan dipilih</span>
+          </div>
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => triggerReplyTo(selectedMessage)}
+              className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center hover:bg-white/10"
+              title="Balas Pesan"
+            >
+              <CornerUpLeft className="w-5 h-5" />
+            </button>
+            {selectedMessage.type === 'text' && (
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(selectedMessage.text).catch(() => {});
+                  setSelectedMessage(null);
+                }}
+                className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center hover:bg-white/10"
+                title="Salin Teks"
+              >
+                <Copy className="w-5 h-5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                onToggleStarMessage(selectedMessage.id);
+                setSelectedMessage(null);
+              }}
+              className={`min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center hover:bg-white/10 ${
+                selectedMessage.isStarred ? 'text-amber-400' : ''
+              }`}
+              title="Beri Bintang"
+            >
+              <Star className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onDeleteMessage(selectedMessage.id);
+                setSelectedMessage(null);
+              }}
+              className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center hover:bg-red-500/20 text-red-400"
+              title="Hapus Pesan"
+            >
+              <Trash2 className="w-5 h-5" />
+            </button>
+          </div>
+        </header>
+      ) : (
+        <header
+          style={{ paddingTop: 'max(env(safe-area-inset-top), 20px)' }}
+          className={`flex items-center justify-between px-2.5 pb-2.5 shadow-sm z-20 flex-shrink-0 ${
+            darkMode ? 'bg-[#111B21] text-white border-b border-[#222D34]' : 'bg-[#FFFFFF] text-gray-900 border-b border-gray-200'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <button
+              type="button"
+              onClick={onBack}
+              className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors flex-shrink-0"
+              title="Kembali"
+            >
+              <ArrowLeft className="w-5 h-5" />
             </button>
 
-            {showRoomMenu && (
-              <div className={`absolute right-0 mt-2 w-52 rounded-xl shadow-2xl py-2 z-50 border ${
-                darkMode ? 'bg-[#233138] border-[#374248] text-gray-200' : 'bg-white border-gray-100 text-gray-800'
-              }`}>
-                <button
-                  onClick={() => { setShowRoomMenu(false); setShowContactInfo(true); }}
-                  className="w-full text-left px-4 py-2.5 hover:bg-black/5 dark:hover:bg-white/5 text-xs font-semibold flex items-center gap-2.5"
-                >
-                  <Users className="w-4 h-4 text-[#00A884]" />
-                  <span>Info Kontak</span>
-                </button>
-                <button
-                  onClick={() => { setShowRoomMenu(false); onClearChat(chat.id); }}
-                  className="w-full text-left px-4 py-2.5 hover:bg-black/5 dark:hover:bg-white/5 text-xs font-semibold flex items-center gap-2.5 text-yellow-500"
-                >
-                  <Trash2 className="w-4 h-4" />
-                  <span>Bersihkan Chat</span>
-                </button>
-                {!chat.isGroup && (
-                  <button
-                    onClick={() => { setShowRoomMenu(false); setShowDeleteConfirm(true); }}
-                    className="w-full text-left px-4 py-2.5 hover:bg-black/5 dark:hover:bg-white/5 text-xs font-semibold flex items-center gap-2.5 text-red-500 border-t border-gray-200 dark:border-gray-700 mt-1 pt-2.5"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                    <span>Hapus Kontak</span>
-                  </button>
+            <div
+              onClick={() => setShowContactInfo(true)}
+              className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer"
+            >
+              <div className="relative flex-shrink-0">
+                {chat.avatar ? (
+                  <img
+                    src={chat.avatar}
+                    alt={chat.name}
+                    className="w-10 h-10 rounded-full object-cover border border-gray-200 dark:border-gray-700"
+                  />
+                ) : (
+                  <div className="w-10 h-10 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-base">
+                    {getInitial(chat.name)}
+                  </div>
+                )}
+                {!chat.isGroup && isPeerOnline && (
+                  <span className="absolute bottom-0 right-0 w-3 h-3 bg-[#25D366] border-2 border-white dark:border-[#111B21] rounded-full" />
                 )}
               </div>
-            )}
+
+              <div className="min-w-0 flex-1">
+                <h3 className="text-[15px] font-bold leading-tight truncate">
+                  {chat.name}
+                  {!chat.isGroup && (
+                    <span className="text-[11px] font-mono font-normal text-gray-400 ml-1.5 tabular-nums">
+                      ({chat.id})
+                    </span>
+                  )}
+                </h3>
+                <p className="text-[11px] font-medium truncate mt-0.5">
+                  {chat.isGroup ? (
+                    <span className="text-[#00A884]">{chat.unit || 'Grup Satuan Terenkripsi'}</span>
+                  ) : isPeerTyping ? (
+                    <span className="text-[#25D366] font-semibold">Sedang mengetik...</span>
+                  ) : isPeerOnline ? (
+                    <span className="text-[#25D366]">Online · Terenkripsi P2P</span>
+                  ) : (
+                    <span className="text-gray-400 tabular-nums">NRP: {chat.id} · Terenkripsi P2P</span>
+                  )}
+                </p>
+              </div>
+            </div>
           </div>
-        </div>
-      </header>
+
+          <div className="flex items-center gap-0.5 relative flex-shrink-0">
+            <button
+              type="button"
+              onClick={() => onStartCall('video')}
+              className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-[#008069] dark:text-[#00A884]"
+              title="Video Call"
+            >
+              <Video className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onStartCall('voice')}
+              className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-[#008069] dark:text-[#00A884]"
+              title="Voice Call"
+            >
+              <Phone className="w-5 h-5" />
+            </button>
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowRoomMenu(!showRoomMenu)}
+                className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-500 dark:text-gray-300"
+                title="Opsi Chat"
+              >
+                <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
+                  <path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z" />
+                </svg>
+              </button>
+
+              {showRoomMenu && (
+                <div
+                  className={`absolute right-0 mt-2 w-52 rounded-xl shadow-2xl py-2 z-50 border ${
+                    darkMode ? 'bg-[#233138] border-[#374248] text-gray-200' : 'bg-white border-gray-100 text-gray-800'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowRoomMenu(false);
+                      setShowContactInfo(true);
+                    }}
+                    className="w-full text-left px-4 py-2.5 hover:bg-black/5 dark:hover:bg-white/5 text-xs font-semibold flex items-center gap-2.5"
+                  >
+                    <Users className="w-4 h-4 text-[#00A884]" />
+                    <span>Info Kontak</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowRoomMenu(false);
+                      onClearChat(chat.id);
+                    }}
+                    className="w-full text-left px-4 py-2.5 hover:bg-black/5 dark:hover:bg-white/5 text-xs font-semibold flex items-center gap-2.5 text-yellow-500"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Bersihkan Chat</span>
+                  </button>
+                  {!chat.isGroup && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowRoomMenu(false);
+                        setShowDeleteConfirm(true);
+                      }}
+                      className="w-full text-left px-4 py-2.5 hover:bg-black/5 dark:hover:bg-white/5 text-xs font-semibold flex items-center gap-2.5 text-red-500 border-t border-gray-200 dark:border-gray-700 mt-1 pt-2.5"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      <span>Hapus Kontak</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </header>
+      )}
 
       {/* Contact Info Modal */}
       {showContactInfo && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-          <div className={`w-full max-w-sm rounded-2xl p-6 text-center shadow-2xl ${
-            darkMode ? 'bg-[#202C33] text-white border border-[#374248]' : 'bg-white text-gray-900'
-          }`}>
-            <img
-              src={chat.avatar}
-              alt={chat.name}
-              className="w-24 h-24 rounded-full object-cover mx-auto border-4 border-[#00A884] shadow-lg mb-4 bg-black"
-            />
+          <div
+            className={`w-full max-w-sm rounded-2xl p-6 text-center shadow-2xl ${
+              darkMode ? 'bg-[#202C33] text-white border border-[#374248]' : 'bg-white text-gray-900'
+            }`}
+          >
+            {chat.avatar ? (
+              <img
+                src={chat.avatar}
+                alt={chat.name}
+                className="w-24 h-24 rounded-full object-cover mx-auto border-4 border-[#00A884] shadow-lg mb-4 bg-black"
+              />
+            ) : (
+              <div className="w-24 h-24 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-3xl mx-auto mb-4">
+                {getInitial(chat.name)}
+              </div>
+            )}
             <h3 className="text-lg font-bold">{chat.name}</h3>
-            <p className="text-xs text-[#00A884] font-semibold mt-1">NRP: {chat.id}</p>
+            <p className="text-xs text-[#00A884] font-semibold mt-1 tabular-nums">NRP: {chat.id}</p>
             <p className="text-xs text-gray-400 mt-0.5">{chat.unit || 'Satuan TNI AU'}</p>
 
             <div className="mt-6 flex gap-3">
               <button
+                type="button"
                 onClick={() => setShowContactInfo(false)}
                 className="flex-1 py-2.5 bg-gray-600 hover:bg-gray-500 text-white rounded-xl text-xs font-bold"
               >
                 Tutup
               </button>
-              <button
-                onClick={() => { setShowContactInfo(false); setShowDeleteConfirm(true); }}
-                className="flex-1 py-2.5 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-bold"
-              >
-                Hapus Kontak
-              </button>
+              {!chat.isGroup && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowContactInfo(false);
+                    setShowDeleteConfirm(true);
+                  }}
+                  className="flex-1 py-2.5 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-bold"
+                >
+                  Hapus Kontak
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -456,21 +708,25 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       {/* Delete Contact Confirmation Modal */}
       {showDeleteConfirm && (
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-          <div className={`w-full max-w-sm rounded-2xl p-6 shadow-2xl ${
-            darkMode ? 'bg-[#202C33] text-white border border-[#374248]' : 'bg-white text-gray-900'
-          }`}>
-            <h3 className="text-base font-bold text-red-500 mb-2">Hapus Kontak & Chat?</h3>
+          <div
+            className={`w-full max-w-sm rounded-2xl p-6 shadow-2xl ${
+              darkMode ? 'bg-[#202C33] text-white border border-[#374248]' : 'bg-white text-gray-900'
+            }`}
+          >
+            <h3 className="text-base font-bold text-red-500 mb-2">Hapus Kontak &amp; Chat?</h3>
             <p className="text-xs text-gray-300 mb-6 leading-relaxed">
               Tindakan ini akan menghapus kontak <span className="font-bold">{chat.name}</span> (NRP {chat.id}) beserta seluruh riwayat obrolan dari perangkat ini.
             </p>
             <div className="flex gap-3">
               <button
+                type="button"
                 onClick={() => setShowDeleteConfirm(false)}
                 className="flex-1 py-2.5 bg-gray-600 hover:bg-gray-500 text-white rounded-xl text-xs font-bold"
               >
                 Batal
               </button>
               <button
+                type="button"
                 onClick={() => {
                   setShowDeleteConfirm(false);
                   onDeleteContact(chat.id);
@@ -484,23 +740,74 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         </div>
       )}
 
+      {/* Quick Emoji Reaction Strip when a message is selected via long-press */}
+      {selectedMessage && (
+        <div className="flex items-center justify-center gap-2 py-2 px-4 bg-[#182229] border-b border-[#222D34] z-20 animate-fadeIn">
+          {emojis.slice(0, 7).map((emo) => (
+            <button
+              key={emo}
+              type="button"
+              onClick={() => {
+                onAddReaction(selectedMessage.id, emo);
+                setSelectedMessage(null);
+              }}
+              className="text-xl w-9 h-9 rounded-full hover:bg-white/10 active:scale-125 transition-transform flex items-center justify-center"
+            >
+              {emo}
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Messages Scroll Area */}
-      <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3 relative">
+      <div
+        onClick={() => {
+          if (selectedMessage && !longPressTriggeredRef.current) {
+            setSelectedMessage(null);
+          }
+          if (showAttachMenu) setShowAttachMenu(false);
+          if (showEmojiPicker) setShowEmojiPicker(false);
+        }}
+        className="flex-1 overflow-y-auto overflow-x-hidden px-3.5 py-4 space-y-2.5 relative"
+      >
         {/* Encryption Banner */}
         <div className="max-w-md mx-auto bg-[#FFF5C4] dark:bg-[#182229] text-[#333333] dark:text-[#FFD26D] text-[11px] px-4 py-2.5 rounded-xl shadow-xs text-center flex items-center justify-center gap-2 border border-[#FFE891] dark:border-[#2A3942]">
           <Lock className="w-4 h-4 flex-shrink-0 text-[#008069] dark:text-[#00A884]" />
-          <span>Pesan dan panggilan terenkripsi end-to-end dengan AES-256-GCM. Tidak seorang pun di luar chat ini yang dapat membaca atau mendengarkannya.</span>
+          <span>
+            Pesan dan panggilan terenkripsi end-to-end dengan AES-256-GCM. Tidak seorang pun di luar chat ini yang dapat membaca atau mendengarkannya.
+          </span>
         </div>
 
         {messages.map((msg) => {
           const isMe = msg.senderId === 'ME' || msg.senderId === currentUser.id;
+          const isSelected = selectedMessage?.id === msg.id;
+
           return (
             <div
               key={msg.id}
-              className={`flex flex-col ${isMe ? 'items-end' : 'items-start'} relative group`}
+              onTouchStart={(e) => {
+                const t = e.touches[0];
+                startLongPress(msg, t?.clientX, t?.clientY);
+              }}
+              onTouchMove={(e) => {
+                const t = e.touches[0];
+                if (t) handleTouchMoveCheck(t.clientX, t.clientY);
+              }}
+              onTouchEnd={cancelLongPress}
+              onTouchCancel={cancelLongPress}
+              onMouseDown={() => startLongPress(msg)}
+              onMouseUp={cancelLongPress}
+              onMouseLeave={cancelLongPress}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setSelectedMessage(msg);
+              }}
+              className={`flex flex-col ${isMe ? 'items-end' : 'items-start'} relative group rounded-xl transition-colors ${
+                isSelected ? 'bg-[#00A884]/15 py-1 px-1' : ''
+              }`}
             >
               <div
-                className={`max-w-[85%] sm:max-w-[70%] rounded-2xl px-3.5 py-2 shadow-xs relative text-sm ${
+                className={`max-w-[85%] sm:max-w-[72%] rounded-2xl px-3.5 py-2 shadow-xs relative text-sm break-words ${
                   isMe
                     ? darkMode
                       ? 'bg-[#005C4B] text-[#E9EDEF]'
@@ -510,15 +817,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     : 'bg-[#FFFFFF] text-[#111B21]'
                 }`}
               >
-                {/* Reply quote if exists */}
+                {/* Quoted Reply Block */}
                 {msg.replyTo && (
                   <div
-                    className={`p-2 rounded-lg mb-1.5 border-l-4 border-[#00A884] text-xs ${
-                      darkMode ? 'bg-[#111B21]/60 text-gray-300' : 'bg-gray-100 text-gray-700'
+                    className={`p-2 rounded-lg mb-1.5 text-xs border border-[#00A884]/30 ${
+                      darkMode ? 'bg-[#111B21]/70 text-gray-300' : 'bg-black/5 text-gray-700'
                     }`}
                   >
-                    <span className="font-bold block text-[#00A884]">{msg.replyTo.senderName}</span>
-                    <p className="truncate">{msg.replyTo.text}</p>
+                    <span className="font-bold block text-[#00A884] truncate">{msg.replyTo.senderName}</span>
+                    <p className="truncate opacity-90">{msg.replyTo.text}</p>
                   </div>
                 )}
 
@@ -536,6 +843,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     <div className="flex items-center justify-between pt-1">
                       <span className="text-[11px] text-gray-400 font-mono">{msg.fileSize || ''}</span>
                       <button
+                        type="button"
                         onClick={() => handleDownloadFile(msg.mediaUrl, msg.fileName, msg.mimeType)}
                         className="flex items-center gap-1 text-[11px] text-[#00A884] hover:underline font-semibold"
                         title="Simpan / Unduh ke HP"
@@ -559,6 +867,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     </div>
                     {msg.mediaUrl && (
                       <button
+                        type="button"
                         onClick={() => handleDownloadFile(msg.mediaUrl, msg.fileName, msg.mimeType)}
                         className="p-2 rounded-full bg-[#00A884] text-white hover:bg-[#008f72] flex-shrink-0 shadow"
                         title="Unduh Dokumen ke HP"
@@ -601,7 +910,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       <span className="text-xs font-bold text-[#00A884]">Pesan Suara ({msg.duration || 0}s)</span>
                     </div>
                     {msg.mediaUrl && (
-                      <audio controls src={msg.mediaUrl} className="w-full max-w-[260px] h-9 mt-1" />
+                      <audio controls src={msg.mediaUrl} className="w-full max-w-[240px] h-9 mt-1" />
                     )}
                   </div>
                 )}
@@ -611,16 +920,33 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   <p className="leading-relaxed whitespace-pre-wrap">{msg.text}</p>
                 )}
 
-                {/* Timestamp & Ticks */}
-                <div className="flex items-center justify-end gap-1 mt-1 text-[10px] text-gray-400">
-                  <span>{new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                {/* Timestamp, Starred & Status Checkmarks */}
+                <div className="flex items-center justify-end gap-1 mt-1 text-[10px] text-gray-300/80 tabular-nums">
+                  {msg.isStarred && <Star className="w-3 h-3 text-amber-400 fill-amber-400" />}
+                  <span>
+                    {new Date(msg.timestamp).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      hour12: false,
+                    })}
+                  </span>
                   {isMe && (
-                    <span>
+                    <span
+                      title={
+                        msg.status === 'read'
+                          ? 'Dibaca'
+                          : msg.status === 'delivered'
+                          ? 'Diterima perangkat lawan'
+                          : 'Terkirim'
+                      }
+                    >
                       {msg.status === 'sent' ? (
-                        <Check className="w-3.5 h-3.5 text-gray-400" />
+                        <Check className="w-3.5 h-3.5 text-gray-300/80" />
                       ) : (
                         <CheckCheck
-                          className={`w-3.5 h-3.5 ${msg.status === 'read' ? 'text-[#53BDEB]' : 'text-gray-400'}`}
+                          className={`w-3.5 h-3.5 ${
+                            msg.status === 'read' ? 'text-[#53BDEB]' : 'text-gray-300/80'
+                          }`}
                         />
                       )}
                     </span>
@@ -629,7 +955,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
                 {/* Reactions badge */}
                 {msg.reactions && msg.reactions.length > 0 && (
-                  <div className="absolute -bottom-2 right-3 bg-white dark:bg-[#202C33] border border-gray-200 dark:border-gray-700 rounded-full px-2 py-0.5 text-xs shadow flex items-center gap-1">
+                  <div className="absolute -bottom-2.5 right-3 bg-white dark:bg-[#202C33] border border-gray-200 dark:border-gray-700 rounded-full px-2 py-0.5 text-xs shadow flex items-center gap-1">
                     {msg.reactions.map((r, i) => (
                       <span key={i}>{r.emoji}</span>
                     ))}
@@ -637,34 +963,20 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 )}
               </div>
 
-              {/* Message Quick Actions Hover Menu */}
-              <div className="flex items-center gap-1 mt-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                {emojis.slice(0, 3).map((emo) => (
-                  <button
-                    key={emo}
-                    onClick={() => onAddReaction(msg.id, emo)}
-                    className="text-xs p-1 bg-white dark:bg-[#202C33] rounded-full shadow hover:scale-125 transition-transform"
-                  >
-                    {emo}
-                  </button>
-                ))}
+              {/* Subtle Quick Actions (desktop hover / accessible tap icons for Reply & Delete) */}
+              <div className="flex items-center gap-1 mt-0.5 opacity-60 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
                 <button
-                  onClick={() => setReplyingTo({ id: msg.id, senderName: msg.senderName, text: msg.text })}
-                  className="p-1 text-gray-500 hover:text-[#00A884]"
+                  type="button"
+                  onClick={() => triggerReplyTo(msg)}
+                  className="p-1 text-gray-400 hover:text-[#00A884]"
                   title="Balas"
                 >
                   <CornerUpLeft className="w-3.5 h-3.5" />
                 </button>
                 <button
-                  onClick={() => onToggleStarMessage(msg.id)}
-                  className={`p-1 ${msg.isStarred ? 'text-yellow-500' : 'text-gray-500 hover:text-yellow-500'}`}
-                  title="Beri Bintang"
-                >
-                  <Star className="w-3.5 h-3.5" />
-                </button>
-                <button
+                  type="button"
                   onClick={() => onDeleteMessage(msg.id)}
-                  className="p-1 text-gray-500 hover:text-red-500"
+                  className="p-1 text-gray-400 hover:text-red-500"
                   title="Hapus"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -673,50 +985,93 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             </div>
           );
         })}
+
+        {/* Live Typing Bubble Preview */}
+        {isPeerTyping && (
+          <div className="flex items-start">
+            <div
+              className={`rounded-2xl px-4 py-2.5 text-xs font-medium flex items-center gap-1.5 ${
+                darkMode ? 'bg-[#202C33] text-[#25D366]' : 'bg-white text-[#008069]'
+              }`}
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-current animate-bounce" />
+              <span className="w-1.5 h-1.5 rounded-full bg-current animate-bounce" style={{ animationDelay: '150ms' }} />
+              <span className="w-1.5 h-1.5 rounded-full bg-current animate-bounce" style={{ animationDelay: '300ms' }} />
+            </div>
+          </div>
+        )}
+
         <div ref={messagesEndRef} />
       </div>
 
       {/* Replying Banner */}
       {replyingTo && (
         <div
-          className={`px-4 py-2 border-l-4 border-[#00A884] flex items-center justify-between text-xs ${
-            darkMode ? 'bg-[#1F2C34] text-gray-200' : 'bg-gray-200 text-gray-800'
+          className={`px-4 py-2.5 flex items-center justify-between text-xs border-t flex-shrink-0 ${
+            darkMode ? 'bg-[#1F2C34] border-[#2A3942] text-gray-200' : 'bg-gray-200 border-gray-300 text-gray-800'
           }`}
         >
-          <div>
-            <span className="font-bold text-[#00A884]">Membalas {replyingTo.senderName}</span>
-            <p className="truncate max-w-xs">{replyingTo.text}</p>
+          <div className="min-w-0 flex-1 pr-3 bg-black/15 dark:bg-[#111B21]/60 rounded-lg px-3 py-1.5 border border-[#00A884]/30">
+            <span className="font-bold text-[#00A884] block truncate">Membalas {replyingTo.senderName}</span>
+            <p className="truncate text-gray-300">{replyingTo.text}</p>
           </div>
-          <button onClick={() => setReplyingTo(null)} className="font-bold text-gray-400 hover:text-white">
+          <button
+            type="button"
+            onClick={() => setReplyingTo(null)}
+            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-full text-gray-400 hover:text-white"
+            title="Batal Balas"
+          >
             <X className="w-4 h-4" />
           </button>
+        </div>
+      )}
+
+      {/* Compact Emoji Picker Popover */}
+      {showEmojiPicker && !isRecording && (
+        <div
+          className={`px-3 py-2.5 border-t flex items-center gap-2 overflow-x-auto no-scrollbar flex-shrink-0 ${
+            darkMode ? 'bg-[#182229] border-[#222D34]' : 'bg-white border-gray-200'
+          }`}
+        >
+          {emojis.map((emo) => (
+            <button
+              key={emo}
+              type="button"
+              onClick={() => handleInputChange(inputText + emo)}
+              className="text-xl w-9 h-9 rounded-lg hover:bg-white/10 flex-shrink-0 flex items-center justify-center"
+            >
+              {emo}
+            </button>
+          ))}
         </div>
       )}
 
       {/* Real Voice Recording Waveform Overlay */}
       {isRecording && (
         <div
-          style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 20px)' }}
-          className={`px-4 pt-3 flex items-center justify-between shadow-lg border-t ${
+          style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 14px)' }}
+          className={`px-4 pt-3 flex items-center justify-between shadow-lg border-t flex-shrink-0 ${
             darkMode ? 'bg-[#111B21] border-[#222D34] text-white' : 'bg-white border-gray-200 text-gray-900'
           }`}
         >
           <div className="flex items-center gap-3">
             <span className="w-3.5 h-3.5 rounded-full bg-red-600 animate-ping" />
-            <span className="text-sm font-semibold tracking-wide">
-              Merekam Suara Nyata... 0:{recordingSeconds.toString().padStart(2, '0')}
+            <span className="text-sm font-semibold tracking-wide tabular-nums">
+              Merekam Suara... {Math.floor(recordingSeconds / 60)}:{(recordingSeconds % 60).toString().padStart(2, '0')}
             </span>
           </div>
           <div className="flex items-center gap-3">
             <button
+              type="button"
               onClick={handleCancelVoiceRecording}
-              className="text-red-500 text-xs font-semibold px-2 py-1 rounded hover:bg-red-500/10"
+              className="text-red-500 text-xs font-semibold px-3 py-2 rounded-lg hover:bg-red-500/10"
             >
               Batal
             </button>
             <button
+              type="button"
               onClick={handleStopAndSendVoiceNote}
-              className="px-4 py-1.5 bg-[#00A884] text-white rounded-full text-xs font-bold shadow hover:bg-[#008f72]"
+              className="px-4 py-2 bg-[#00A884] text-white rounded-full text-xs font-bold shadow hover:bg-[#008f72]"
             >
               Kirim Audio
             </button>
@@ -727,64 +1082,64 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       {/* Bottom Input Bar */}
       {!isRecording && (
         <div
-          style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 20px)' }}
-          className={`px-3 pt-2.5 flex items-center gap-2 relative ${
+          style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 14px)' }}
+          className={`px-3 pt-2 flex items-center gap-2 relative flex-shrink-0 ${
             darkMode ? 'bg-[#111B21]' : 'bg-[#F0F2F5]'
           }`}
         >
           {/* Real Attachment Menu Popup */}
           {showAttachMenu && (
             <div
-              className={`absolute bottom-16 left-4 rounded-2xl shadow-2xl p-4 grid grid-cols-4 gap-3 z-50 border animate-scaleUp ${
+              className={`absolute bottom-16 left-3 right-3 max-w-sm rounded-2xl shadow-2xl p-4 grid grid-cols-4 gap-2 z-50 border ${
                 darkMode ? 'bg-[#233138] border-[#374248]' : 'bg-white border-gray-200'
               }`}
             >
-              {/* 1. Real Document */}
               <button
+                type="button"
                 onClick={() => docInputRef.current?.click()}
                 className="flex flex-col items-center gap-1.5 p-2 rounded-xl hover:bg-black/5 dark:hover:bg-white/5"
               >
-                <div className="w-12 h-12 rounded-full bg-purple-600 text-white flex items-center justify-center shadow">
-                  <FileText className="w-6 h-6" />
+                <div className="w-11 h-11 rounded-full bg-purple-600 text-white flex items-center justify-center shadow">
+                  <FileText className="w-5 h-5" />
                 </div>
                 <span className={`text-[11px] font-medium ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>
                   Dokumen
                 </span>
               </button>
 
-              {/* 2. Real Camera */}
               <button
+                type="button"
                 onClick={() => cameraInputRef.current?.click()}
                 className="flex flex-col items-center gap-1.5 p-2 rounded-xl hover:bg-black/5 dark:hover:bg-white/5"
               >
-                <div className="w-12 h-12 rounded-full bg-pink-600 text-white flex items-center justify-center shadow">
-                  <CameraIcon className="w-6 h-6" />
+                <div className="w-11 h-11 rounded-full bg-pink-600 text-white flex items-center justify-center shadow">
+                  <CameraIcon className="w-5 h-5" />
                 </div>
                 <span className={`text-[11px] font-medium ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>
                   Kamera
                 </span>
               </button>
 
-              {/* 3. Real Gallery */}
               <button
+                type="button"
                 onClick={() => galleryInputRef.current?.click()}
                 className="flex flex-col items-center gap-1.5 p-2 rounded-xl hover:bg-black/5 dark:hover:bg-white/5"
               >
-                <div className="w-12 h-12 rounded-full bg-indigo-600 text-white flex items-center justify-center shadow">
-                  <ImageIcon className="w-6 h-6" />
+                <div className="w-11 h-11 rounded-full bg-indigo-600 text-white flex items-center justify-center shadow">
+                  <ImageIcon className="w-5 h-5" />
                 </div>
                 <span className={`text-[11px] font-medium ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>
                   Galeri
                 </span>
               </button>
 
-              {/* 4. Real GPS Location */}
               <button
+                type="button"
                 onClick={handleSendRealLocation}
                 className="flex flex-col items-center gap-1.5 p-2 rounded-xl hover:bg-black/5 dark:hover:bg-white/5"
               >
-                <div className="w-12 h-12 rounded-full bg-green-600 text-white flex items-center justify-center shadow">
-                  <MapPin className="w-6 h-6" />
+                <div className="w-11 h-11 rounded-full bg-green-600 text-white flex items-center justify-center shadow">
+                  <MapPin className="w-5 h-5" />
                 </div>
                 <span className={`text-[11px] font-medium ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>
                   Lokasi GPS
@@ -794,39 +1149,46 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           )}
 
           <div
-            className={`flex-1 flex items-center gap-2 px-3 py-2 rounded-full border ${
+            className={`flex-1 min-w-0 flex items-center gap-1.5 px-3 py-1.5 rounded-full border ${
               darkMode ? 'bg-[#2A3942] border-[#374248] text-white' : 'bg-white border-gray-200 text-gray-900'
             }`}
           >
             <button
+              type="button"
               onClick={() => setShowEmojiPicker(!showEmojiPicker)}
-              className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+              className={`min-w-[34px] min-h-[34px] flex items-center justify-center rounded-full ${
+                showEmojiPicker ? 'text-[#00A884]' : 'text-gray-400 hover:text-gray-200'
+              }`}
+              title="Emoji"
             >
               <Smile className="w-5 h-5" />
             </button>
 
             <input
+              ref={textInputRef}
               type="text"
               value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
+              onChange={(e) => handleInputChange(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && handleSendText()}
               placeholder="Ketik pesan..."
-              className="flex-1 bg-transparent text-sm focus:outline-none placeholder-gray-400"
+              className="flex-1 min-w-0 bg-transparent text-sm focus:outline-none placeholder-gray-400 py-1.5"
             />
 
             <button
+              type="button"
               onClick={() => setShowAttachMenu(!showAttachMenu)}
-              className={`text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 transition-transform ${
-                showAttachMenu ? 'rotate-45 text-[#00A884]' : ''
+              className={`min-w-[34px] min-h-[34px] flex items-center justify-center rounded-full transition-transform ${
+                showAttachMenu ? 'rotate-45 text-[#00A884]' : 'text-gray-400 hover:text-gray-200'
               }`}
-              title="Lampirkan File Nyata"
+              title="Lampirkan File"
             >
               <Paperclip className="w-5 h-5" />
             </button>
 
             <button
+              type="button"
               onClick={() => cameraInputRef.current?.click()}
-              className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hidden sm:block"
+              className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-full text-gray-400 hover:text-gray-200"
               title="Kamera Foto Cepat"
             >
               <CameraIcon className="w-5 h-5" />
@@ -834,8 +1196,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           </div>
 
           <button
+            type="button"
             onClick={inputText.trim() ? () => handleSendText() : handleStartVoiceRecording}
-            className="w-11 h-11 bg-[#00A884] hover:bg-[#008f72] text-white rounded-full flex items-center justify-center shadow transition-transform active:scale-95 flex-shrink-0"
+            className="w-12 h-12 bg-[#00A884] hover:bg-[#008f72] text-white rounded-full flex items-center justify-center shadow-lg transition-transform active:scale-95 flex-shrink-0"
             title={inputText.trim() ? 'Kirim Pesan' : 'Rekam Pesan Suara'}
           >
             {inputText.trim() ? <Send className="w-5 h-5 ml-0.5" /> : <Mic className="w-5 h-5" />}
