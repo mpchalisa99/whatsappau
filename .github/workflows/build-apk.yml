@@ -35,7 +35,7 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
 
-      - name: 5. Install Dependencies & Inject Fit-Screen Lock + TURN + Ready-Ring Script
+      - name: 5. Install Dependencies & Inject Fit-Screen + TURN + Native Bridge
         run: |
           npm install --legacy-peer-deps || npm install
 
@@ -102,7 +102,7 @@ jobs:
               enforceViewport();
             }
 
-            // 2. Konfigurasi STUN + TURN Server untuk Data Seluler
+            // 2. Konfigurasi STUN + TURN Server untuk menembus CGNAT Data Seluler
             const FAST_ICE_SERVERS = [
               { urls: "stun:stun.l.google.com:19302" },
               { urls: "stun:stun1.l.google.com:19302" },
@@ -149,17 +149,8 @@ jobs:
               });
             }
 
-            // 3. Pantau PeerJS & laporkan kesiapan ke Android
-            window.__WAAU_PEER_READY__ = false;
+            // 3. Auto-Reconnect PeerJS saat jaringan berpindah atau layar bangun
             window.__WAAU_ACTIVE_PEER__ = null;
-
-            function notifySystemReady(name, nrp, type) {
-              if (window.AndroidBridge && typeof window.AndroidBridge.onCallSystemReady === "function") {
-                try {
-                  window.AndroidBridge.onCallSystemReady(name || "Panggilan Masuk", nrp || "", type || "audio");
-                } catch (e) {}
-              }
-            }
 
             function wrapPeerConstructor(OrigPeer) {
               if (typeof OrigPeer !== "function" || OrigPeer.__waauWrapped) return OrigPeer;
@@ -181,18 +172,14 @@ jobs:
                 const instance = peerId !== undefined ? new OrigPeer(peerId, nextOpts) : new OrigPeer(nextOpts);
                 window.__WAAU_ACTIVE_PEER__ = instance;
 
-                instance.on('open', function() {
-                  window.__WAAU_PEER_READY__ = true;
-                  if (window.__WAAU_PENDING_WAKE_CALL__) {
-                    const p = window.__WAAU_PENDING_WAKE_CALL__;
-                    window.__WAAU_PENDING_WAKE_CALL__ = null;
-                    notifySystemReady(p.callerName, p.callerNrp, p.callType);
-                  }
-                });
-
                 instance.on('disconnected', function() {
-                  window.__WAAU_PEER_READY__ = false;
-                  try { instance.reconnect(); } catch (e) {}
+                  setTimeout(function() {
+                    try {
+                      if (!instance.destroyed && instance.disconnected) {
+                        instance.reconnect();
+                      }
+                    } catch (e) {}
+                  }, 1000);
                 });
 
                 return instance;
@@ -210,26 +197,6 @@ jobs:
               configurable: true,
               get: function() { return _PeerRef; },
               set: function(val) { _PeerRef = wrapPeerConstructor(val); }
-            });
-
-            window.addEventListener('waau-silent-wakeup', function(ev) {
-              const detail = (ev && ev.detail) || {};
-              const peer = window.__WAAU_ACTIVE_PEER__;
-              if (peer && peer.disconnected && !peer.destroyed) {
-                try { peer.reconnect(); } catch (e) {}
-              }
-              if (peer && peer.open) {
-                notifySystemReady(detail.callerName, detail.callerNrp, detail.callType);
-              } else {
-                window.__WAAU_PENDING_WAKE_CALL__ = detail;
-                setTimeout(function() {
-                  if (window.__WAAU_PENDING_WAKE_CALL__) {
-                    const p = window.__WAAU_PENDING_WAKE_CALL__;
-                    window.__WAAU_PENDING_WAKE_CALL__ = null;
-                    notifySystemReady(p.callerName, p.callerNrp, p.callType);
-                  }
-                }, 1500);
-              }
             });
           })();
           EOF
@@ -299,7 +266,7 @@ jobs:
             done
           fi
 
-      - name: 8. Configure Gradle & AndroidManifest.xml
+      - name: 8. Configure Gradle & AndroidManifest.xml (All Authorizations & Anti-Kill)
         run: |
           python3 - << 'EOF'
           import os
@@ -345,12 +312,16 @@ jobs:
               "android.permission.CAMERA",
               "android.permission.RECORD_AUDIO",
               "android.permission.MODIFY_AUDIO_SETTINGS",
+              "android.permission.BLUETOOTH",
+              "android.permission.BLUETOOTH_CONNECT",
               "android.permission.WAKE_LOCK",
               "android.permission.VIBRATE",
               "android.permission.POST_NOTIFICATIONS",
               "android.permission.USE_FULL_SCREEN_INTENT",
               "android.permission.SYSTEM_ALERT_WINDOW",
               "android.permission.DISABLE_KEYGUARD",
+              "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+              "android.permission.SCHEDULE_EXACT_ALARM",
               "android.permission.RECEIVE_BOOT_COMPLETED",
               "android.permission.FOREGROUND_SERVICE",
               "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
@@ -371,8 +342,7 @@ jobs:
                   <activity
                       android:name=".IncomingCallActivity"
                       android:exported="true"
-                      android:launchMode="singleInstance"
-                      android:taskAffinity=""
+                      android:launchMode="singleTop"
                       android:excludeFromRecents="true"
                       android:showWhenLocked="true"
                       android:showOnLockScreen="true"
@@ -382,7 +352,8 @@ jobs:
 
                   <service
                       android:name=".MyFirebaseMessagingService"
-                      android:exported="false">
+                      android:exported="false"
+                      android:stopWithTask="false">
                       <intent-filter>
                           <action android:name="com.google.firebase.MESSAGING_EVENT" />
                       </intent-filter>
@@ -391,6 +362,7 @@ jobs:
                   <service
                       android:name=".KeepAliveService"
                       android:exported="false"
+                      android:stopWithTask="false"
                       android:foregroundServiceType="dataSync|phoneCall|microphone" />
 
                   <service
@@ -401,6 +373,18 @@ jobs:
                           <action android:name="android.telecom.ConnectionService" />
                       </intent-filter>
                   </service>
+
+                  <receiver
+                      android:name=".BootReceiver"
+                      android:enabled="true"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                          <action android:name="id.mil.tniau.whatsappau.RESTART_SERVICE" />
+                      </intent-filter>
+                  </receiver>
           """
           if "IncomingCallActivity" not in mf:
               mf = mf.replace("</application>", components_xml + "\n    </application>")
@@ -409,12 +393,12 @@ jobs:
               f.write(mf)
           EOF
 
-      - name: 9. Generate Native Tactical Java Classes (Lockscreen Popup + WebView Scroll Lock)
+      - name: 9. Generate Native Tactical Java Classes (All Permissions + Persistent Ringtone + Lockscreen Animation)
         run: |
           JAVA_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$JAVA_DIR"
 
-          # A. MainActivity.java
+          # A. MainActivity.java (Meminta Semua Otorisasi Berantai Saat Dibuka + Kunci Layar)
           cat << 'EOF' > "$JAVA_DIR/MainActivity.java"
           package id.mil.tniau.whatsappau;
 
@@ -430,6 +414,7 @@ jobs:
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
+          import android.os.PowerManager;
           import android.provider.Settings;
           import android.view.View;
           import android.view.WindowManager;
@@ -448,6 +433,7 @@ jobs:
               public static volatile boolean isAppInForeground = false;
               private static volatile String activeOutgoingNrp = "";
               private static volatile long activeOutgoingTimestamp = 0L;
+              private int permissionStep = 0;
 
               public static void setOutgoingCallNrp(String nrp) {
                   activeOutgoingNrp = nrp != null ? nrp.trim() : "";
@@ -467,8 +453,6 @@ jobs:
               public void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
                   applyLockScreenFlags();
-                  requestTacticalPermissions();
-                  ensureLockscreenOverlayPermissions();
                   startKeepAliveService();
 
                   new Handler(Looper.getMainLooper()).postDelayed(this::setupWebViewBridge, 350);
@@ -488,6 +472,9 @@ jobs:
                   super.onResume();
                   isAppInForeground = true;
                   setupWebViewBridge();
+                  startKeepAliveService();
+                  // Jalankan pemeriksaan seluruh otorisasi berurutan setiap kali layar kembali aktif
+                  new Handler(Looper.getMainLooper()).postDelayed(this::requestAllAuthorizationsSequentially, 500);
               }
 
               @Override
@@ -513,49 +500,90 @@ jobs:
                   );
               }
 
-              private void ensureLockscreenOverlayPermissions() {
-                  SharedPreferences prefs = getSharedPreferences("waau_prefs", MODE_PRIVATE);
-                  if (prefs.getBoolean("asked_lockscreen_perms_v2", false)) return;
-                  prefs.edit().putBoolean("asked_lockscreen_perms_v2", true).apply();
+              private void requestAllAuthorizationsSequentially() {
+                  // Tahap 1: Izin Runtime (Kamera, Mikrofon, Audio, Notifikasi, Bluetooth)
+                  if (permissionStep == 0) {
+                      permissionStep = 1;
+                      List<String> needed = new ArrayList<>();
+                      String[] basePerms = new String[]{
+                          Manifest.permission.CAMERA,
+                          Manifest.permission.RECORD_AUDIO,
+                          Manifest.permission.MODIFY_AUDIO_SETTINGS
+                      };
+                      for (String p : basePerms) {
+                          if (ContextCompat.checkSelfPermission(this, p) != PackageManager.PERMISSION_GRANTED) {
+                              needed.add(p);
+                          }
+                      }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                              needed.add(Manifest.permission.POST_NOTIFICATIONS);
+                          }
+                      }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                              needed.add(Manifest.permission.BLUETOOTH_CONNECT);
+                          }
+                      }
+                      if (!needed.isEmpty()) {
+                          ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 101);
+                          return;
+                      }
+                  }
 
-                  try {
-                      // 1. Izin Full Screen Intent pada Android 14+ (API 34)
+                  SharedPreferences prefs = getSharedPreferences("waau_prefs", MODE_PRIVATE);
+
+                  // Tahap 2: Bebaskan dari Pembatasan Baterai (Agar APK Tidak Dimatikan OS)
+                  if (permissionStep <= 1) {
+                      permissionStep = 2;
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                          if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                              if (!prefs.getBoolean("asked_battery_opt", false)) {
+                                  prefs.edit().putBoolean("asked_battery_opt", true).apply();
+                                  try {
+                                      Intent bat = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                                      bat.setData(Uri.parse("package:" + getPackageName()));
+                                      startActivity(bat);
+                                      return;
+                                  } catch (Exception ignored) {}
+                              }
+                          }
+                      }
+                  }
+
+                  // Tahap 3: Izin Layar Penuh saat Terkunci (Android 14+ / API 34)
+                  if (permissionStep <= 2) {
+                      permissionStep = 3;
                       if (Build.VERSION.SDK_INT >= 34) {
                           NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                           if (nm != null && !nm.canUseFullScreenIntent()) {
-                              Intent fsi = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT);
-                              fsi.setData(Uri.parse("package:" + getPackageName()));
-                              startActivity(fsi);
-                              return;
+                              if (!prefs.getBoolean("asked_fullscreen_intent", false)) {
+                                  prefs.edit().putBoolean("asked_fullscreen_intent", true).apply();
+                                  try {
+                                      Intent fsi = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT);
+                                      fsi.setData(Uri.parse("package:" + getPackageName()));
+                                      startActivity(fsi);
+                                      return;
+                                  } catch (Exception ignored) {}
+                              }
                           }
                       }
-                      // 2. Izin Tampil di Atas Aplikasi Lain / Layar Kunci
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
-                          Intent ov = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
-                          startActivity(ov);
-                      }
-                  } catch (Exception ignored) {}
-              }
+                  }
 
-              private void requestTacticalPermissions() {
-                  List<String> needed = new ArrayList<>();
-                  String[] perms = new String[]{
-                      Manifest.permission.CAMERA,
-                      Manifest.permission.RECORD_AUDIO,
-                      Manifest.permission.MODIFY_AUDIO_SETTINGS
-                  };
-                  for (String p : perms) {
-                      if (ContextCompat.checkSelfPermission(this, p) != PackageManager.PERMISSION_GRANTED) {
-                          needed.add(p);
+                  // Tahap 4: Izin Tampil di Atas Aplikasi Lain / Pop-Up Layar Kunci
+                  if (permissionStep <= 3) {
+                      permissionStep = 4;
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+                          if (!prefs.getBoolean("asked_overlay_perm", false)) {
+                              prefs.edit().putBoolean("asked_overlay_perm", true).apply();
+                              try {
+                                  Intent ov = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
+                                  startActivity(ov);
+                                  return;
+                              } catch (Exception ignored) {}
+                          }
                       }
-                  }
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                          needed.add(Manifest.permission.POST_NOTIFICATIONS);
-                      }
-                  }
-                  if (!needed.isEmpty()) {
-                      ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 101);
                   }
               }
 
@@ -574,7 +602,6 @@ jobs:
                   try {
                       if (getBridge() != null && getBridge().getWebView() != null) {
                           WebView wv = getBridge().getWebView();
-                          // Matikan efek tarik/geser tepi layar WebView
                           wv.setOverScrollMode(View.OVER_SCROLL_NEVER);
                           wv.setVerticalScrollBarEnabled(false);
                           wv.setHorizontalScrollBarEnabled(false);
@@ -630,14 +657,7 @@ jobs:
 
               public class AndroidBridge {
                   @JavascriptInterface
-                  public void onCallSystemReady(String callerName, String callerNrp, String callType) {
-                      MyFirebaseMessagingService.releaseHeldIncomingCall(
-                          MainActivity.this,
-                          callerName != null ? callerName : "",
-                          callerNrp != null ? callerNrp : "",
-                          callType != null ? callType : "audio"
-                      );
-                  }
+                  public void onCallSystemReady(String callerName, String callerNrp, String callType) {}
 
                   @JavascriptInterface
                   public void stopRingtone() {
@@ -660,18 +680,19 @@ jobs:
           }
           EOF
 
-          # B. MyFirebaseMessagingService.java (Langsung Tembak Layar Kunci via FullScreen PendingIntent)
+          # B. MyFirebaseMessagingService.java (Nada Dering MediaPlayer Looping Anti-Putus + Layar Kunci)
           cat << 'EOF' > "$JAVA_DIR/MyFirebaseMessagingService.java"
           package id.mil.tniau.whatsappau;
 
           import android.app.KeyguardManager;
+          import android.app.Notification;
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
           import android.app.PendingIntent;
           import android.content.Context;
           import android.content.Intent;
           import android.media.AudioAttributes;
-          import android.media.Ringtone;
+          import android.media.MediaPlayer;
           import android.media.RingtoneManager;
           import android.net.Uri;
           import android.os.Build;
@@ -686,21 +707,18 @@ jobs:
           import java.util.Map;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              public static final String CALL_LOCK_CHANNEL_ID = "waau_incoming_call_v3";
-              public static final String MSG_CHANNEL_ID = "waau_messages_v2";
+              public static final String CALL_LOCK_CHANNEL_ID = "waau_lockscreen_call_v5";
+              public static final String MSG_CHANNEL_ID = "waau_messages_v5";
 
-              private static volatile Ringtone activeRingtone = null;
+              private static volatile MediaPlayer activeMediaPlayer = null;
               private static volatile Vibrator activeVibrator = null;
+              private static volatile PowerManager.WakeLock ringtoneWakeLock = null;
+              private static final Handler ringtoneGuardHandler = new Handler(Looper.getMainLooper());
+              private static Runnable ringtoneSafetyTimeout = null;
+
               private static volatile long lastHandledCallTime = 0L;
               private static volatile String lastIncomingCallKey = "";
               private static volatile long lastIncomingCallTime = 0L;
-
-              private static volatile boolean pendingReadyAlert = false;
-              private static volatile String heldCallerName = "";
-              private static volatile String heldCallerNrp = "";
-              private static volatile String heldCallType = "audio";
-              private static final Handler readyTimeoutHandler = new Handler(Looper.getMainLooper());
-              private static Runnable readyTimeoutRunnable = null;
 
               @Override
               public void onNewToken(String token) {
@@ -748,33 +766,15 @@ jobs:
                   lastIncomingCallKey = callKey;
                   lastIncomingCallTime = now;
 
-                  // Nyalakan layar seketika saat FCM tiba
-                  wakeScreen(ctx);
-                  heldCallerName = safeName;
-                  heldCallerNrp = safeNrp;
-                  heldCallType = safeType;
-                  pendingReadyAlert = true;
-
-                  // Tahan dering singkat 1.2 detik agar koneksi PeerJS bangun, lalu paksa tampil di layar kunci
-                  if (readyTimeoutRunnable != null) {
-                      readyTimeoutHandler.removeCallbacks(readyTimeoutRunnable);
-                  }
-                  final Context appCtx = ctx.getApplicationContext();
-                  readyTimeoutRunnable = () -> releaseHeldIncomingCall(appCtx, safeName, safeNrp, safeType);
-                  readyTimeoutHandler.postDelayed(readyTimeoutRunnable, 1200);
-              }
-
-              public static synchronized void releaseHeldIncomingCall(Context ctx, String callerName, String callerNrp, String callType) {
-                  if (!pendingReadyAlert) return;
-                  pendingReadyAlert = false;
-                  if (readyTimeoutRunnable != null) {
-                      readyTimeoutHandler.removeCallbacks(readyTimeoutRunnable);
-                      readyTimeoutRunnable = null;
-                  }
-
-                  String safeName = (callerName != null && !callerName.trim().isEmpty()) ? callerName.trim() : heldCallerName;
-                  String safeNrp = (callerNrp != null && !callerNrp.trim().isEmpty()) ? callerNrp.trim() : heldCallerNrp;
-                  String safeType = (callType != null && !callType.trim().isEmpty()) ? callType.trim() : heldCallType;
+                  // Pastikan KeepAliveService aktif agar proses tidak dimatikan OS
+                  try {
+                      Intent svc = new Intent(ctx, KeepAliveService.class);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          ctx.startForegroundService(svc);
+                      } else {
+                          ctx.startService(svc);
+                      }
+                  } catch (Exception ignored) {}
 
                   wakeScreen(ctx);
                   startCallRingtone(ctx);
@@ -807,7 +807,8 @@ jobs:
                       );
                       lockCh.setSound(null, null);
                       lockCh.enableVibration(false);
-                      lockCh.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
+                      lockCh.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                      lockCh.setBypassDnd(true);
                       if (manager != null) manager.createNotificationChannel(lockCh);
                   }
 
@@ -828,24 +829,24 @@ jobs:
                       manager.notify(202, lockBuilder.build());
                   }
 
-                  // Paksa luncurkan IncomingCallActivity melewati pembatasan latar belakang
                   try {
                       fullScreenPendingIntent.send();
                   } catch (Exception ignored) {}
 
-                  try {
-                      if (IncomingCallActivity.activeInstance == null) {
-                          ctx.startActivity(fullScreenIntent);
-                      }
-                  } catch (Exception ignored) {}
+                  KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+                  PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                  boolean isScreenLockedOrOff = (km != null && km.isKeyguardLocked()) || (pm != null && !pm.isInteractive());
+
+                  if (!MainActivity.isAppInForeground || isScreenLockedOrOff) {
+                      try {
+                          if (IncomingCallActivity.activeInstance == null) {
+                              ctx.startActivity(fullScreenIntent);
+                          }
+                      } catch (Exception ignored) {}
+                  }
               }
 
               public static synchronized void cancelHeldAndActiveCall(Context ctx) {
-                  pendingReadyAlert = false;
-                  if (readyTimeoutRunnable != null) {
-                      readyTimeoutHandler.removeCallbacks(readyTimeoutRunnable);
-                      readyTimeoutRunnable = null;
-                  }
                   stopCallRingtone();
                   NotificationManager manager = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
                   if (manager != null) {
@@ -867,34 +868,47 @@ jobs:
                               PowerManager.FULL_WAKE_LOCK |
                               PowerManager.ACQUIRE_CAUSES_WAKEUP |
                               PowerManager.ON_AFTER_RELEASE,
-                              "WhatsappAU:IncomingCallWakeLock"
+                              "WhatsappAU:ScreenWakeLock"
                           );
-                          wl.acquire(15000L);
+                          wl.acquire(20000L);
                       }
                   } catch (Exception ignored) {}
               }
 
+              // Menggunakan MediaPlayer Looping + WakeLock agar dering tidak diputus OS setelah beberapa detik
               public static synchronized void startCallRingtone(Context ctx) {
                   stopCallRingtone();
+                  Context appCtx = ctx.getApplicationContext();
+
                   try {
-                      Uri ringUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-                      activeRingtone = RingtoneManager.getRingtone(ctx.getApplicationContext(), ringUri);
-                      if (activeRingtone != null) {
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                              activeRingtone.setLooping(true);
-                          }
-                          activeRingtone.setAudioAttributes(
-                              new AudioAttributes.Builder()
-                                  .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                                  .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                                  .build()
-                          );
-                          activeRingtone.play();
+                      PowerManager pm = (PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
+                      if (pm != null) {
+                          ringtoneWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WhatsappAU:RingtoneHoldLock");
+                          ringtoneWakeLock.acquire(65000L);
                       }
                   } catch (Exception ignored) {}
 
                   try {
-                      activeVibrator = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+                      Uri ringUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                      if (ringUri == null) {
+                          ringUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+                      }
+                      activeMediaPlayer = new MediaPlayer();
+                      activeMediaPlayer.setDataSource(appCtx, ringUri);
+                      activeMediaPlayer.setAudioAttributes(
+                          new AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                              .build()
+                      );
+                      activeMediaPlayer.setLooping(true);
+                      activeMediaPlayer.setWakeMode(appCtx, PowerManager.PARTIAL_WAKE_LOCK);
+                      activeMediaPlayer.prepare();
+                      activeMediaPlayer.start();
+                  } catch (Exception ignored) {}
+
+                  try {
+                      activeVibrator = (Vibrator) appCtx.getSystemService(Context.VIBRATOR_SERVICE);
                       if (activeVibrator != null && activeVibrator.hasVibrator()) {
                           long[] pattern = new long[]{0, 800, 500, 800};
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -904,14 +918,24 @@ jobs:
                           }
                       }
                   } catch (Exception ignored) {}
+
+                  // Batas aman 60 detik jika panggilan tidak diangkat sama sekali
+                  ringtoneSafetyTimeout = () -> cancelHeldAndActiveCall(appCtx);
+                  ringtoneGuardHandler.postDelayed(ringtoneSafetyTimeout, 60000L);
               }
 
               public static synchronized void stopCallRingtone() {
                   lastHandledCallTime = System.currentTimeMillis();
+                  if (ringtoneSafetyTimeout != null) {
+                      ringtoneGuardHandler.removeCallbacks(ringtoneSafetyTimeout);
+                      ringtoneSafetyTimeout = null;
+                  }
                   try {
-                      if (activeRingtone != null) {
-                          if (activeRingtone.isPlaying()) activeRingtone.stop();
-                          activeRingtone = null;
+                      if (activeMediaPlayer != null) {
+                          if (activeMediaPlayer.isPlaying()) activeMediaPlayer.stop();
+                          activeMediaPlayer.reset();
+                          activeMediaPlayer.release();
+                          activeMediaPlayer = null;
                       }
                   } catch (Exception ignored) {}
 
@@ -919,6 +943,13 @@ jobs:
                       if (activeVibrator != null) {
                           activeVibrator.cancel();
                           activeVibrator = null;
+                      }
+                  } catch (Exception ignored) {}
+
+                  try {
+                      if (ringtoneWakeLock != null && ringtoneWakeLock.isHeld()) {
+                          ringtoneWakeLock.release();
+                          ringtoneWakeLock = null;
                       }
                   } catch (Exception ignored) {}
               }
@@ -931,6 +962,8 @@ jobs:
                           "Pesan Taktis WhatsappAU",
                           NotificationManager.IMPORTANCE_HIGH
                       );
+                      ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                      ch.enableVibration(true);
                       if (manager != null) manager.createNotificationChannel(ch);
                   }
 
@@ -945,6 +978,7 @@ jobs:
                       .setContentText(body)
                       .setAutoCancel(true)
                       .setPriority(NotificationCompat.PRIORITY_HIGH)
+                      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                       .setContentIntent(pi);
 
                   if (manager != null) {
@@ -954,10 +988,13 @@ jobs:
           }
           EOF
 
-          # C. IncomingCallActivity.java (Tampil Di Atas Layar Kunci & Fit-Screen)
+          # C. IncomingCallActivity.java (Animasi Gelombang Radar & Equalizer Nada Dering di Layar Kunci)
           cat << 'EOF' > "$JAVA_DIR/IncomingCallActivity.java"
           package id.mil.tniau.whatsappau;
 
+          import android.animation.AnimatorSet;
+          import android.animation.ObjectAnimator;
+          import android.animation.ValueAnimator;
           import android.app.Activity;
           import android.app.KeyguardManager;
           import android.app.NotificationManager;
@@ -971,16 +1008,22 @@ jobs:
           import android.view.Gravity;
           import android.view.View;
           import android.view.WindowManager;
+          import android.view.animation.AccelerateDecelerateInterpolator;
+          import android.view.animation.DecelerateInterpolator;
           import android.widget.Button;
+          import android.widget.FrameLayout;
           import android.widget.ImageView;
           import android.widget.LinearLayout;
           import android.widget.TextView;
+          import java.util.ArrayList;
+          import java.util.List;
 
           public class IncomingCallActivity extends Activity {
               public static volatile IncomingCallActivity activeInstance = null;
               private String callerName = "Panggilan Masuk";
               private String callerNrp = "";
               private String callType = "audio";
+              private final List<AnimatorSet> activeAnimators = new ArrayList<>();
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
@@ -1022,32 +1065,76 @@ jobs:
                   if (t != null && !t.trim().isEmpty()) callType = t.trim();
               }
 
+              private void clearAnimations() {
+                  for (AnimatorSet set : activeAnimators) {
+                      try { set.cancel(); } catch (Exception ignored) {}
+                  }
+                  activeAnimators.clear();
+              }
+
               private void buildTacticalLayout() {
+                  clearAnimations();
+
                   LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
                   root.setGravity(Gravity.CENTER_HORIZONTAL);
-                  root.setBackgroundColor(Color.parseColor("#0D1517"));
-                  root.setPadding(48, 84, 48, 64);
+                  root.setBackgroundColor(Color.parseColor("#0A1114"));
+                  root.setPadding(44, 80, 44, 60);
 
                   TextView tvCaller = new TextView(this);
-                  String headerText = callerNrp.isEmpty() ? callerName.toUpperCase() : (callerName.toUpperCase() + "/" + callerNrp);
+                  String headerText = callerNrp.isEmpty() ? callerName.toUpperCase() : (callerName.toUpperCase() + " / " + callerNrp);
                   tvCaller.setText(headerText);
-                  tvCaller.setTextColor(Color.parseColor("#E2E8F0"));
-                  tvCaller.setTextSize(26f);
+                  tvCaller.setTextColor(Color.parseColor("#F1F5F9"));
+                  tvCaller.setTextSize(25f);
                   tvCaller.setTypeface(Typeface.DEFAULT_BOLD);
                   tvCaller.setGravity(Gravity.CENTER);
                   root.addView(tvCaller);
 
                   TextView tvSub = new TextView(this);
-                  tvSub.setText("video".equalsIgnoreCase(callType) ? "Panggilan Video Masuk..." : "Memanggil...");
-                  tvSub.setTextColor(Color.parseColor("#94A3B8"));
-                  tvSub.setTextSize(17f);
+                  tvSub.setText("video".equalsIgnoreCase(callType) ? "PANGGILAN VIDEO MASUK..." : "PANGGILAN SUARA MASUK...");
+                  tvSub.setTextColor(Color.parseColor("#34D399"));
+                  tvSub.setTextSize(14f);
+                  tvSub.setTypeface(Typeface.DEFAULT_BOLD);
                   tvSub.setGravity(Gravity.CENTER);
                   tvSub.setPadding(0, 10, 0, 0);
                   root.addView(tvSub);
 
                   View topSpacer = new View(this);
                   root.addView(topSpacer, new LinearLayout.LayoutParams(1, 0, 1.0f));
+
+                  FrameLayout pulseContainer = new FrameLayout(this);
+                  int boxSize = 540;
+                  LinearLayout.LayoutParams containerParams = new LinearLayout.LayoutParams(boxSize, boxSize);
+                  containerParams.gravity = Gravity.CENTER;
+
+                  for (int i = 0; i < 3; i++) {
+                      View ring = new View(this);
+                      GradientDrawable ringDrawable = new GradientDrawable();
+                      ringDrawable.setShape(GradientDrawable.OVAL);
+                      ringDrawable.setColor(Color.TRANSPARENT);
+                      ringDrawable.setStroke(4, i == 0 ? Color.parseColor("#10B981") : Color.parseColor("#F59E0B"));
+                      ring.setBackground(ringDrawable);
+
+                      FrameLayout.LayoutParams rp = new FrameLayout.LayoutParams(280, 280, Gravity.CENTER);
+                      pulseContainer.addView(ring, rp);
+
+                      long delay = i * 420L;
+                      ObjectAnimator scaleX = ObjectAnimator.ofFloat(ring, "scaleX", 0.85f, 1.85f);
+                      ObjectAnimator scaleY = ObjectAnimator.ofFloat(ring, "scaleY", 0.85f, 1.85f);
+                      ObjectAnimator alpha = ObjectAnimator.ofFloat(ring, "alpha", 0.85f, 0.0f);
+
+                      scaleX.setRepeatCount(ValueAnimator.INFINITE);
+                      scaleY.setRepeatCount(ValueAnimator.INFINITE);
+                      alpha.setRepeatCount(ValueAnimator.INFINITE);
+
+                      AnimatorSet set = new AnimatorSet();
+                      set.playTogether(scaleX, scaleY, alpha);
+                      set.setDuration(1300L);
+                      set.setStartDelay(delay);
+                      set.setInterpolator(new DecelerateInterpolator());
+                      set.start();
+                      activeAnimators.add(set);
+                  }
 
                   ImageView ivLogo = new ImageView(this);
                   int resId = getResources().getIdentifier("logo_swabhuwana", "drawable", getPackageName());
@@ -1056,25 +1143,66 @@ jobs:
                   } else {
                       ivLogo.setImageResource(android.R.drawable.sym_def_app_icon);
                   }
-                  LinearLayout.LayoutParams logoParams = new LinearLayout.LayoutParams(320, 320);
-                  logoParams.gravity = Gravity.CENTER;
-                  root.addView(ivLogo, logoParams);
+                  FrameLayout.LayoutParams logoParams = new FrameLayout.LayoutParams(290, 290, Gravity.CENTER);
+                  pulseContainer.addView(ivLogo, logoParams);
+
+                  ObjectAnimator logoBeatX = ObjectAnimator.ofFloat(ivLogo, "scaleX", 0.96f, 1.07f, 0.96f);
+                  ObjectAnimator logoBeatY = ObjectAnimator.ofFloat(ivLogo, "scaleY", 0.96f, 1.07f, 0.96f);
+                  logoBeatX.setRepeatCount(ValueAnimator.INFINITE);
+                  logoBeatY.setRepeatCount(ValueAnimator.INFINITE);
+                  AnimatorSet logoSet = new AnimatorSet();
+                  logoSet.playTogether(logoBeatX, logoBeatY);
+                  logoSet.setDuration(650L);
+                  logoSet.setInterpolator(new AccelerateDecelerateInterpolator());
+                  logoSet.start();
+                  activeAnimators.add(logoSet);
+
+                  root.addView(pulseContainer, containerParams);
+
+                  LinearLayout eqRow = new LinearLayout(this);
+                  eqRow.setOrientation(LinearLayout.HORIZONTAL);
+                  eqRow.setGravity(Gravity.CENTER);
+                  eqRow.setPadding(0, 12, 0, 16);
+
+                  float[] maxHeights = new float[]{1.8f, 3.0f, 4.2f, 5.0f, 4.2f, 3.0f, 1.8f};
+                  long[] eqDurations = new long[]{380L, 310L, 440L, 290L, 420L, 330L, 390L};
+                  for (int b = 0; b < 7; b++) {
+                      View bar = new View(this);
+                      GradientDrawable barBg = new GradientDrawable();
+                      barBg.setColor(b == 3 ? Color.parseColor("#F59E0B") : Color.parseColor("#10B981"));
+                      barBg.setCornerRadius(6f);
+                      bar.setBackground(barBg);
+
+                      LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(10, 16);
+                      barLp.setMargins(7, 0, 7, 0);
+                      eqRow.addView(bar, barLp);
+
+                      ObjectAnimator barAnim = ObjectAnimator.ofFloat(bar, "scaleY", 0.6f, maxHeights[b], 0.6f);
+                      barAnim.setRepeatCount(ValueAnimator.INFINITE);
+                      AnimatorSet barSet = new AnimatorSet();
+                      barSet.play(barAnim);
+                      barSet.setDuration(eqDurations[b]);
+                      barSet.setStartDelay(b * 65L);
+                      barSet.start();
+                      activeAnimators.add(barSet);
+                  }
+                  root.addView(eqRow);
 
                   TextView tvAppTitle = new TextView(this);
                   tvAppTitle.setText("WhatsappAU");
-                  tvAppTitle.setTextColor(Color.parseColor("#2E7D5B"));
-                  tvAppTitle.setTextSize(32f);
+                  tvAppTitle.setTextColor(Color.parseColor("#34D399"));
+                  tvAppTitle.setTextSize(30f);
                   tvAppTitle.setTypeface(Typeface.DEFAULT_BOLD);
                   tvAppTitle.setGravity(Gravity.CENTER);
-                  tvAppTitle.setPadding(0, 24, 0, 8);
                   root.addView(tvAppTitle);
 
                   TextView tvMotto = new TextView(this);
                   tvMotto.setText("SWA BHUWANA PAKSA  •  AES-256-GCM");
                   tvMotto.setTextColor(Color.parseColor("#94A3B8"));
-                  tvMotto.setTextSize(13f);
+                  tvMotto.setTextSize(12f);
                   tvMotto.setTypeface(Typeface.DEFAULT_BOLD);
                   tvMotto.setGravity(Gravity.CENTER);
+                  tvMotto.setPadding(0, 6, 0, 0);
                   root.addView(tvMotto);
 
                   View bottomSpacer = new View(this);
@@ -1083,7 +1211,7 @@ jobs:
                   LinearLayout btnRow = new LinearLayout(this);
                   btnRow.setOrientation(LinearLayout.HORIZONTAL);
                   btnRow.setGravity(Gravity.CENTER);
-                  btnRow.setPadding(0, 16, 0, 32);
+                  btnRow.setPadding(0, 12, 0, 28);
 
                   Button btnReject = createRoundButton("TOLAK", "#DC2626");
                   btnReject.setOnClickListener(v -> dispatchCallDecision("reject"));
@@ -1137,6 +1265,7 @@ jobs:
               }
 
               private void dispatchCallDecision(String action) {
+                  clearAnimations();
                   MyFirebaseMessagingService.stopCallRingtone();
                   NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                   if (nm != null) nm.cancel(202);
@@ -1153,6 +1282,7 @@ jobs:
 
               @Override
               protected void onDestroy() {
+                  clearAnimations();
                   super.onDestroy();
                   if (activeInstance == this) {
                       activeInstance = null;
@@ -1161,18 +1291,21 @@ jobs:
           }
           EOF
 
-          # D. KeepAliveService.java
+          # D. KeepAliveService.java (Layanan Siaga Anti-Kill + AlarmManager Watchdog)
           cat << 'EOF' > "$JAVA_DIR/KeepAliveService.java"
           package id.mil.tniau.whatsappau;
 
+          import android.app.AlarmManager;
           import android.app.Notification;
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
           import android.app.PendingIntent;
           import android.app.Service;
+          import android.content.Context;
           import android.content.Intent;
           import android.os.Build;
           import android.os.IBinder;
+          import android.os.SystemClock;
           import androidx.core.app.NotificationCompat;
 
           public class KeepAliveService extends Service {
@@ -1184,7 +1317,7 @@ jobs:
                       NotificationChannel ch = new NotificationChannel(
                           CHANNEL_ID,
                           "Siaga Komunikasi WhatsappAU",
-                          NotificationManager.IMPORTANCE_MIN
+                          NotificationManager.IMPORTANCE_LOW
                       );
                       NotificationManager nm = getSystemService(NotificationManager.class);
                       if (nm != null) nm.createNotificationChannel(ch);
@@ -1197,12 +1330,42 @@ jobs:
                       .setSmallIcon(android.R.drawable.ic_dialog_info)
                       .setContentTitle("WhatsappAU Siaga")
                       .setContentText("Jalur komunikasi taktis aktif")
-                      .setPriority(NotificationCompat.PRIORITY_MIN)
+                      .setPriority(NotificationCompat.PRIORITY_LOW)
+                      .setOngoing(true)
                       .setContentIntent(pi)
                       .build();
 
                   startForeground(101, notif);
+                  scheduleWatchdogAlarm();
                   return START_STICKY;
+              }
+
+              private void scheduleWatchdogAlarm() {
+                  try {
+                      AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                      if (am == null) return;
+                      Intent restartIntent = new Intent(this, BootReceiver.class);
+                      restartIntent.setAction("id.mil.tniau.whatsappau.RESTART_SERVICE");
+                      PendingIntent pi = PendingIntent.getBroadcast(
+                          this, 777, restartIntent,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                      );
+                      long triggerAt = SystemClock.elapsedRealtime() + 60000L;
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                          am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                      } else {
+                          am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              @Override
+              public void onTaskRemoved(Intent rootIntent) {
+                  scheduleWatchdogAlarm();
+                  Intent broadcast = new Intent(this, BootReceiver.class);
+                  broadcast.setAction("id.mil.tniau.whatsappau.RESTART_SERVICE");
+                  sendBroadcast(broadcast);
+                  super.onTaskRemoved(rootIntent);
               }
 
               @Override
@@ -1212,7 +1375,31 @@ jobs:
           }
           EOF
 
-          # E. CallConnectionService.java
+          # E. BootReceiver.java (Menghidupkan Kembali Layanan Otomatis Jika Dimatikan OS)
+          cat << 'EOF' > "$JAVA_DIR/BootReceiver.java"
+          package id.mil.tniau.whatsappau;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Build;
+
+          public class BootReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  try {
+                      Intent svc = new Intent(context, KeepAliveService.class);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          context.startForegroundService(svc);
+                      } else {
+                          context.startService(svc);
+                      }
+                  } catch (Exception ignored) {}
+              }
+          }
+          EOF
+
+          # F. CallConnectionService.java
           cat << 'EOF' > "$JAVA_DIR/CallConnectionService.java"
           package id.mil.tniau.whatsappau;
 
