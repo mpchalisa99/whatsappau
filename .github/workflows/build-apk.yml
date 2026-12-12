@@ -39,12 +39,10 @@ jobs:
         run: |
           npm install --legacy-peer-deps || npm install
 
-          # Pastikan plugin Capacitor Android terpasang
           if ! grep -q "@capacitor/android" package.json; then
             npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
           fi
 
-          # Buat skrip injeksi untuk TURN Server, Safe-Area Fit-Screen, dan Sinyal Kesiapan Dering
           mkdir -p public
           cat << 'EOF' > public/waau-native-bridge.js
           (function() {
@@ -199,7 +197,6 @@ jobs:
               set: function(val) { _PeerRef = wrapPeerConstructor(val); }
             });
 
-            // Listener saat Android membangunkan WebView secara senyap
             window.addEventListener('waau-silent-wakeup', function(ev) {
               const detail = (ev && ev.detail) || {};
               const peer = window.__WAAU_ACTIVE_PEER__;
@@ -222,14 +219,12 @@ jobs:
           })();
           EOF
 
-          # Suntikkan skrip ke index.html sebelum build web
           if [ -f "index.html" ] && ! grep -q "waau-native-bridge.js" index.html; then
             sed -i 's|<head>|<head>\n  <script src="/waau-native-bridge.js"></script>|i' index.html
           fi
 
           npm run build
 
-          # Pastikan skrip juga ada di dist/index.html
           if [ -d "dist" ] && [ -f "public/waau-native-bridge.js" ]; then
             cp public/waau-native-bridge.js dist/waau-native-bridge.js
             if [ -f "dist/index.html" ] && ! grep -q "waau-native-bridge.js" dist/index.html; then
@@ -254,7 +249,7 @@ jobs:
           EOF
           npx cap add android
 
-      - name: 7. Copy Firebase Config & Swa Bhuwana Paksa Logo
+      - name: 7. Copy Firebase Config & Force Swa Bhuwana Paksa APK Icon
         run: |
           if [ -f "google-services.json" ]; then
             cp google-services.json android/app/google-services.json
@@ -264,30 +259,42 @@ jobs:
             echo "WARNING: google-services.json tidak ditemukan di repo maupun secrets!"
           fi
 
-          # Salin logo.png sebagai ikon launcher & resource drawable layar panggilan
-          mkdir -p android/app/src/main/res/drawable
-          if [ -f "logo.png" ]; then
-            cp logo.png android/app/src/main/res/drawable/logo_swabhuwana.png
+          # Cari file logo.png di root, public, src, atau assets
+          LOGO_FILE=""
+          for candidate in "logo.png" "public/logo.png" "src/logo.png" "src/assets/logo.png" "assets/logo.png"; do
+            if [ -f "$candidate" ]; then
+              LOGO_FILE="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$LOGO_FILE" ]; then
+            LOGO_FILE=$(find . -maxdepth 3 -not -path '*/.*' -not -path './node_modules/*' -not -path './android/*' -iname "*logo*.png" | head -n 1)
+          fi
+
+          if [ -n "$LOGO_FILE" ] && [ -f "$LOGO_FILE" ]; then
+            echo "Menggunakan logo dari: $LOGO_FILE"
+            # Hapus adaptive icon bawaan Capacitor agar Android tidak memakai ikon robot default
+            rm -rf android/app/src/main/res/mipmap-anydpi-v26
+
+            mkdir -p android/app/src/main/res/drawable
+            cp "$LOGO_FILE" android/app/src/main/res/drawable/logo_swabhuwana.png
+
             for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
-              mkdir -p android/app/src/main/res/$dir
-              cp logo.png android/app/src/main/res/$dir/ic_launcher.png
-              cp logo.png android/app/src/main/res/$dir/ic_launcher_round.png
+              mkdir -p "android/app/src/main/res/$dir"
+              cp "$LOGO_FILE" "android/app/src/main/res/$dir/ic_launcher.png"
+              cp "$LOGO_FILE" "android/app/src/main/res/$dir/ic_launcher_round.png"
+              cp "$LOGO_FILE" "android/app/src/main/res/$dir/ic_launcher_foreground.png"
             done
-          elif [ -f "public/logo.png" ]; then
-            cp public/logo.png android/app/src/main/res/drawable/logo_swabhuwana.png
-            for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
-              mkdir -p android/app/src/main/res/$dir
-              cp public/logo.png android/app/src/main/res/$dir/ic_launcher.png
-              cp public/logo.png android/app/src/main/res/$dir/ic_launcher_round.png
-            done
+          else
+            echo "WARNING: File logo.png tidak ditemukan di repositori!"
           fi
 
       - name: 8. Configure Gradle & AndroidManifest.xml
         run: |
           python3 - << 'EOF'
-          import os, re
+          import os
 
-          # 1. Update root build.gradle untuk Google Services
           root_gradle = "android/build.gradle"
           with open(root_gradle, "r") as f:
               rg = f.read()
@@ -299,7 +306,6 @@ jobs:
           with open(root_gradle, "w") as f:
               f.write(rg)
 
-          # 2. Update app/build.gradle
           app_gradle = "android/app/build.gradle"
           with open(app_gradle, "r") as f:
               ag = f.read()
@@ -318,7 +324,6 @@ jobs:
           with open(app_gradle, "w") as f:
               f.write(ag)
 
-          # 3. Update AndroidManifest.xml
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           with open(manifest_path, "r") as f:
               mf = f.read()
@@ -347,7 +352,6 @@ jobs:
           perm_xml = "\n".join([f'    <uses-permission android:name="{p}" />' for p in permissions if p not in mf])
           mf = mf.replace("<application", perm_xml + "\n\n    <application")
 
-          # Tambahkan attribute showWhenLocked & turnScreenOn pada MainActivity
           mf = mf.replace(
               'android:name=".MainActivity"',
               'android:name=".MainActivity" android:showWhenLocked="true" android:turnScreenOn="true"'
@@ -616,7 +620,7 @@ jobs:
           }
           EOF
 
-          # B. MyFirebaseMessagingService.java (Penahan Dering Sampai Sistem Siap)
+          # B. MyFirebaseMessagingService.java
           cat << 'EOF' > "$JAVA_DIR/MyFirebaseMessagingService.java"
           package id.mil.tniau.whatsappau;
 
@@ -704,7 +708,6 @@ jobs:
                   lastIncomingCallKey = callKey;
                   lastIncomingCallTime = now;
 
-                  // Tahap 1: Bangunkan layar & WebView secara senyap tanpa membunyikan dering dulu
                   wakeScreen(ctx);
                   heldCallerName = safeName;
                   heldCallerNrp = safeNrp;
@@ -725,7 +728,6 @@ jobs:
                       ctx.startActivity(wakeWebIntent);
                   } catch (Exception ignored) {}
 
-                  // Pengaman: Jika dalam 3 detik WebView belum melapor siap, lepaskan dering otomatis
                   if (readyTimeoutRunnable != null) {
                       readyTimeoutHandler.removeCallbacks(readyTimeoutRunnable);
                   }
@@ -750,13 +752,11 @@ jobs:
                   PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
                   boolean isScreenLockedOrOff = (km != null && km.isKeyguardLocked()) || (pm != null && !pm.isInteractive());
 
-                  // Jika aplikasi sudah aktif terbuka di depan layar tidak terkunci, cukup bunyikan dering ringan
                   if (MainActivity.isAppInForeground && !isScreenLockedOrOff) {
                       startCallRingtone(ctx);
                       return;
                   }
 
-                  // Tahap 2: Sistem sudah siap -> Bunyikan dering & munculkan layar penuh Swa Bhuwana Paksa
                   wakeScreen(ctx);
                   startCallRingtone(ctx);
                   CallConnectionService.signalSystemIncomingCall(ctx, safeName, safeNrp);
@@ -929,7 +929,7 @@ jobs:
           }
           EOF
 
-          # C. IncomingCallActivity.java (Layar Penuh Swa Bhuwana Paksa Dinamis)
+          # C. IncomingCallActivity.java
           cat << 'EOF' > "$JAVA_DIR/IncomingCallActivity.java"
           package id.mil.tniau.whatsappau;
 
@@ -1005,7 +1005,6 @@ jobs:
                   root.setBackgroundColor(Color.parseColor("#0D1517"));
                   root.setPadding(48, 96, 48, 72);
 
-                  // Bagian Atas: Identitas Dinamis Penelpon (NAMA/NRP)
                   TextView tvCaller = new TextView(this);
                   String headerText = callerNrp.isEmpty() ? callerName.toUpperCase() : (callerName.toUpperCase() + "/" + callerNrp);
                   tvCaller.setText(headerText);
@@ -1023,11 +1022,9 @@ jobs:
                   tvSub.setPadding(0, 12, 0, 0);
                   root.addView(tvSub);
 
-                  // Spacer Atas
                   View topSpacer = new View(this);
                   root.addView(topSpacer, new LinearLayout.LayoutParams(1, 0, 1.0f));
 
-                  // Bagian Tengah: Lambang Swa Bhuwana Paksa & Branding
                   ImageView ivLogo = new ImageView(this);
                   int resId = getResources().getIdentifier("logo_swabhuwana", "drawable", getPackageName());
                   if (resId != 0) {
@@ -1056,11 +1053,9 @@ jobs:
                   tvMotto.setGravity(Gravity.CENTER);
                   root.addView(tvMotto);
 
-                  // Spacer Bawah
                   View bottomSpacer = new View(this);
                   root.addView(bottomSpacer, new LinearLayout.LayoutParams(1, 0, 1.0f));
 
-                  // Tombol Aksi: TOLAK | OPEN | JAWAB
                   LinearLayout btnRow = new LinearLayout(this);
                   btnRow.setOrientation(LinearLayout.HORIZONTAL);
                   btnRow.setGravity(Gravity.CENTER);
@@ -1086,7 +1081,6 @@ jobs:
                       LinearLayout.LayoutParams.WRAP_CONTENT
                   ));
 
-                  // Footer TNI AU
                   TextView tvFooter1 = new TextView(this);
                   tvFooter1.setText("TNI ANGKATAN UDARA");
                   tvFooter1.setTextColor(Color.parseColor("#64748B"));
@@ -1268,13 +1262,23 @@ jobs:
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
+          cd ..
+          cp android/app/build/outputs/apk/debug/app-debug.apk WhatsappAU-latest.apk
 
-      - name: 11. Rename & Upload APK to GitHub Releases
+      - name: 11. Upload APK to Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: WhatsappAU-latest
+          path: WhatsappAU-latest.apk
+          retention-days: 30
+
+      - name: 12. Upload APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: WhatsappAU Latest Build
-          files: android/app/build/outputs/apk/debug/app-debug.apk
+          files: WhatsappAU-latest.apk
+          overwrite_files: true
           make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
