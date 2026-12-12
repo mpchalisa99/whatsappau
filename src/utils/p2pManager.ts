@@ -172,21 +172,74 @@ export class P2PManager {
         const callerNrp = normalizeNrp(detail?.callerNrp || detail?.fromNrp || '');
         const callerName = detail?.callerName || detail?.name || (callerNrp ? `Prajurit (${callerNrp})` : 'Panggilan Masuk');
         const isVideo = detail?.callType === 'video' || detail?.isVideo === true;
+        const callType = isVideo ? 'video' : 'audio';
+        const holdRing = detail?.holdRing === true;
 
-        console.log('native incoming call wake received:', { callerNrp, callerName, isVideo });
+        console.log('native incoming call wake received:', { callerNrp, callerName, isVideo, holdRing });
         if (this.bgAudioCtx && this.bgAudioCtx.state === 'suspended') {
           this.bgAudioCtx.resume().catch(() => {});
         }
         this.ensureConnected();
 
-        if (callerNrp && !this.activeCall && !this.pendingAnswerStream) {
-          this.onFcmIncomingWakeCallback?.(callerNrp, callerName, isVideo);
-        }
+        this.waitForPeerOpenAndNotifyReady(callerName, callerNrp, callType, holdRing, () => {
+          if (callerNrp && !this.activeCall && !this.pendingAnswerStream) {
+            this.onFcmIncomingWakeCallback?.(callerNrp, callerName, isVideo);
+          }
+        });
       };
 
       window.addEventListener('native-fcm-incoming-call', handleNativeIncomingCall);
       window.addEventListener('native-incoming-call', handleNativeIncomingCall);
     }
+  }
+
+  public waitForPeerOpenAndNotifyReady(
+    callerName: string,
+    callerNrp: string,
+    callType: string,
+    holdRing: boolean,
+    onReadyToRing: () => void
+  ) {
+    const peer = this.peerRef.current;
+    const triggerReady = () => {
+      try {
+        const bridge = (window as any).AndroidBridge;
+        if (bridge && typeof bridge.onCallSystemReady === 'function') {
+          bridge.onCallSystemReady(callerName, callerNrp, callType);
+        } else if (bridge && typeof bridge.onIncomingCallNative === 'function') {
+          bridge.onIncomingCallNative(callerName, callerNrp, callType);
+        } else if (bridge && typeof bridge.onIncomingCall === 'function') {
+          bridge.onIncomingCall(callerName, callerNrp);
+        }
+      } catch (err) {}
+      onReadyToRing();
+    };
+
+    if (peer && peer.open && !peer.disconnected) {
+      triggerReady();
+      return;
+    }
+
+    if (peer) {
+      if (peer.disconnected) {
+        try {
+          peer.reconnect();
+        } catch (e) {}
+      }
+    } else {
+      this.ensureConnected();
+    }
+
+    const startTime = Date.now();
+    const maxWait = holdRing ? 3000 : 2500;
+
+    const checkInterval = setInterval(() => {
+      const curPeer = this.peerRef.current;
+      if ((curPeer && curPeer.open && !curPeer.disconnected) || Date.now() - startTime >= maxWait) {
+        clearInterval(checkInterval);
+        triggerReady();
+      }
+    }, 100);
   }
 
   /**
@@ -686,55 +739,51 @@ export class P2PManager {
       const callerNrp = normalizeNrp(callerPeerId);
       const isVideo = incomingCall.metadata?.type === 'video';
       const callerName = incomingCall.metadata?.callerName || `Prajurit (${callerNrp})`;
+      const callType = isVideo ? 'video' : 'audio';
 
-      // Wake Android screen & play system ringtone IMMEDIATELY on first line before processing stream
-      try {
-        (window as any).AndroidBridge?.onIncomingCall?.(callerName, callerNrp);
-      } catch (err) {
-        console.warn('AndroidBridge onIncomingCall error:', err);
-      }
+      this.waitForPeerOpenAndNotifyReady(callerName, callerNrp, callType, false, () => {
+        if (this.peerRef.current !== peer) return;
 
-      if (this.peerRef.current !== peer) return;
+        // Replace any previous stale unanswered call cleanly without triggering HANGUP
+        if (this.activeCall && this.activeCall !== incomingCall) {
+          const prev = this.activeCall;
+          this.activeCall = null;
+          try {
+            prev.removeAllListeners?.();
+            prev.close();
+          } catch (e) {}
+        }
 
-      // Replace any previous stale unanswered call cleanly without triggering HANGUP
-      if (this.activeCall && this.activeCall !== incomingCall) {
-        const prev = this.activeCall;
-        this.activeCall = null;
-        try {
-          prev.removeAllListeners?.();
-          prev.close();
-        } catch (e) {}
-      }
+        this.activeCall = incomingCall;
+        this.activeCallPeerNrp = callerNrp;
+        this.remoteStream = null;
+        this.isCallConnected = false;
+        this.isMediaActuallyConnected = false;
+        this.hasPeerSignaledCall = true;
+        this.isEndingCall = false;
+        this.iceRestartTried = false;
+        this.clearPendingHangupSignals(callerNrp);
 
-      this.activeCall = incomingCall;
-      this.activeCallPeerNrp = callerNrp;
-      this.remoteStream = null;
-      this.isCallConnected = false;
-      this.isMediaActuallyConnected = false;
-      this.hasPeerSignaledCall = true;
-      this.isEndingCall = false;
-      this.iceRestartTried = false;
-      this.clearPendingHangupSignals(callerNrp);
+        this.bindMediaCallEvents(incomingCall, callerNrp);
 
-      this.bindMediaCallEvents(incomingCall, callerNrp);
+        if (this.pendingAnswerStream) {
+          const streamToAnswer = this.pendingAnswerStream;
+          this.pendingAnswerStream = null;
+          this.callAnsweredAt = Date.now();
+          soundManager.stopAllRingtones();
+          try {
+            (window as any).AndroidBridge?.stopRingtone?.();
+          } catch (e) {}
+          incomingCall.answer(streamToAnswer);
+          this.attachMediaConnectionMonitor(incomingCall, callerNrp);
+          void this.sendCallSignal(callerNrp, 'ANSWERED');
+          return;
+        }
 
-      if (this.pendingAnswerStream) {
-        const streamToAnswer = this.pendingAnswerStream;
-        this.pendingAnswerStream = null;
-        this.callAnsweredAt = Date.now();
-        soundManager.stopAllRingtones();
-        try {
-          (window as any).AndroidBridge?.stopRingtone?.();
-        } catch (e) {}
-        incomingCall.answer(streamToAnswer);
-        this.attachMediaConnectionMonitor(incomingCall, callerNrp);
-        void this.sendCallSignal(callerNrp, 'ANSWERED');
-        return;
-      }
-
-      if (this.onIncomingCallCallback) {
-        this.onIncomingCallCallback(incomingCall, callerNrp, isVideo);
-      }
+        if (this.onIncomingCallCallback) {
+          this.onIncomingCallCallback(incomingCall, callerNrp, isVideo);
+        }
+      });
     });
 
     peer.on('disconnected', () => {

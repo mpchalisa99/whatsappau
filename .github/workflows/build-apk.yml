@@ -2847,6 +2847,18 @@ jobs:
                   }
 
                   @JavascriptInterface
+                  public void onCallSystemReady(String callerName, String callerNrp, String callType) {
+                      elevateServiceForCallMedia("video".equalsIgnoreCase(callType));
+                      applyAudioHardwareRoute("video".equalsIgnoreCase(callType));
+                      MyFirebaseMessagingService.presentIncomingCall(
+                              MainActivity.this,
+                              callerName != null ? callerName : "Panggilan Masuk",
+                              callerNrp != null ? callerNrp : "",
+                              callType != null ? callType : "audio"
+                      );
+                  }
+
+                  @JavascriptInterface
                   public void onIncomingCallNative(String callerName, String callerNrp, String callType) {
                       MyFirebaseMessagingService.presentIncomingCall(
                               MainActivity.this,
