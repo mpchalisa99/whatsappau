@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useState } from 'react';
+import { Phone, PhoneOff, Video, Shield, Wifi } from 'lucide-react';
 
 interface IncomingCallModalProps {
   callerNrp: string;
@@ -6,153 +7,183 @@ interface IncomingCallModalProps {
   callerRank?: string;
   callerAvatar?: string;
   isVideo: boolean;
-  onAccept: () => void;
-  onReject?: () => void;
+  isSystemReady: boolean;
+  onAccept: () => void | Promise<void>;
+  onReject: () => void;
 }
-
-/**
- * Tactical Gold Lightning "OPEN" emblem button matching the WhatsappAU lockscreen layout:
- * outer gold ring, inner omega/horseshoe ring, central double-zigzag gold lightning bolt,
- * and curved gold "OPEN" lettering underneath.
- */
-const OpenLightningIcon: React.FC = () => (
-  <svg
-    viewBox="0 0 160 176"
-    fill="none"
-    xmlns="http://www.w3.org/2000/svg"
-    className="w-28 h-32 sm:w-32 sm:h-36 overflow-visible"
-    aria-hidden="true"
-  >
-    <defs>
-      <linearGradient id="wauGoldBolt" x1="25" y1="12" x2="135" y2="145" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stopColor="#FFE14D" />
-        <stop offset="50%" stopColor="#FACC15" />
-        <stop offset="100%" stopColor="#D99B00" />
-      </linearGradient>
-      <linearGradient id="wauGoldText" x1="36" y1="138" x2="124" y2="168" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stopColor="#FDE047" />
-        <stop offset="50%" stopColor="#EAB308" />
-        <stop offset="100%" stopColor="#CA8A04" />
-      </linearGradient>
-      {/* Gentle downward arc hugging the bottom rim of the outer gold circle */}
-      <path id="wauOpenTextArc" d="M 18 122 A 68 68 0 0 0 142 122" />
-    </defs>
-
-    {/* Subtle inner dark fill behind the gold badge */}
-    <circle cx="80" cy="74" r="56" fill="#000000" />
-
-    {/* Outer crisp gold circle */}
-    <circle
-      cx="80"
-      cy="74"
-      r="56"
-      stroke="url(#wauGoldBolt)"
-      strokeWidth="6.5"
-    />
-
-    {/* Inner thick gold omega / horseshoe arc */}
-    <path
-      d="M 48 106 A 42 42 0 1 1 112 106"
-      stroke="url(#wauGoldBolt)"
-      strokeWidth="8"
-      strokeLinecap="butt"
-      fill="none"
-    />
-    {/* Lower omega feet extending cleanly inward toward the lightning base */}
-    <path
-      d="M 35 103 L 61 103 L 58 112 L 38 112 Z"
-      fill="url(#wauGoldBolt)"
-    />
-    <path
-      d="M 125 103 L 99 103 L 102 112 L 122 112 Z"
-      fill="url(#wauGoldBolt)"
-    />
-
-    {/* Bold vertical double-zigzag gold lightning bolt */}
-    <path
-      d="M 80 22 L 95 72 L 83 69 L 97 104 L 84 99 L 80 128 L 65 76 L 77 79 L 65 48 L 76 51 Z"
-      fill="url(#wauGoldBolt)"
-      stroke="#000000"
-      strokeWidth="2.4"
-      strokeLinejoin="miter"
-    />
-
-    {/* Curved gold OPEN label underneath */}
-    <text
-      fill="url(#wauGoldText)"
-      fontSize="29"
-      fontWeight="900"
-      letterSpacing="4"
-      fontFamily="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
-    >
-      <textPath
-        href="#wauOpenTextArc"
-        startOffset="50%"
-        textAnchor="middle"
-      >
-        OPEN
-      </textPath>
-    </text>
-  </svg>
-);
 
 export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
   callerNrp,
   callerName,
+  callerRank,
+  callerAvatar,
   isVideo,
+  isSystemReady,
   onAccept,
+  onReject,
 }) => {
+  const [submitting, setSubmitting] = useState<'accept' | 'reject' | null>(null);
+
+  const getInitial = (name: string) => (name || 'P').trim().charAt(0).toUpperCase();
+
+  const handleAcceptClick = () => {
+    if (submitting) return;
+    setSubmitting('accept');
+    void Promise.resolve(onAccept()).catch(() => {
+      setSubmitting(null);
+    });
+  };
+
+  const handleRejectClick = () => {
+    if (submitting) return;
+    setSubmitting('reject');
+    onReject();
+  };
+
+  // STAGE 1: Halaman Logo Swa Bhuwana Paksa di paling depan saat panggilan masuk
+  // hingga sistem siap / online untuk menerima telepon.
+  if (!isSystemReady) {
+    return (
+      <div
+        data-waau-incoming-call="true"
+        data-waau-swabhuwana-splash="true"
+        className="fixed inset-0 h-[100dvh] w-full z-[120] bg-[#060B0E] flex flex-col items-center justify-between text-white px-6 pt-[max(env(safe-area-inset-top),28px)] pb-[max(env(safe-area-inset-bottom),32px)] select-none animate-fadeIn overflow-hidden"
+      >
+        {/* Top identity */}
+        <div className="flex flex-col items-center text-center pt-4 w-full max-w-md z-10">
+          <div className="flex items-center gap-1.5 text-xs font-bold tracking-[0.08em] uppercase text-[#5EEAD4]">
+            <Shield className="w-3.5 h-3.5 text-[#FACC15]" />
+            <span>WHATSAPPAU · SWA BHUWANA PAKSA</span>
+          </div>
+
+          <p className="text-base sm:text-lg text-slate-300 mt-5">
+            {isVideo ? 'Panggilan Video Masuk...' : 'Panggilan Suara Masuk...'}
+          </p>
+
+          <h2 className="text-3xl sm:text-4xl font-bold text-white tracking-tight leading-tight mt-2 px-2 break-words max-w-full">
+            {callerName}
+          </h2>
+
+          {callerNrp && (
+            <p className="text-sm sm:text-base font-mono text-slate-300 tracking-wide mt-1.5 tabular-nums">
+              NRP: {callerNrp}
+            </p>
+          )}
+        </div>
+
+        {/* Center Swa Bhuwana Paksa Emblem */}
+        <div className="flex-1 w-full flex flex-col items-center justify-center relative my-4 z-10">
+          <div className="relative flex items-center justify-center w-[min(78vw,310px)] max-h-[42dvh] aspect-square">
+            <div className="absolute inset-2 rounded-full border border-amber-400/25 animate-ping" />
+            <div className="absolute inset-6 rounded-full bg-amber-400/15 blur-2xl animate-pulse pointer-events-none" />
+            <img
+              src="/logo-tniau.png"
+              alt="Lambang Swa Bhuwana Paksa TNI AU"
+              draggable={false}
+              className="w-full h-full object-contain rounded-full mix-blend-lighten relative z-10 animate-wau-emblem"
+            />
+          </div>
+        </div>
+
+        {/* Bottom Readiness Indicator */}
+        <div className="flex flex-col items-center gap-2 pb-4 z-10 text-center">
+          <div className="flex items-center gap-2 px-4 py-2 rounded-full bg-[#111B21] border border-amber-400/30 text-amber-300 text-xs font-semibold">
+            <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse" />
+            <span>Menyiapkan jalur P2P online...</span>
+          </div>
+          <p className="text-[11px] text-slate-400">
+            Tombol Tolak &amp; Terima muncul otomatis saat sistem siap
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // STAGE 2: Sistem sudah siap / online -> Logo Swa Bhuwana menghilang,
+  // tampilkan layar panggilan masuk dengan tombol TOLAK dan TERIMA yang aktif penuh.
   return (
     <div
       data-waau-incoming-call="true"
-      className="fixed inset-0 z-[100] bg-black flex flex-col items-center justify-between text-white px-5 pt-[max(env(safe-area-inset-top),28px)] pb-[max(env(safe-area-inset-bottom),28px)] select-none animate-fadeIn overflow-hidden"
+      data-waau-call-ready="true"
+      className="fixed inset-0 h-[100dvh] w-full z-[110] bg-[#0B141A] flex flex-col items-center justify-between text-white px-6 pt-[max(env(safe-area-inset-top),28px)] pb-[max(env(safe-area-inset-bottom),36px)] select-none animate-fadeIn overflow-hidden"
     >
-      {/* Top tactical header & caller identity */}
+      {/* Top tactical banner & caller identity */}
       <div className="flex flex-col items-center text-center pt-3 w-full max-w-md z-10">
-        <p className="text-[13px] sm:text-sm font-bold tracking-[0.06em] uppercase text-[#5EEAD4]">
-          WHATSAPPAU TACTICAL ENCRYPTED CALL
+        <div className="flex items-center gap-1.5 text-xs text-[#25D366] font-semibold bg-[#00A884]/15 px-3.5 py-1 rounded-full border border-[#00A884]/30">
+          <Wifi className="w-3.5 h-3.5" />
+          <span>Jalur P2P Online · Terenkripsi AES-256-GCM</span>
+        </div>
+
+        <p className="text-sm font-medium text-[#94A3B8] mt-5">
+          {isVideo ? 'Panggilan Video Masuk' : 'Panggilan Suara Masuk'}
         </p>
 
-        <p className="text-lg sm:text-xl font-normal text-[#94A3B8] mt-5">
-          {isVideo ? 'Panggilan Video Masuk...' : 'Panggilan Suara Masuk...'}
-        </p>
-
-        <h2 className="text-[34px] sm:text-4xl font-semibold text-white tracking-tight leading-tight mt-2.5 px-2 break-words max-w-full">
+        <h2 className="text-3xl font-bold text-white tracking-tight leading-tight mt-1.5 px-2 break-words max-w-full">
           {callerName}
         </h2>
 
-        {callerNrp && (
-          <p className="text-base sm:text-lg font-normal text-[#CBD5E1] tracking-wide mt-2">
-            NRP: {callerNrp}
-          </p>
-        )}
+        <p className="text-xs sm:text-sm text-[#CBD5E1] mt-1.5 tabular-nums">
+          {callerRank ? `${callerRank} · ` : ''}
+          {callerNrp ? `NRP: ${callerNrp}` : 'TNI AU'}
+        </p>
       </div>
 
-      {/* Center gold Swa Bhuwana Paksa circular emblem */}
-      <div className="flex-1 w-full flex items-center justify-center relative my-3 z-10">
-        <div className="relative flex items-center justify-center w-[min(86vw,340px)] max-h-[45dvh] aspect-square">
-          <div className="absolute inset-4 rounded-full bg-amber-400/10 blur-2xl animate-pulse pointer-events-none" />
-          <img
-            src="/logo-tniau.png"
-            alt="Lambang Swa Bhuwana Paksa TNI AU"
-            draggable={false}
-            className="w-full h-full object-contain rounded-full mix-blend-lighten relative z-10 animate-wau-emblem"
-          />
+      {/* Center Caller Avatar with Ringing Halo */}
+      <div className="flex-1 flex items-center justify-center relative my-4">
+        <div className="relative flex items-center justify-center">
+          <div className="absolute -inset-6 rounded-full bg-[#00A884]/20 animate-ping" />
+          <div className="absolute -inset-3 rounded-full border-2 border-[#00A884]/40 animate-pulse" />
+          {callerAvatar ? (
+            <img
+              src={callerAvatar}
+              alt={callerName}
+              className="w-36 h-36 sm:w-40 sm:h-40 rounded-full object-cover border-4 border-[#00A884] shadow-2xl relative z-10 bg-[#111B21]"
+            />
+          ) : (
+            <div className="w-36 h-36 sm:w-40 sm:h-40 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-5xl border-4 border-[#25D366]/50 shadow-2xl relative z-10">
+              {getInitial(callerName)}
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Bottom single OPEN button (gold lightning icon) — Tolak & Terima removed */}
-      <div className="flex flex-col items-center justify-center pb-5 sm:pb-8 z-10">
-        <button
-          type="button"
-          data-waau-open-call-btn="true"
-          onClick={onAccept}
-          aria-label="OPEN"
-          title="OPEN"
-          className="group relative flex items-center justify-center bg-transparent border-0 p-2 rounded-full cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/80 transition-transform duration-150 active:scale-90 animate-wau-open"
-        >
-          <OpenLightningIcon />
-        </button>
+      {/* Bottom Action Buttons: TOLAK & TERIMA */}
+      <div className="w-full max-w-xs flex items-center justify-between gap-8 pb-4 z-10">
+        {/* Tombol TOLAK */}
+        <div className="flex flex-col items-center gap-2.5">
+          <button
+            type="button"
+            data-waau-reject-call-btn="true"
+            onClick={handleRejectClick}
+            disabled={submitting !== null}
+            aria-label="Tolak"
+            title="Tolak Panggilan"
+            className="w-[72px] h-[72px] rounded-full bg-red-600 hover:bg-red-500 active:scale-90 text-white flex items-center justify-center shadow-2xl shadow-red-600/35 transition-all cursor-pointer disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+          >
+            <PhoneOff className="w-8 h-8" />
+          </button>
+          <span className="text-sm font-semibold text-red-400 tracking-wide">
+            {submitting === 'reject' ? 'Menolak...' : 'Tolak'}
+          </span>
+        </div>
+
+        {/* Tombol TERIMA */}
+        <div className="flex flex-col items-center gap-2.5">
+          <button
+            type="button"
+            data-waau-accept-call-btn="true"
+            onClick={handleAcceptClick}
+            disabled={submitting !== null}
+            aria-label="Terima"
+            title="Terima Panggilan"
+            className="w-[72px] h-[72px] rounded-full bg-[#16A34A] hover:bg-[#22C55E] active:scale-90 text-white flex items-center justify-center shadow-2xl shadow-emerald-500/35 transition-all cursor-pointer animate-bounce focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:opacity-60"
+          >
+            {isVideo ? <Video className="w-8 h-8" /> : <Phone className="w-8 h-8" />}
+          </button>
+          <span className="text-sm font-semibold text-[#25D366] tracking-wide">
+            {submitting === 'accept' ? 'Menyambung...' : 'Terima'}
+          </span>
+        </div>
       </div>
     </div>
   );

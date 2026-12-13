@@ -1,11 +1,33 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { UserProfile } from '../types';
-import { Shield, Moon, Sun, Lock, X, Copy, Check, Share2, Camera, Image as ImageIcon } from 'lucide-react';
+import {
+  Shield,
+  Moon,
+  Sun,
+  Lock,
+  X,
+  Copy,
+  Check,
+  Share2,
+  Camera,
+  Image as ImageIcon,
+  Pencil,
+  Eye,
+  Bell,
+} from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
+
+export interface PrivacySettings {
+  readReceipts: boolean;
+  showOnline: boolean;
+  soundEnabled: boolean;
+}
 
 interface SettingsModalProps {
   currentUser: UserProfile;
   darkMode: boolean;
+  privacySettings?: PrivacySettings;
+  onUpdatePrivacy?: (next: PrivacySettings) => void;
   onToggleDarkMode: () => void;
   onUpdateProfile: (updated: UserProfile) => void;
   onClose: () => void;
@@ -39,6 +61,8 @@ const TACTICAL_AVATARS = [
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   currentUser,
   darkMode,
+  privacySettings = { readReceipts: true, showOnline: true, soundEnabled: true },
+  onUpdatePrivacy,
   onToggleDarkMode,
   onUpdateProfile,
   onClose,
@@ -46,6 +70,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [copied, setCopied] = useState(false);
   const [showPhotoModal, setShowPhotoModal] = useState(false);
   const [photoStatus, setPhotoStatus] = useState<string>('');
+  const [editingBio, setEditingBio] = useState(false);
+  const [draftName, setDraftName] = useState(currentUser.name);
+  const [draftUnit, setDraftUnit] = useState(currentUser.unit);
+  const [draftStatusText, setDraftStatusText] = useState(currentUser.statusText || 'Siaga Operasional TNI AU');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const qrData = JSON.stringify({
@@ -101,7 +129,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           const ctx = canvas.getContext('2d');
           if (!ctx) return reject(new Error('Canvas context unavailable'));
 
-          // Center square crop
           const minSide = Math.min(img.width, img.height);
           const sx = (img.width - minSide) / 2;
           const sy = (img.height - minSide) / 2;
@@ -153,6 +180,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setTimeout(() => setPhotoStatus(''), 2500);
   };
 
+  const handleSaveBio = (e: React.FormEvent) => {
+    e.preventDefault();
+    onUpdateProfile({
+      ...currentUser,
+      name: draftName.trim() || currentUser.name,
+      unit: draftUnit.trim() || currentUser.unit,
+      statusText: draftStatusText.trim() || 'Siaga Operasional TNI AU',
+    });
+    setEditingBio(false);
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
       <div className={`w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] ${
@@ -162,7 +200,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className={`px-6 py-4 flex items-center justify-between border-b ${
           darkMode ? 'border-[#222D34] bg-[#202C33]' : 'border-gray-100 bg-gray-50'
         }`}>
-          <h2 className="text-lg font-bold text-[#00A884]">Setelan Profil & NRP</h2>
+          <h2 className="text-lg font-bold text-[#00A884]">Setelan Profil &amp; Privasi</h2>
           <button onClick={onClose} className="p-1.5 rounded-full hover:bg-gray-200 dark:hover:bg-gray-700">
             <X className="w-5 h-5" />
           </button>
@@ -200,8 +238,64 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <span className="text-[11px] font-semibold text-[#00A884] mb-1">{photoStatus}</span>
             )}
 
-            <h3 className="font-bold text-lg">{currentUser.name}</h3>
-            <p className="text-xs text-[#00A884] font-semibold mt-0.5">{currentUser.unit}</p>
+            {editingBio ? (
+              <form onSubmit={handleSaveBio} className="w-full space-y-2.5 text-left mt-1">
+                <input
+                  type="text"
+                  value={draftName}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  placeholder="Nama Lengkap"
+                  className="w-full px-3 py-2 rounded-xl bg-[#111B21] border border-[#374248] text-sm text-white focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={draftUnit}
+                  onChange={(e) => setDraftUnit(e.target.value)}
+                  placeholder="Satuan"
+                  className="w-full px-3 py-2 rounded-xl bg-[#111B21] border border-[#374248] text-xs text-white focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={draftStatusText}
+                  onChange={(e) => setDraftStatusText(e.target.value)}
+                  placeholder="Info / Bio"
+                  className="w-full px-3 py-2 rounded-xl bg-[#111B21] border border-[#374248] text-xs text-white focus:outline-none"
+                />
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingBio(false)}
+                    className="px-3 py-1.5 rounded-lg text-xs text-gray-300 hover:bg-white/10"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-4 py-1.5 rounded-lg text-xs font-bold bg-[#00A884] text-white"
+                  >
+                    Simpan Profil
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <>
+                <div className="flex items-center gap-2">
+                  <h3 className="font-bold text-lg">{currentUser.name}</h3>
+                  <button
+                    type="button"
+                    onClick={() => setEditingBio(true)}
+                    className="p-1 text-gray-400 hover:text-[#00A884]"
+                    title="Edit Nama & Bio"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <p className="text-xs text-[#00A884] font-semibold mt-0.5">{currentUser.unit}</p>
+                <p className="text-xs text-gray-400 mt-1 italic">
+                  {currentUser.statusText || 'Siaga Operasional TNI AU'}
+                </p>
+              </>
+            )}
 
             <div className="mt-4 bg-white p-3 rounded-2xl shadow-md">
               <QRCodeSVG value={qrData} size={140} />
@@ -209,7 +303,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="mt-4 flex items-center gap-2 bg-[#111B21] px-4 py-2 rounded-xl border border-[#374248]">
               <span className="text-xs text-gray-400">Nomor NRP:</span>
-              <span className="font-mono font-bold text-[#00A884] text-base tracking-wider">{currentUser.id}</span>
+              <span className="font-mono font-bold text-[#00A884] text-base tracking-wider tabular-nums">{currentUser.id}</span>
             </div>
 
             <div className="flex items-center gap-3 mt-4 w-full">
@@ -230,8 +324,60 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          {/* Menu Options */}
+          {/* WhatsApp Privacy & App Toggles */}
           <div className="space-y-2">
+            {onUpdatePrivacy && (
+              <>
+                <div
+                  onClick={() =>
+                    onUpdatePrivacy({ ...privacySettings, readReceipts: !privacySettings.readReceipts })
+                  }
+                  className={`flex items-center justify-between p-3.5 rounded-xl cursor-pointer transition-colors ${
+                    darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-100'
+                  }`}
+                >
+                  <div className="flex items-center gap-3.5 pr-3">
+                    <Eye className="w-5 h-5 text-[#00A884] flex-shrink-0" />
+                    <div>
+                      <h4 className="text-sm font-semibold">Laporan Dibaca (Centang Biru)</h4>
+                      <p className="text-xs text-gray-400">Kirim konfirmasi saat pesan sudah dibaca</p>
+                    </div>
+                  </div>
+                  <span
+                    className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors flex-shrink-0 ${
+                      privacySettings.readReceipts ? 'bg-[#00A884] justify-end' : 'bg-gray-500 justify-start'
+                    }`}
+                  >
+                    <span className="w-4 h-4 rounded-full bg-white shadow-md" />
+                  </span>
+                </div>
+
+                <div
+                  onClick={() =>
+                    onUpdatePrivacy({ ...privacySettings, soundEnabled: !privacySettings.soundEnabled })
+                  }
+                  className={`flex items-center justify-between p-3.5 rounded-xl cursor-pointer transition-colors ${
+                    darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-100'
+                  }`}
+                >
+                  <div className="flex items-center gap-3.5 pr-3">
+                    <Bell className="w-5 h-5 text-[#00A884] flex-shrink-0" />
+                    <div>
+                      <h4 className="text-sm font-semibold">Nada Notifikasi &amp; Dering</h4>
+                      <p className="text-xs text-gray-400">Putar suara peringatan pesan dan panggilan</p>
+                    </div>
+                  </div>
+                  <span
+                    className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors flex-shrink-0 ${
+                      privacySettings.soundEnabled ? 'bg-[#00A884] justify-end' : 'bg-gray-500 justify-start'
+                    }`}
+                  >
+                    <span className="w-4 h-4 rounded-full bg-white shadow-md" />
+                  </span>
+                </div>
+              </>
+            )}
+
             <div
               onClick={onToggleDarkMode}
               className={`flex items-center justify-between p-3.5 rounded-xl cursor-pointer transition-colors ${
@@ -263,7 +409,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className={`flex items-center gap-3.5 p-3.5 rounded-xl ${darkMode ? 'bg-[#202C33]' : 'bg-gray-50'}`}>
               <Shield className="w-5 h-5 text-[#00A884]" />
               <div>
-                <h4 className="text-sm font-semibold">Swa Bhuwana Paksa • TNI Angkatan Udara</h4>
+                <h4 className="text-sm font-semibold">Swa Bhuwana Paksa · TNI Angkatan Udara</h4>
                 <p className="text-xs text-gray-400">Komando Pertahanan Udara Nasional</p>
               </div>
             </div>
@@ -289,7 +435,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             <div className="p-5 space-y-5">
-              {/* Gallery / Native Picker */}
               <div className="space-y-2">
                 <button
                   type="button"
@@ -310,7 +455,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               </div>
 
-              {/* 6 Tactical TNI AU Avatars */}
               <div>
                 <p className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-3">
                   Pilih Avatar Taktis TNI AU (1 Klik)

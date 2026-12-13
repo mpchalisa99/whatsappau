@@ -5,6 +5,7 @@ import { Phone, Video, ArrowDownLeft, ArrowUpRight, PhoneMissed, Plus, Trash2 } 
 interface CallsTabProps {
   calls: CallRecord[];
   contacts?: UserProfile[];
+  externalSearchQuery?: string;
   darkMode: boolean;
   onStartCall: (peerId: string, name: string, type: 'voice' | 'video') => void;
   onOpenNewCall: () => void;
@@ -14,16 +15,21 @@ interface CallsTabProps {
 export const CallsTab: React.FC<CallsTabProps> = ({
   calls,
   contacts = [],
+  externalSearchQuery = '',
   darkMode,
   onStartCall,
   onOpenNewCall,
   onClearCalls,
 }) => {
   const [filter, setFilter] = useState<'all' | 'incoming' | 'outgoing' | 'missed'>('all');
+  const q = externalSearchQuery.trim().toLowerCase();
 
   const sortedCalls = [...calls]
     .sort((a, b) => b.timestamp - a.timestamp)
     .filter((call) => {
+      if (q && !call.name.toLowerCase().includes(q) && !call.peerId.toLowerCase().includes(q)) {
+        return false;
+      }
       const isMissed = call.direction === 'missed' || call.status === 'missed' || call.status === 'rejected';
       if (filter === 'missed') return isMissed;
       if (filter === 'incoming') return call.direction === 'incoming' && !isMissed;

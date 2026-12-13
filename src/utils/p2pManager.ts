@@ -77,9 +77,14 @@ export class P2PManager {
   private bgLockActive: boolean = false;
   private bgLockRelease: (() => void) | null = null;
 
+  private rejectedCallers: Map<string, number> = new Map();
+
   private onMessageCallback?: (nrp: string, message: Message) => void;
   private onMessageStatusCallback?: (nrp: string, msgId: string, status: 'sent' | 'delivered' | 'read') => void;
-  private onTypingStatusCallback?: (nrp: string, isTyping: boolean) => void;
+  private onMessageEditedCallback?: (nrp: string, msgId: string, newText: string) => void;
+  private onMessageDeletedCallback?: (nrp: string, msgId: string) => void;
+  private onMessageReactionCallback?: (nrp: string, msgId: string, emoji: string, userId: string, userName: string) => void;
+  private onTypingStatusCallback?: (nrp: string, isTyping: boolean, mode?: 'typing' | 'recording') => void;
   private onPeerPresenceCallback?: (nrp: string, isOnline: boolean) => void;
   private onContactDiscoveredCallback?: (profile: UserProfile) => void;
   private onConnectionStatusCallback?: (status: 'connected' | 'connecting' | 'disconnected') => void;
@@ -181,21 +186,46 @@ export class P2PManager {
         const holdRing = detail?.holdRing === true;
 
         console.log('native incoming call wake received:', { callerNrp, callerName, isVideo, holdRing });
+        if (callerNrp && this.isCallerRecentlyRejected(callerNrp)) {
+          console.log('Ignoring FCM wake from recently rejected caller:', callerNrp);
+          return;
+        }
         if (this.bgAudioCtx && this.bgAudioCtx.state === 'suspended') {
           this.bgAudioCtx.resume().catch(() => {});
         }
         this.ensureConnected();
 
+        if (callerNrp && !this.activeCall && !this.pendingAnswerStream) {
+          this.onFcmIncomingWakeCallback?.(callerNrp, callerName, isVideo);
+        }
+
         this.waitForPeerOpenAndNotifyReady(callerName, callerNrp, callType, holdRing, () => {
-          if (callerNrp && !this.activeCall && !this.pendingAnswerStream) {
-            this.onFcmIncomingWakeCallback?.(callerNrp, callerName, isVideo);
-          }
+          // Bridge onCallSystemReady notified once PeerJS is open
         });
       };
 
       window.addEventListener('native-fcm-incoming-call', handleNativeIncomingCall);
       window.addEventListener('native-incoming-call', handleNativeIncomingCall);
     }
+  }
+
+  public markCallerRejected(callerNrp: string) {
+    const clean = normalizeNrp(callerNrp);
+    if (clean) {
+      this.rejectedCallers.set(clean, Date.now());
+    }
+  }
+
+  public isCallerRecentlyRejected(callerNrp: string): boolean {
+    const clean = normalizeNrp(callerNrp);
+    if (!clean) return false;
+    const ts = this.rejectedCallers.get(clean);
+    if (!ts) return false;
+    if (Date.now() - ts > 12000) {
+      this.rejectedCallers.delete(clean);
+      return false;
+    }
+    return true;
   }
 
   public waitForPeerOpenAndNotifyReady(
@@ -245,6 +275,32 @@ export class P2PManager {
         triggerReady();
       }
     }, 100);
+  }
+
+  public ensureCallReadyGate(minDisplayMs: number = 750, maxWaitMs: number = 3200): Promise<boolean> {
+    const start = Date.now();
+    const peer = this.peerRef.current;
+    if (peer && peer.disconnected) {
+      try {
+        peer.reconnect();
+      } catch (e) {}
+    } else if (!peer || peer.destroyed) {
+      this.ensureConnected();
+    }
+
+    return new Promise((resolve) => {
+      const check = () => {
+        const elapsed = Date.now() - start;
+        const curPeer = this.peerRef.current;
+        const isPeerOnline = Boolean(curPeer && curPeer.open && !curPeer.disconnected);
+        if ((isPeerOnline && elapsed >= minDisplayMs) || elapsed >= maxWaitMs) {
+          resolve(isPeerOnline);
+          return;
+        }
+        setTimeout(check, 100);
+      };
+      setTimeout(check, Math.min(120, minDisplayMs));
+    });
   }
 
   /**
@@ -576,7 +632,10 @@ export class P2PManager {
     callbacks: {
       onMessage: (nrp: string, message: Message) => void;
       onMessageStatus?: (nrp: string, msgId: string, status: 'sent' | 'delivered' | 'read') => void;
-      onTypingStatus?: (nrp: string, isTyping: boolean) => void;
+      onMessageEdited?: (nrp: string, msgId: string, newText: string) => void;
+      onMessageDeleted?: (nrp: string, msgId: string) => void;
+      onMessageReaction?: (nrp: string, msgId: string, emoji: string, userId: string, userName: string) => void;
+      onTypingStatus?: (nrp: string, isTyping: boolean, mode?: 'typing' | 'recording') => void;
       onPeerPresence?: (nrp: string, isOnline: boolean) => void;
       onContactDiscovered: (profile: UserProfile) => void;
       onConnectionStatus: (status: 'connected' | 'connecting' | 'disconnected') => void;
@@ -591,6 +650,9 @@ export class P2PManager {
     this.myProfile = profile;
     this.onMessageCallback = callbacks.onMessage;
     this.onMessageStatusCallback = callbacks.onMessageStatus;
+    this.onMessageEditedCallback = callbacks.onMessageEdited;
+    this.onMessageDeletedCallback = callbacks.onMessageDeleted;
+    this.onMessageReactionCallback = callbacks.onMessageReaction;
     this.onTypingStatusCallback = callbacks.onTypingStatus;
     this.onPeerPresenceCallback = callbacks.onPeerPresence;
     this.onContactDiscoveredCallback = callbacks.onContactDiscovered;
@@ -750,48 +812,56 @@ export class P2PManager {
       const callerName = incomingCall.metadata?.callerName || `Prajurit (${callerNrp})`;
       const callType = isVideo ? 'video' : 'audio';
 
+      if (this.isCallerRecentlyRejected(callerNrp)) {
+        try {
+          incomingCall.close();
+        } catch (e) {}
+        void this.sendCallSignal(callerNrp, 'HANGUP');
+        return;
+      }
+
+      // Replace any previous stale unanswered call cleanly without triggering HANGUP
+      if (this.activeCall && this.activeCall !== incomingCall) {
+        const prev = this.activeCall;
+        this.activeCall = null;
+        try {
+          prev.removeAllListeners?.();
+          prev.close();
+        } catch (e) {}
+      }
+
+      this.activeCall = incomingCall;
+      this.activeCallPeerNrp = callerNrp;
+      this.remoteStream = null;
+      this.isCallConnected = false;
+      this.isMediaActuallyConnected = false;
+      this.hasPeerSignaledCall = true;
+      this.isEndingCall = false;
+      this.iceRestartTried = false;
+      this.clearPendingHangupSignals(callerNrp);
+
+      this.bindMediaCallEvents(incomingCall, callerNrp);
+
+      if (this.pendingAnswerStream) {
+        const streamToAnswer = this.pendingAnswerStream;
+        this.pendingAnswerStream = null;
+        this.callAnsweredAt = Date.now();
+        soundManager.stopAllRingtones();
+        try {
+          (window as any).AndroidBridge?.stopRingtone?.();
+        } catch (e) {}
+        incomingCall.answer(streamToAnswer);
+        this.attachMediaConnectionMonitor(incomingCall, callerNrp);
+        void this.sendCallSignal(callerNrp, 'ANSWERED');
+        return;
+      }
+
+      if (this.onIncomingCallCallback) {
+        this.onIncomingCallCallback(incomingCall, callerNrp, isVideo);
+      }
+
       this.waitForPeerOpenAndNotifyReady(callerName, callerNrp, callType, false, () => {
-        if (this.peerRef.current !== peer) return;
-
-        // Replace any previous stale unanswered call cleanly without triggering HANGUP
-        if (this.activeCall && this.activeCall !== incomingCall) {
-          const prev = this.activeCall;
-          this.activeCall = null;
-          try {
-            prev.removeAllListeners?.();
-            prev.close();
-          } catch (e) {}
-        }
-
-        this.activeCall = incomingCall;
-        this.activeCallPeerNrp = callerNrp;
-        this.remoteStream = null;
-        this.isCallConnected = false;
-        this.isMediaActuallyConnected = false;
-        this.hasPeerSignaledCall = true;
-        this.isEndingCall = false;
-        this.iceRestartTried = false;
-        this.clearPendingHangupSignals(callerNrp);
-
-        this.bindMediaCallEvents(incomingCall, callerNrp);
-
-        if (this.pendingAnswerStream) {
-          const streamToAnswer = this.pendingAnswerStream;
-          this.pendingAnswerStream = null;
-          this.callAnsweredAt = Date.now();
-          soundManager.stopAllRingtones();
-          try {
-            (window as any).AndroidBridge?.stopRingtone?.();
-          } catch (e) {}
-          incomingCall.answer(streamToAnswer);
-          this.attachMediaConnectionMonitor(incomingCall, callerNrp);
-          void this.sendCallSignal(callerNrp, 'ANSWERED');
-          return;
-        }
-
-        if (this.onIncomingCallCallback) {
-          this.onIncomingCallCallback(incomingCall, callerNrp, isVideo);
-        }
+        // AndroidBridge.onCallSystemReady triggered when PeerJS socket is open
       });
     });
 
@@ -1221,7 +1291,44 @@ export class P2PManager {
       if (data && data.type === 'WAU_TYPING') {
         if (peerNrp) {
           this.onPeerPresenceCallback?.(peerNrp, true);
-          this.onTypingStatusCallback?.(peerNrp, Boolean(data.isTyping));
+          this.onTypingStatusCallback?.(
+            peerNrp,
+            Boolean(data.isTyping),
+            data.mode === 'recording' ? 'recording' : 'typing'
+          );
+        }
+        return;
+      }
+
+      if (data && data.type === 'WAU_EDIT') {
+        if (peerNrp && data.msgId && data.data && data.iv) {
+          try {
+            const aesKey = await derivePairAesKey(this.myNrp, peerNrp);
+            const newText = await decryptMessage(aesKey, data.data, data.iv);
+            this.onMessageEditedCallback?.(peerNrp, data.msgId, newText);
+          } catch (err) {
+            console.warn('Failed decrypting WAU_EDIT:', err);
+          }
+        }
+        return;
+      }
+
+      if (data && data.type === 'WAU_DELETE') {
+        if (peerNrp && data.msgId) {
+          this.onMessageDeletedCallback?.(peerNrp, data.msgId);
+        }
+        return;
+      }
+
+      if (data && data.type === 'WAU_REACTION') {
+        if (peerNrp && data.msgId && data.emoji) {
+          this.onMessageReactionCallback?.(
+            peerNrp,
+            data.msgId,
+            data.emoji,
+            peerNrp,
+            data.userName || `Prajurit (${peerNrp})`
+          );
         }
         return;
       }
@@ -1265,7 +1372,7 @@ export class P2PManager {
 
         if (peerNrp) {
           this.onPeerPresenceCallback?.(peerNrp, true);
-          this.onTypingStatusCallback?.(peerNrp, false);
+          this.onTypingStatusCallback?.(peerNrp, false, 'typing');
         }
 
         // Always confirm delivery back to sender (even on retries when prior ACK dropped)
@@ -1290,6 +1397,8 @@ export class P2PManager {
           type: data.msgType || 'text',
           status: 'delivered',
           replyTo: data.replyTo,
+          isForwarded: Boolean(data.isForwarded),
+          expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : undefined,
           mediaUrl: data.mediaUrl,
           fileName: data.fileName,
           fileSize: data.fileSize,
@@ -1548,7 +1657,7 @@ export class P2PManager {
     return this.isDataConnHealthy(this.connections.get(cleanNrp));
   }
 
-  public sendTypingStatus(peerNrp: string, isTyping: boolean) {
+  public sendTypingStatus(peerNrp: string, isTyping: boolean, mode: 'typing' | 'recording' = 'typing') {
     const cleanNrp = normalizeNrp(peerNrp);
     if (!cleanNrp || !this.myNrp) return;
     const conn = this.connections.get(cleanNrp);
@@ -1558,8 +1667,72 @@ export class P2PManager {
           type: 'WAU_TYPING',
           fromNrp: this.myNrp,
           isTyping,
+          mode,
           timestamp: Date.now(),
         });
+      } catch (e) {}
+    }
+  }
+
+  public async sendEditMessage(peerNrp: string, msgId: string, newText: string) {
+    const cleanNrp = normalizeNrp(peerNrp);
+    if (!cleanNrp || !this.myNrp || !msgId) return;
+    const aesKey = await derivePairAesKey(this.myNrp, cleanNrp);
+    const encrypted = await encryptMessage(aesKey, newText);
+    const packet = {
+      type: 'WAU_EDIT',
+      fromNrp: this.myNrp,
+      msgId,
+      iv: encrypted.iv,
+      data: encrypted.ciphertext,
+      timestamp: Date.now(),
+    };
+    const conn = this.connections.get(cleanNrp);
+    if (this.isDataConnHealthy(conn)) {
+      try {
+        conn.send(packet);
+        return;
+      } catch (e) {}
+    }
+    this.outboxQueue.push({ peerNrp: cleanNrp, packet, createdAt: Date.now(), attempts: 0 });
+    this.ensureOutboxRetryLoop();
+  }
+
+  public sendDeleteMessage(peerNrp: string, msgId: string) {
+    const cleanNrp = normalizeNrp(peerNrp);
+    if (!cleanNrp || !this.myNrp || !msgId) return;
+    const packet = {
+      type: 'WAU_DELETE',
+      fromNrp: this.myNrp,
+      msgId,
+      timestamp: Date.now(),
+    };
+    const conn = this.connections.get(cleanNrp);
+    if (this.isDataConnHealthy(conn)) {
+      try {
+        conn.send(packet);
+        return;
+      } catch (e) {}
+    }
+    this.outboxQueue.push({ peerNrp: cleanNrp, packet, createdAt: Date.now(), attempts: 0 });
+    this.ensureOutboxRetryLoop();
+  }
+
+  public sendReaction(peerNrp: string, msgId: string, emoji: string) {
+    const cleanNrp = normalizeNrp(peerNrp);
+    if (!cleanNrp || !this.myNrp || !msgId) return;
+    const packet = {
+      type: 'WAU_REACTION',
+      fromNrp: this.myNrp,
+      userName: this.myProfile?.name || this.myNrp,
+      msgId,
+      emoji,
+      timestamp: Date.now(),
+    };
+    const conn = this.connections.get(cleanNrp);
+    if (this.isDataConnHealthy(conn)) {
+      try {
+        conn.send(packet);
       } catch (e) {}
     }
   }
@@ -1627,6 +1800,8 @@ export class P2PManager {
       msgType,
       timestamp,
       replyTo: extra.replyTo || undefined,
+      isForwarded: Boolean(extra.isForwarded),
+      expiresAt: typeof extra.expiresAt === 'number' ? extra.expiresAt : undefined,
       mediaUrl: extra.mediaUrl,
       fileName: extra.fileName,
       fileSize: extra.fileSize,
@@ -1680,6 +1855,8 @@ export class P2PManager {
       type: msgType as any,
       status: 'sent',
       replyTo: extra.replyTo || undefined,
+      isForwarded: Boolean(extra.isForwarded),
+      expiresAt: typeof extra.expiresAt === 'number' ? extra.expiresAt : undefined,
       mediaUrl: extra.mediaUrl,
       fileName: extra.fileName,
       fileSize: extra.fileSize,

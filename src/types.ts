@@ -40,6 +40,10 @@ export interface Message {
   };
   reactions?: MessageReaction[];
   isStarred?: boolean;
+  isEdited?: boolean;
+  isDeleted?: boolean;
+  isForwarded?: boolean;
+  expiresAt?: number;
 }
 
 export type CallAction = 'RINGING' | 'ANSWERED' | 'HANGUP';
@@ -59,6 +63,9 @@ export interface Chat {
   unreadCount: number;
   isPinned?: boolean;
   isFavorite?: boolean;
+  isArchived?: boolean;
+  isMuted?: boolean;
+  disappearingSeconds?: number; // 0 = off, 86400 = 24h, 604800 = 7d
   isOnline?: boolean;
   participants?: UserProfile[];
   draft?: string;

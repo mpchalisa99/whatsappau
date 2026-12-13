@@ -6,10 +6,11 @@ import { Tabs, TabType } from './components/Tabs';
 import { ChatListTab } from './components/ChatListTab';
 import { CallsTab } from './components/CallsTab';
 import { ContactsTab } from './components/ContactsTab';
+import { StatusTab } from './components/StatusTab';
 import { ChatRoom } from './components/ChatRoom';
 import { CallScreen } from './components/CallScreen';
 import { IncomingCallModal } from './components/IncomingCallModal';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsModal, PrivacySettings } from './components/SettingsModal';
 import { NewChatModal } from './components/NewChatModal';
 import { StarredMessagesModal } from './components/StarredMessagesModal';
 import { LinkedDevicesModal } from './components/LinkedDevicesModal';
@@ -18,6 +19,7 @@ import {
   Chat,
   Message,
   CallRecord,
+  StatusStory,
 } from './types';
 import { p2pManager, normalizeNrp } from './utils/p2pManager';
 import { soundManager } from './utils/audio';
@@ -40,6 +42,15 @@ function formatDurationMMSS(sec: number): string {
   return `${m}:${s}`;
 }
 
+function buildPreviewLabel(msg: Pick<Message, 'type' | 'text' | 'fileName' | 'isDeleted'>): string {
+  if (msg.isDeleted) return 'Pesan ini telah dihapus';
+  if (msg.type === 'text') return msg.text;
+  if (msg.type === 'image') return 'Foto';
+  if (msg.type === 'voice') return 'Pesan suara';
+  if (msg.type === 'document') return msg.fileName || 'Dokumen';
+  return msg.text;
+}
+
 const STATUS_PRIORITY: Record<'sent' | 'delivered' | 'read', number> = {
   sent: 1,
   delivered: 2,
@@ -55,10 +66,19 @@ export default function App() {
   const [darkMode, setDarkMode] = useState(true);
   const [activeTab, setActiveTab] = useState<TabType>('chats');
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
   const [connectionStatus, setConnectionStatus] = useState<'connected' | 'connecting' | 'disconnected'>('disconnected');
 
+  const [privacySettings, setPrivacySettings] = useState<PrivacySettings>(() =>
+    loadStoredJson<PrivacySettings>('wau_privacy_settings', null, {
+      readReceipts: true,
+      showOnline: true,
+      soundEnabled: true,
+    })
+  );
+
   // Real-time peer typing & presence maps
-  const [typingPeers, setTypingPeers] = useState<Record<string, boolean>>({});
+  const [typingPeers, setTypingPeers] = useState<Record<string, 'typing' | 'recording' | false>>({});
   const [onlinePeers, setOnlinePeers] = useState<Record<string, boolean>>({});
   const typingExpireTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
@@ -79,12 +99,17 @@ export default function App() {
     loadStoredJson<CallRecord[]>('wau_call_logs', 'whatsappau_calls', [])
   );
 
+  const [statuses, setStatuses] = useState<StatusStory[]>(() =>
+    loadStoredJson<StatusStory[]>('wau_statuses', null, [])
+  );
+
   // Modal states
   const [showSettings, setShowSettings] = useState(false);
   const [showNewChat, setShowNewChat] = useState(false);
   const [newChatInitialMode, setNewChatInitialMode] = useState<'menu' | 'add' | 'scan' | 'group'>('menu');
   const [showStarred, setShowStarred] = useState(false);
   const [showLinkedDevices, setShowLinkedDevices] = useState(false);
+  const [showStatusModal, setShowStatusModal] = useState(false);
 
   // Real Call states
   const [incomingCall, setIncomingCall] = useState<{
@@ -93,6 +118,7 @@ export default function App() {
     callerRank: string;
     callerAvatar: string;
     isVideo: boolean;
+    isSystemReady: boolean;
   } | null>(null);
 
   const [activeCall, setActiveCall] = useState<{
@@ -109,16 +135,23 @@ export default function App() {
 
   // Refs to keep P2P callbacks fresh without re-initializing PeerJS
   const contactsRef = useRef(contacts);
+  const chatsRef = useRef(chats);
   const activeChatIdRef = useRef(activeChatId);
   const currentUserRef = useRef(currentUser);
   const incomingCallRef = useRef(incomingCall);
   const activeCallRef = useRef(activeCall);
   const messagesMapRef = useRef(messagesMap);
+  const privacySettingsRef = useRef(privacySettings);
   const callConnectedAtRef = useRef<number | null>(null);
+  const readyGateTokenRef = useRef<number>(0);
 
   useEffect(() => {
     contactsRef.current = contacts;
   }, [contacts]);
+
+  useEffect(() => {
+    chatsRef.current = chats;
+  }, [chats]);
 
   useEffect(() => {
     activeChatIdRef.current = activeChatId;
@@ -139,6 +172,11 @@ export default function App() {
   useEffect(() => {
     messagesMapRef.current = messagesMap;
   }, [messagesMap]);
+
+  useEffect(() => {
+    privacySettingsRef.current = privacySettings;
+    localStorage.setItem('wau_privacy_settings', JSON.stringify(privacySettings));
+  }, [privacySettings]);
 
   // Persistence
   useEffect(() => {
@@ -164,6 +202,35 @@ export default function App() {
     localStorage.setItem('whatsappau_calls', JSON.stringify(calls));
   }, [calls]);
 
+  useEffect(() => {
+    localStorage.setItem('wau_statuses', JSON.stringify(statuses));
+  }, [statuses]);
+
+  // Auto-purge expired disappearing messages & >24h statuses
+  useEffect(() => {
+    const pruneExpired = () => {
+      const now = Date.now();
+      setMessagesMap((prev) => {
+        let changed = false;
+        const next: Record<string, Message[]> = {};
+        for (const [chatId, list] of Object.entries(prev)) {
+          const filtered = list.filter((m) => !m.expiresAt || m.expiresAt > now);
+          if (filtered.length !== list.length) changed = true;
+          next[chatId] = filtered;
+        }
+        return changed ? next : prev;
+      });
+      setStatuses((prev) => {
+        const filtered = prev.filter((s) => now - s.timestamp < 24 * 60 * 60 * 1000);
+        return filtered.length !== prev.length ? filtered : prev;
+      });
+    };
+
+    pruneExpired();
+    const timer = setInterval(pruneExpired, 30000);
+    return () => clearInterval(timer);
+  }, []);
+
   // Mark unread incoming messages as read & send WAU_READ receipt
   const markChatAsRead = (chatId: string) => {
     const userId = currentUserRef.current?.id;
@@ -183,7 +250,7 @@ export default function App() {
           unreadIncomingIds.includes(m.id) ? { ...m, status: 'read' } : m
         ),
       }));
-      if (!chatId.startsWith('group-')) {
+      if (!chatId.startsWith('group-') && privacySettingsRef.current.readReceipts) {
         p2pManager.sendReadReceipt(chatId, unreadIncomingIds);
       }
     }
@@ -200,7 +267,65 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, []);
 
-  // Initialize PeerJS ONLY when currentUser.id changes (prevents disconnect/unavailable-id on avatar/profile edits)
+  // Helper for 2-stage incoming call transition:
+  // Stage 1: Swa Bhuwana Paksa logo on front until system/P2P is online
+  // Stage 2: Hide Swa Bhuwana Paksa logo -> show Tolak & Terima buttons + start ringtone
+  const beginIncomingCallFlow = (
+    callerNrp: string,
+    callerName: string,
+    callerRank: string,
+    callerAvatar: string,
+    isVideo: boolean
+  ) => {
+    const cleanCaller = normalizeNrp(callerNrp);
+    if (p2pManager.isCallerRecentlyRejected(cleanCaller)) {
+      return;
+    }
+
+    const token = ++readyGateTokenRef.current;
+
+    setIncomingCall((prev) => {
+      if (prev && normalizeNrp(prev.callerNrp) === cleanCaller) {
+        return {
+          ...prev,
+          callerName: callerName || prev.callerName,
+          callerRank: callerRank || prev.callerRank,
+          callerAvatar: callerAvatar || prev.callerAvatar,
+          isVideo,
+        };
+      }
+      return {
+        callerNrp,
+        callerName,
+        callerRank,
+        callerAvatar,
+        isVideo,
+        isSystemReady: false,
+      };
+    });
+
+    void p2pManager.ensureCallReadyGate(750, 3200).then(() => {
+      if (readyGateTokenRef.current !== token) return;
+      const cur = incomingCallRef.current;
+      if (!cur || normalizeNrp(cur.callerNrp) !== cleanCaller) return;
+      if (p2pManager.isCallerRecentlyRejected(cleanCaller)) {
+        setIncomingCall(null);
+        return;
+      }
+
+      setIncomingCall((latest) =>
+        latest && normalizeNrp(latest.callerNrp) === cleanCaller
+          ? { ...latest, isSystemReady: true }
+          : latest
+      );
+
+      if (privacySettingsRef.current.soundEnabled) {
+        soundManager.startIncomingRingtone();
+      }
+    });
+  };
+
+  // Initialize PeerJS ONLY when currentUser.id changes
   const currentUserId = currentUser?.id;
   useEffect(() => {
     if (!currentUserId || !currentUserRef.current) return;
@@ -227,20 +352,11 @@ export default function App() {
           };
         });
 
-        if (isViewing && storedMessage.id) {
+        if (isViewing && storedMessage.id && privacySettingsRef.current.readReceipts) {
           p2pManager.sendReadReceipt(peerNrp, [storedMessage.id]);
         }
 
-        const previewText =
-          message.type === 'text'
-            ? message.text
-            : message.type === 'image'
-            ? 'Foto'
-            : message.type === 'voice'
-            ? 'Pesan suara'
-            : message.type === 'document'
-            ? message.fileName || 'Dokumen'
-            : message.text;
+        const previewText = buildPreviewLabel(message);
 
         setChats((prev) => {
           const exists = prev.find((c) => c.id === peerNrp);
@@ -307,12 +423,67 @@ export default function App() {
           })
         );
       },
-      onTypingStatus: (peerNrp, isTyping) => {
+      onMessageEdited: (peerNrp, msgId, newText) => {
+        setMessagesMap((prev) => {
+          const list = prev[peerNrp];
+          if (!list) return prev;
+          const updatedList = list.map((m) =>
+            m.id === msgId ? { ...m, text: newText, isEdited: true } : m
+          );
+          const last = updatedList[updatedList.length - 1];
+          if (last && last.id === msgId) {
+            setChats((prevChats) =>
+              prevChats.map((c) => (c.id === peerNrp ? { ...c, lastMessage: newText } : c))
+            );
+          }
+          return { ...prev, [peerNrp]: updatedList };
+        });
+      },
+      onMessageDeleted: (peerNrp, msgId) => {
+        setMessagesMap((prev) => {
+          const list = prev[peerNrp];
+          if (!list) return prev;
+          const updatedList = list.map((m) =>
+            m.id === msgId
+              ? { ...m, isDeleted: true, text: 'Pesan ini telah dihapus', mediaUrl: undefined }
+              : m
+          );
+          const last = updatedList[updatedList.length - 1];
+          if (last && last.id === msgId) {
+            setChats((prevChats) =>
+              prevChats.map((c) =>
+                c.id === peerNrp ? { ...c, lastMessage: 'Pesan ini telah dihapus' } : c
+              )
+            );
+          }
+          return { ...prev, [peerNrp]: updatedList };
+        });
+      },
+      onMessageReaction: (peerNrp, msgId, emoji, userId, userName) => {
+        setMessagesMap((prev) => {
+          const list = prev[peerNrp];
+          if (!list) return prev;
+          return {
+            ...prev,
+            [peerNrp]: list.map((m) => {
+              if (m.id !== msgId) return m;
+              const existing = m.reactions || [];
+              const alreadySame = existing.some((r) => r.userId === userId && r.emoji === emoji);
+              const filtered = existing.filter((r) => r.userId !== userId);
+              const nextReactions = alreadySame
+                ? filtered
+                : [...filtered, { emoji, userId, userName }];
+              return { ...m, reactions: nextReactions };
+            }),
+          };
+        });
+      },
+      onTypingStatus: (peerNrp, isTyping, mode = 'typing') => {
         if (typingExpireTimersRef.current[peerNrp]) {
           clearTimeout(typingExpireTimersRef.current[peerNrp]);
           delete typingExpireTimersRef.current[peerNrp];
         }
-        setTypingPeers((prev) => ({ ...prev, [peerNrp]: isTyping }));
+        setTypingPeers((prev) => ({ ...prev, [peerNrp]: isTyping ? mode : false }));
         if (isTyping) {
           typingExpireTimersRef.current[peerNrp] = setTimeout(() => {
             setTypingPeers((prev) => ({ ...prev, [peerNrp]: false }));
@@ -390,15 +561,7 @@ export default function App() {
         }
 
         p2pManager.sendCallSignal(callerNrp, 'RINGING');
-        soundManager.startIncomingRingtone();
-
-        setIncomingCall({
-          callerNrp,
-          callerName: contact.name,
-          callerRank: contact.rank,
-          callerAvatar: contact.avatar,
-          isVideo,
-        });
+        beginIncomingCallFlow(callerNrp, contact.name, contact.rank, contact.avatar, isVideo);
       },
       onFcmIncomingWake: (callerNrp, callerName, isVideo) => {
         const avatarCache = loadStoredJson<Record<string, string>>('wau_contacts_avatars', null, {});
@@ -411,16 +574,7 @@ export default function App() {
           (window as any).AndroidBridge?.onIncomingCall?.(resolvedName, callerNrp);
         } catch (err) {}
 
-        soundManager.startIncomingRingtone();
-        setIncomingCall((prev) =>
-          prev || {
-            callerNrp,
-            callerName: resolvedName,
-            callerRank: resolvedRank,
-            callerAvatar: resolvedAvatar,
-            isVideo,
-          }
-        );
+        beginIncomingCallFlow(callerNrp, resolvedName, resolvedRank, resolvedAvatar, isVideo);
       },
       onCallSignal: (peerNrp, action) => {
         const cleanPeer = normalizeNrp(peerNrp);
@@ -440,8 +594,10 @@ export default function App() {
             return prev;
           });
         } else if (action === 'HANGUP') {
+          readyGateTokenRef.current++;
           soundManager.stopAllRingtones();
           try {
+            (window as any).AndroidBridge?.stopRingtone?.();
             (window as any).AndroidBridge?.dismissCallNotification?.();
           } catch (e) {}
           p2pManager.cleanupCallTracks();
@@ -563,44 +719,71 @@ export default function App() {
     }
   };
 
+  const dispatchMessageToChat = async (
+    targetChatId: string,
+    text: string,
+    type: any = 'text',
+    extra: any = {}
+  ) => {
+    if (!currentUser) return;
+    const targetChat = chatsRef.current.find((c) => c.id === targetChatId);
+    const disappearingSec = targetChat?.disappearingSeconds || 0;
+    const expiresAt = disappearingSec > 0 ? Date.now() + disappearingSec * 1000 : extra.expiresAt;
+
+    const sentMsg = await p2pManager.sendMessage(
+      targetChatId,
+      text,
+      type,
+      { ...extra, expiresAt },
+      currentUser
+    );
+
+    setMessagesMap((prev) => ({
+      ...prev,
+      [targetChatId]: [...(prev[targetChatId] || []), sentMsg],
+    }));
+
+    const previewText = buildPreviewLabel(sentMsg);
+
+    setChats((prev) =>
+      prev.map((c) =>
+        c.id === targetChatId
+          ? {
+              ...c,
+              lastMessage: previewText,
+              lastMessageTime: sentMsg.timestamp,
+              lastSenderId: 'ME',
+              lastMessageStatus: sentMsg.status,
+              lastMessageType: type,
+            }
+          : c
+      )
+    );
+  };
+
   const handleSendMessage = async (text: string, type: any = 'text', extra: any = {}) => {
-    if (!activeChatId || !currentUser) return;
-
+    if (!activeChatId) return;
     try {
-      const sentMsg = await p2pManager.sendMessage(activeChatId, text, type, extra, currentUser);
-      setMessagesMap((prev) => ({
-        ...prev,
-        [activeChatId]: [...(prev[activeChatId] || []), sentMsg],
-      }));
-
-      const previewText =
-        type === 'text'
-          ? text
-          : type === 'image'
-          ? 'Foto'
-          : type === 'voice'
-          ? 'Pesan suara'
-          : type === 'document'
-          ? extra.fileName || 'Dokumen'
-          : text;
-
-      setChats((prev) =>
-        prev.map((c) =>
-          c.id === activeChatId
-            ? {
-                ...c,
-                lastMessage: previewText,
-                lastMessageTime: sentMsg.timestamp,
-                lastSenderId: 'ME',
-                lastMessageStatus: sentMsg.status,
-                lastMessageType: type,
-              }
-            : c
-        )
-      );
+      await dispatchMessageToChat(activeChatId, text, type, extra);
     } catch (e) {
       console.error('Failed to send real P2P message:', e);
-      alert('Gagal mengirim pesan P2P. Pastikan rekan aktif di jaringan.');
+    }
+  };
+
+  const handleForwardMessage = async (msg: Message, targetChatId: string) => {
+    try {
+      await dispatchMessageToChat(targetChatId, msg.text, msg.type, {
+        isForwarded: true,
+        mediaUrl: msg.mediaUrl,
+        fileName: msg.fileName,
+        fileSize: msg.fileSize,
+        mimeType: msg.mimeType,
+        duration: msg.duration,
+        location: msg.location,
+      });
+      setActiveChatId(targetChatId);
+    } catch (e) {
+      console.error('Failed to forward message:', e);
     }
   };
 
@@ -655,7 +838,9 @@ export default function App() {
       callConnectedAtRef.current = null;
       const contact = contacts.find((c) => c.id === peerNrp);
       p2pManager.startCall(peerNrp, stream, type);
-      soundManager.startOutgoingTone();
+      if (privacySettingsRef.current.soundEnabled) {
+        soundManager.startOutgoingTone();
+      }
 
       setActiveCall({
         peerNrp,
@@ -670,13 +855,15 @@ export default function App() {
       });
     } catch (e) {
       console.error('Failed to access media devices for call:', e);
-      alert('Gagal mengakses mikrofon/kamera untuk panggilan.');
     }
   };
 
-  // Real Answer Incoming Call
+  // Real Answer Incoming Call (works from both IncomingCallModal Terima button & AndroidBridge)
   const handleAcceptIncomingCall = async () => {
-    if (!incomingCall) return;
+    const currentIncoming = incomingCallRef.current;
+    if (!currentIncoming) return;
+
+    readyGateTokenRef.current++;
     soundManager.stopAllRingtones();
     try {
       (window as any).AndroidBridge?.stopRingtone?.();
@@ -686,26 +873,26 @@ export default function App() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
-        video: incomingCall.isVideo,
+        video: currentIncoming.isVideo,
       });
 
       callConnectedAtRef.current = null;
       p2pManager.answerIncomingCall(stream);
-      void p2pManager.sendCallSignal(incomingCall.callerNrp, 'ANSWERED');
+      void p2pManager.sendCallSignal(currentIncoming.callerNrp, 'ANSWERED');
       try {
         (window as any).AndroidBridge?.onCallConnectionReady?.(
-          incomingCall.callerName,
-          incomingCall.callerNrp,
-          incomingCall.isVideo ? 'video' : 'audio'
+          currentIncoming.callerName,
+          currentIncoming.callerNrp,
+          currentIncoming.isVideo ? 'video' : 'audio'
         );
       } catch (e) {}
 
       setActiveCall({
-        peerNrp: incomingCall.callerNrp,
-        peerName: incomingCall.callerName,
-        rank: incomingCall.callerRank,
-        avatar: incomingCall.callerAvatar,
-        type: incomingCall.isVideo ? 'video' : 'voice',
+        peerNrp: currentIncoming.callerNrp,
+        peerName: currentIncoming.callerName,
+        rank: currentIncoming.callerRank,
+        avatar: currentIncoming.callerAvatar,
+        type: currentIncoming.isVideo ? 'video' : 'voice',
         direction: 'incoming',
         callStatus: 'connecting',
         localStream: stream,
@@ -715,47 +902,50 @@ export default function App() {
       setIncomingCall(null);
     } catch (err) {
       console.error('Failed to get media for answering call:', err);
-      alert('Gagal mengakses mikrofon/kamera untuk menjawab panggilan.');
       handleRejectIncomingCall();
     }
   };
 
-  // Real Reject Incoming Call
+  // Real Reject Incoming Call (marks caller rejected so PeerJS retries don't re-open modal)
   const handleRejectIncomingCall = () => {
-    if (incomingCall) {
-      soundManager.stopAllRingtones();
-      try {
-        (window as any).AndroidBridge?.stopRingtone?.();
-        (window as any).AndroidBridge?.dismissCallNotification?.();
-      } catch (e) {}
-      p2pManager.sendCallSignal(incomingCall.callerNrp, 'HANGUP');
-      p2pManager.cleanupCallTracks();
+    const currentIncoming = incomingCallRef.current;
+    if (!currentIncoming) return;
 
-      const record: CallRecord = {
-        id: 'call-' + Date.now(),
-        peerId: incomingCall.callerNrp,
-        name: incomingCall.callerName,
-        rank: incomingCall.callerRank,
-        avatar: incomingCall.callerAvatar,
-        type: incomingCall.isVideo ? 'video' : 'voice',
-        direction: 'missed',
-        status: 'missed',
-        timestamp: Date.now(),
-        durationSec: 0,
-      };
-      setCalls((prev) => [record, ...prev]);
-      setIncomingCall(null);
-    }
+    readyGateTokenRef.current++;
+    p2pManager.markCallerRejected(currentIncoming.callerNrp);
+    soundManager.stopAllRingtones();
+    try {
+      (window as any).AndroidBridge?.stopRingtone?.();
+      (window as any).AndroidBridge?.dismissCallNotification?.();
+    } catch (e) {}
+    void p2pManager.sendCallSignal(currentIncoming.callerNrp, 'HANGUP');
+    p2pManager.cleanupCallTracks();
+
+    const record: CallRecord = {
+      id: 'call-' + Date.now(),
+      peerId: currentIncoming.callerNrp,
+      name: currentIncoming.callerName,
+      rank: currentIncoming.callerRank,
+      avatar: currentIncoming.callerAvatar,
+      type: currentIncoming.isVideo ? 'video' : 'voice',
+      direction: 'missed',
+      status: 'rejected',
+      timestamp: Date.now(),
+      durationSec: 0,
+    };
+    setCalls((prev) => [record, ...prev]);
+    setIncomingCall(null);
   };
 
   // Real End Active Call (Two-Way Hangup)
   const handleEndActiveCall = () => {
-    if (!activeCall) return;
+    const curActive = activeCallRef.current;
+    if (!curActive) return;
     soundManager.stopAllRingtones();
     try {
       (window as any).AndroidBridge?.dismissCallNotification?.();
     } catch (e) {}
-    p2pManager.hangup(activeCall.peerNrp);
+    p2pManager.hangup(curActive.peerNrp);
 
     const durationSec = callConnectedAtRef.current
       ? Math.max(1, Math.floor((Date.now() - callConnectedAtRef.current) / 1000))
@@ -764,13 +954,13 @@ export default function App() {
 
     const record: CallRecord = {
       id: 'call-' + Date.now(),
-      peerId: activeCall.peerNrp,
-      name: activeCall.peerName,
-      rank: activeCall.rank,
-      avatar: activeCall.avatar,
-      type: activeCall.type,
-      direction: activeCall.direction,
-      status: durationSec > 0 ? 'answered' : activeCall.direction === 'incoming' ? 'missed' : 'answered',
+      peerId: curActive.peerNrp,
+      name: curActive.peerName,
+      rank: curActive.rank,
+      avatar: curActive.avatar,
+      type: curActive.type,
+      direction: curActive.direction,
+      status: durationSec > 0 ? 'answered' : curActive.direction === 'incoming' ? 'missed' : 'answered',
       timestamp: Date.now(),
       durationSec,
       duration: durationSec > 0 ? formatDurationMMSS(durationSec) : undefined,
@@ -818,6 +1008,9 @@ export default function App() {
   const missedCallsCount = calls.filter(
     (c) => c.direction === 'missed' || c.status === 'missed' || c.status === 'rejected'
   ).length;
+  const hasUnreadStatus = statuses.some(
+    (s) => s.userId !== 'ME' && !s.viewed && Date.now() - s.timestamp < 24 * 60 * 60 * 1000
+  );
 
   return (
     <div
@@ -825,7 +1018,7 @@ export default function App() {
         darkMode ? 'dark bg-[#111B21]' : 'bg-[#FFFFFF]'
       }`}
     >
-      {/* Real Incoming Call Screen Overlay */}
+      {/* Real 2-Stage Incoming Call Screen Overlay: Swa Bhuwana Paksa -> Tolak & Terima */}
       {incomingCall && (
         <IncomingCallModal
           callerNrp={incomingCall.callerNrp}
@@ -833,6 +1026,7 @@ export default function App() {
           callerRank={incomingCall.callerRank}
           callerAvatar={incomingCall.callerAvatar}
           isVideo={incomingCall.isVideo}
+          isSystemReady={incomingCall.isSystemReady}
           onAccept={handleAcceptIncomingCall}
           onReject={handleRejectIncomingCall}
         />
@@ -874,13 +1068,14 @@ export default function App() {
               activeChat.isOnline ??
               false
             }
-            isPeerTyping={Boolean(typingPeers[activeChat.id])}
+            isPeerTyping={typingPeers[activeChat.id] || false}
             darkMode={darkMode}
+            forwardTargets={chats.filter((c) => c.id !== activeChat.id)}
             onBack={() => setActiveChatId(null)}
             onSendMessage={handleSendMessage}
-            onTypingChange={(isTyping) => {
+            onTypingChange={(isTyping, mode = 'typing') => {
               if (!activeChat.isGroup) {
-                p2pManager.sendTypingStatus(activeChat.id, isTyping);
+                p2pManager.sendTypingStatus(activeChat.id, isTyping, mode);
               }
             }}
             onStartCall={(type) => handleStartCall(activeChat.id, activeChat.name, type)}
@@ -910,16 +1105,12 @@ export default function App() {
                     }
                     return {
                       ...c,
-                      lastMessage:
-                        latest.type === 'text'
-                          ? latest.text
-                          : latest.type === 'image'
-                          ? 'Foto'
-                          : latest.type === 'voice'
-                          ? 'Pesan suara'
-                          : latest.fileName || 'Dokumen',
+                      lastMessage: buildPreviewLabel(latest),
                       lastMessageTime: latest.timestamp,
-                      lastSenderId: latest.senderId === 'ME' || latest.senderId === currentUser.id ? 'ME' : latest.senderId,
+                      lastSenderId:
+                        latest.senderId === 'ME' || latest.senderId === currentUser.id
+                          ? 'ME'
+                          : latest.senderId,
                       lastMessageStatus: latest.status,
                       lastMessageType: latest.type,
                     };
@@ -931,21 +1122,77 @@ export default function App() {
                 };
               });
             }}
+            onDeleteMessageForEveryone={(msgId) => {
+              setMessagesMap((prev) => {
+                const updatedList = (prev[activeChatId] || []).map((m) =>
+                  m.id === msgId
+                    ? { ...m, isDeleted: true, text: 'Pesan ini telah dihapus', mediaUrl: undefined }
+                    : m
+                );
+                const latest = updatedList[updatedList.length - 1];
+                if (latest && latest.id === msgId) {
+                  setChats((prevChats) =>
+                    prevChats.map((c) =>
+                      c.id === activeChatId
+                        ? { ...c, lastMessage: 'Pesan ini telah dihapus', lastMessageType: 'text' }
+                        : c
+                    )
+                  );
+                }
+                return { ...prev, [activeChatId]: updatedList };
+              });
+              if (!activeChat.isGroup) {
+                p2pManager.sendDeleteMessage(activeChatId, msgId);
+              }
+            }}
+            onEditMessage={(msgId, newText) => {
+              setMessagesMap((prev) => {
+                const updatedList = (prev[activeChatId] || []).map((m) =>
+                  m.id === msgId ? { ...m, text: newText, isEdited: true } : m
+                );
+                const latest = updatedList[updatedList.length - 1];
+                if (latest && latest.id === msgId) {
+                  setChats((prevChats) =>
+                    prevChats.map((c) =>
+                      c.id === activeChatId ? { ...c, lastMessage: newText } : c
+                    )
+                  );
+                }
+                return { ...prev, [activeChatId]: updatedList };
+              });
+              if (!activeChat.isGroup) {
+                void p2pManager.sendEditMessage(activeChatId, msgId, newText);
+              }
+            }}
+            onForwardMessage={handleForwardMessage}
+            onSetDisappearing={(seconds) => {
+              setChats((prev) =>
+                prev.map((c) =>
+                  c.id === activeChatId ? { ...c, disappearingSeconds: seconds } : c
+                )
+              );
+            }}
             onAddReaction={(msgId, emoji) => {
               setMessagesMap((prev) => ({
                 ...prev,
-                [activeChatId]: prev[activeChatId].map((m) =>
-                  m.id === msgId
-                    ? {
-                        ...m,
-                        reactions: [
-                          ...(m.reactions || []),
-                          { emoji, userId: currentUser.id, userName: currentUser.name },
-                        ],
-                      }
-                    : m
-                ),
+                [activeChatId]: (prev[activeChatId] || []).map((m) => {
+                  if (m.id !== msgId) return m;
+                  const existing = m.reactions || [];
+                  const same = existing.some(
+                    (r) => r.userId === currentUser.id && r.emoji === emoji
+                  );
+                  const filtered = existing.filter((r) => r.userId !== currentUser.id);
+                  return {
+                    ...m,
+                    reactions: same
+                      ? filtered
+                      : [...filtered, { emoji, userId: currentUser.id, userName: currentUser.name }],
+                  };
+                }),
               }));
+              if (!activeChat.isGroup) {
+                p2pManager.sendReaction(activeChatId, msgId, emoji);
+              }
             }}
             onClearChat={(chatId) => {
               setMessagesMap((prev) => ({ ...prev, [chatId]: [] }));
@@ -971,8 +1218,9 @@ export default function App() {
             <Header
               darkMode={darkMode}
               connectionStatus={connectionStatus}
+              searchQuery={searchQuery}
+              onSearchChange={setSearchQuery}
               onResetConnection={() => p2pManager.resetConnection()}
-              onOpenSearch={() => setActiveTab('contacts')}
               onOpenNewGroup={() => {
                 setNewChatInitialMode('group');
                 setShowNewChat(true);
@@ -980,10 +1228,8 @@ export default function App() {
               onOpenLinkedDevices={() => setShowLinkedDevices(true)}
               onOpenStarred={() => setShowStarred(true)}
               onOpenSettings={() => setShowSettings(true)}
-              onOpenCamera={() => {
-                setNewChatInitialMode('scan');
-                setShowNewChat(true);
-              }}
+              onOpenStatus={() => setShowStatusModal(true)}
+              hasUnreadStatus={hasUnreadStatus}
             />
 
             <div className="flex-1 overflow-hidden">
@@ -992,12 +1238,42 @@ export default function App() {
                   chats={chats}
                   contacts={contacts}
                   activeChatId={activeChatId}
+                  externalSearchQuery={searchQuery}
                   typingPeers={typingPeers}
                   onlinePeers={onlinePeers}
                   onSelectChat={handleOpenChat}
                   onOpenNewChat={() => {
                     setNewChatInitialMode('menu');
                     setShowNewChat(true);
+                  }}
+                  onPinChat={(chatId) =>
+                    setChats((prev) =>
+                      prev.map((c) => (c.id === chatId ? { ...c, isPinned: !c.isPinned } : c))
+                    )
+                  }
+                  onArchiveChat={(chatId) =>
+                    setChats((prev) =>
+                      prev.map((c) => (c.id === chatId ? { ...c, isArchived: !c.isArchived } : c))
+                    )
+                  }
+                  onMuteChat={(chatId) =>
+                    setChats((prev) =>
+                      prev.map((c) => (c.id === chatId ? { ...c, isMuted: !c.isMuted } : c))
+                    )
+                  }
+                  onFavoriteChat={(chatId) =>
+                    setChats((prev) =>
+                      prev.map((c) => (c.id === chatId ? { ...c, isFavorite: !c.isFavorite } : c))
+                    )
+                  }
+                  onMarkChatRead={markChatAsRead}
+                  onDeleteChat={(chatId) => {
+                    setChats((prev) => prev.filter((c) => c.id !== chatId));
+                    setMessagesMap((prev) => {
+                      const copy = { ...prev };
+                      delete copy[chatId];
+                      return copy;
+                    });
                   }}
                   darkMode={darkMode}
                 />
@@ -1007,6 +1283,7 @@ export default function App() {
                 <CallsTab
                   calls={calls}
                   contacts={contacts}
+                  externalSearchQuery={searchQuery}
                   darkMode={darkMode}
                   onStartCall={handleStartCall}
                   onOpenNewCall={() => {
@@ -1021,6 +1298,7 @@ export default function App() {
                 <ContactsTab
                   contacts={contacts}
                   onlinePeers={onlinePeers}
+                  externalSearchQuery={searchQuery}
                   darkMode={darkMode}
                   onSelectContactChat={handleStartChat}
                   onStartCall={handleStartCall}
@@ -1044,11 +1322,32 @@ export default function App() {
         )}
       </div>
 
-      {/* Modals */}
+      {/* Status / Pembaruan Overlay Modal */}
+      {showStatusModal && (
+        <div className="fixed inset-0 z-50 flex justify-center bg-black/70">
+          <div className="w-full max-w-md md:max-w-2xl lg:max-w-3xl h-full overflow-hidden shadow-2xl">
+            <StatusTab
+              statuses={statuses}
+              currentUser={currentUser}
+              darkMode={darkMode}
+              onAddStatus={(st) => setStatuses((prev) => [st, ...prev])}
+              onMarkViewed={(id) =>
+                setStatuses((prev) => prev.map((s) => (s.id === id ? { ...s, viewed: true } : s)))
+              }
+              onDeleteStatus={(id) => setStatuses((prev) => prev.filter((s) => s.id !== id))}
+              onClose={() => setShowStatusModal(false)}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Settings Modal */}
       {showSettings && (
         <SettingsModal
           currentUser={currentUser}
           darkMode={darkMode}
+          privacySettings={privacySettings}
+          onUpdatePrivacy={setPrivacySettings}
           onToggleDarkMode={() => setDarkMode(!darkMode)}
           onUpdateProfile={handleUpdateProfile}
           onClose={() => setShowSettings(false)}

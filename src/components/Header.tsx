@@ -1,31 +1,49 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Camera, Search, MoreVertical, QrCode, Star, Settings as SettingsIcon, Users, Shield, RotateCw } from 'lucide-react';
+import {
+  Camera,
+  Search,
+  MoreVertical,
+  QrCode,
+  Star,
+  Settings as SettingsIcon,
+  Users,
+  RotateCw,
+  CircleDot,
+  ArrowLeft,
+  X,
+} from 'lucide-react';
 
 interface HeaderProps {
   darkMode: boolean;
   connectionStatus: 'connected' | 'connecting' | 'disconnected';
+  searchQuery?: string;
+  onSearchChange?: (q: string) => void;
   onResetConnection?: () => void;
-  onOpenSearch: () => void;
   onOpenNewGroup: () => void;
   onOpenLinkedDevices: () => void;
   onOpenStarred: () => void;
   onOpenSettings: () => void;
-  onOpenCamera: () => void;
+  onOpenStatus: () => void;
+  hasUnreadStatus?: boolean;
 }
 
 export const Header: React.FC<HeaderProps> = ({
   darkMode,
   connectionStatus,
+  searchQuery = '',
+  onSearchChange,
   onResetConnection,
-  onOpenSearch,
   onOpenNewGroup,
   onOpenLinkedDevices,
   onOpenStarred,
   onOpenSettings,
-  onOpenCamera,
+  onOpenStatus,
+  hasUnreadStatus = false,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -38,97 +56,179 @@ export const Header: React.FC<HeaderProps> = ({
   }, []);
 
   const getStatusColor = () => {
-    if (connectionStatus === 'connected') return 'bg-green-500';
-    if (connectionStatus === 'connecting') return 'bg-yellow-500 animate-pulse';
+    if (connectionStatus === 'connected') return 'bg-[#25D366]';
+    if (connectionStatus === 'connecting') return 'bg-amber-400 animate-pulse';
     return 'bg-red-500';
   };
 
+  const openSearch = () => {
+    setSearchOpen(true);
+    setTimeout(() => searchInputRef.current?.focus(), 40);
+  };
+
+  const closeSearch = () => {
+    setSearchOpen(false);
+    onSearchChange?.('');
+  };
+
+  if (searchOpen) {
+    return (
+      <header
+        style={{ paddingTop: 'max(env(safe-area-inset-top), 20px)' }}
+        className={`sticky top-0 z-30 flex items-center gap-2 px-3 pb-2.5 shadow-md transition-colors ${
+          darkMode ? 'bg-[#111B21] text-[#E9EDEF] border-b border-[#222D34]' : 'bg-[#FFFFFF] text-[#111B21] border-b border-gray-200'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={closeSearch}
+          className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800"
+          title="Tutup Pencarian"
+        >
+          <ArrowLeft className="w-5 h-5" />
+        </button>
+        <input
+          ref={searchInputRef}
+          type="text"
+          value={searchQuery}
+          onChange={(e) => onSearchChange?.(e.target.value)}
+          placeholder="Cari nama, NRP, pesan, atau kontak..."
+          className="flex-1 bg-transparent text-sm py-2 focus:outline-none placeholder-gray-400"
+        />
+        {searchQuery && (
+          <button
+            type="button"
+            onClick={() => onSearchChange?.('')}
+            className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-gray-400 hover:text-white"
+            title="Bersihkan"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </header>
+    );
+  }
+
   return (
     <header
-      style={{ paddingTop: 'max(env(safe-area-inset-top), 24px)' }}
-      className={`sticky top-0 z-30 flex items-center justify-between px-4 pb-3 shadow-md transition-colors ${
+      style={{ paddingTop: 'max(env(safe-area-inset-top), 20px)' }}
+      className={`sticky top-0 z-30 flex items-center justify-between px-4 pb-2.5 shadow-md transition-colors ${
         darkMode ? 'bg-[#111B21] text-[#E9EDEF]' : 'bg-[#FFFFFF] text-[#111B21]'
       }`}
     >
       <div className="flex items-center gap-2">
         <div className="relative flex items-center">
-          <h1 className="text-xl font-bold tracking-tight text-[#008069] flex items-center">
+          <h1 className="text-xl font-bold tracking-tight text-[#00A884] flex items-center">
             WhatsappAU
           </h1>
           <span
-            className={`w-2.5 h-2.5 rounded-full ${getStatusColor()} absolute -top-1 -right-2.5 shadow`}
+            className={`w-2.5 h-2.5 rounded-full ${getStatusColor()} absolute -top-0.5 -right-3 shadow`}
             title={`Status P2P: ${connectionStatus}`}
           />
         </div>
 
         <button
+          type="button"
           onClick={onResetConnection}
-          className="p-1 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-400 hover:text-[#008069] ml-1"
+          className="min-w-[34px] min-h-[34px] rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-400 hover:text-[#00A884] ml-1.5"
           title="Sinkronisasi / Reset Koneksi P2P"
         >
-          <RotateCw className={`w-3.5 h-3.5 ${connectionStatus === 'connecting' ? 'animate-spin text-yellow-500' : ''}`} />
+          <RotateCw className={`w-3.5 h-3.5 ${connectionStatus === 'connecting' ? 'animate-spin text-amber-400' : ''}`} />
         </button>
-
-        <span className="text-[10px] bg-[#008069]/10 text-[#008069] font-semibold px-1.5 py-0.5 rounded border border-[#008069]/20 hidden sm:inline-block ml-1">
-          TNI AU E2EE
-        </span>
       </div>
 
-      <div className="flex items-center gap-4 relative">
+      <div className="flex items-center gap-1 relative">
         <button
-          onClick={onOpenCamera}
-          className="p-2 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-600 dark:text-gray-300"
-          title="Kamera Cepat"
+          type="button"
+          onClick={onOpenStatus}
+          className="relative min-w-[42px] min-h-[42px] rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-600 dark:text-gray-300"
+          title="Status / Pembaruan"
         >
           <Camera className="w-5 h-5" />
+          {hasUnreadStatus && (
+            <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-[#25D366]" />
+          )}
         </button>
+
         <button
-          onClick={onOpenSearch}
-          className="p-2 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-600 dark:text-gray-300"
+          type="button"
+          onClick={openSearch}
+          className="min-w-[42px] min-h-[42px] rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-600 dark:text-gray-300"
           title="Cari"
         >
           <Search className="w-5 h-5" />
         </button>
+
         <div className="relative" ref={menuRef}>
           <button
+            type="button"
             onClick={() => setMenuOpen(!menuOpen)}
-            className="p-2 rounded-full hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-600 dark:text-gray-300"
+            className="min-w-[42px] min-h-[42px] rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-600 dark:text-gray-300"
             title="Menu Lainnya"
           >
             <MoreVertical className="w-5 h-5" />
           </button>
 
           {menuOpen && (
-            <div className={`absolute right-0 mt-2 w-56 rounded-lg shadow-xl py-2 z-50 border transition-all ${
-              darkMode ? 'bg-[#233138] border-[#374248] text-gray-200' : 'bg-white border-gray-100 text-gray-800'
-            }`}>
+            <div
+              className={`absolute right-0 mt-2 w-56 rounded-xl shadow-2xl py-1.5 z-50 border transition-all ${
+                darkMode ? 'bg-[#233138] border-[#374248] text-gray-200' : 'bg-white border-gray-100 text-gray-800'
+              }`}
+            >
               <button
-                onClick={() => { setMenuOpen(false); onOpenNewGroup(); }}
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenStatus();
+                }}
                 className="w-full text-left px-4 py-2.5 hover:bg-gray-100 dark:hover:bg-[#182229] flex items-center gap-3 text-sm"
               >
-                <Users className="w-4 h-4 text-[#008069]" />
+                <CircleDot className="w-4 h-4 text-[#00A884]" />
+                <span>Status &amp; Pembaruan</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenNewGroup();
+                }}
+                className="w-full text-left px-4 py-2.5 hover:bg-gray-100 dark:hover:bg-[#182229] flex items-center gap-3 text-sm"
+              >
+                <Users className="w-4 h-4 text-[#00A884]" />
                 <span>Grup Baru (Satuan)</span>
               </button>
               <button
-                onClick={() => { setMenuOpen(false); onOpenLinkedDevices(); }}
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenLinkedDevices();
+                }}
                 className="w-full text-left px-4 py-2.5 hover:bg-gray-100 dark:hover:bg-[#182229] flex items-center gap-3 text-sm"
               >
-                <QrCode className="w-4 h-4 text-[#008069]" />
-                <span>Perangkat Tertaut (QR)</span>
+                <QrCode className="w-4 h-4 text-[#00A884]" />
+                <span>Perangkat Tertaut</span>
               </button>
               <button
-                onClick={() => { setMenuOpen(false); onOpenStarred(); }}
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenStarred();
+                }}
                 className="w-full text-left px-4 py-2.5 hover:bg-gray-100 dark:hover:bg-[#182229] flex items-center gap-3 text-sm"
               >
-                <Star className="w-4 h-4 text-[#008069]" />
+                <Star className="w-4 h-4 text-[#00A884]" />
                 <span>Pesan Berbintang</span>
               </button>
               <button
-                onClick={() => { setMenuOpen(false); onOpenSettings(); }}
-                className="w-full text-left px-4 py-2.5 hover:bg-gray-100 dark:hover:bg-[#182229] flex items-center gap-3 text-sm border-t border-gray-200 dark:border-gray-700 mt-1 pt-2"
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenSettings();
+                }}
+                className="w-full text-left px-4 py-2.5 hover:bg-gray-100 dark:hover:bg-[#182229] flex items-center gap-3 text-sm border-t border-gray-200 dark:border-gray-700 mt-1 pt-2.5"
               >
-                <SettingsIcon className="w-4 h-4 text-[#008069]" />
-                <span>Setelan Militer</span>
+                <SettingsIcon className="w-4 h-4 text-[#00A884]" />
+                <span>Setelan</span>
               </button>
             </div>
           )}

@@ -14,6 +14,7 @@ import {
 interface ContactsTabProps {
   contacts: UserProfile[];
   onlinePeers?: Record<string, boolean>;
+  externalSearchQuery?: string;
   darkMode: boolean;
   onSelectContactChat: (contact: UserProfile) => void;
   onStartCall: (peerId: string, name: string, type: 'voice' | 'video') => void;
@@ -23,23 +24,24 @@ interface ContactsTabProps {
 export const ContactsTab: React.FC<ContactsTabProps> = ({
   contacts,
   onlinePeers = {},
+  externalSearchQuery = '',
   darkMode,
   onSelectContactChat,
   onStartCall,
   onOpenNewChatMode,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const effectiveQuery = (externalSearchQuery || searchQuery).toLowerCase().trim();
 
   const filteredContacts = [...contacts]
     .sort((a, b) => a.name.localeCompare(b.name))
     .filter((c) => {
-      const q = searchQuery.toLowerCase().trim();
-      if (!q) return true;
+      if (!effectiveQuery) return true;
       return (
-        c.name.toLowerCase().includes(q) ||
-        c.id.toLowerCase().includes(q) ||
-        (c.unit && c.unit.toLowerCase().includes(q)) ||
-        (c.rank && c.rank.toLowerCase().includes(q))
+        c.name.toLowerCase().includes(effectiveQuery) ||
+        c.id.toLowerCase().includes(effectiveQuery) ||
+        (c.unit && c.unit.toLowerCase().includes(effectiveQuery)) ||
+        (c.rank && c.rank.toLowerCase().includes(effectiveQuery))
       );
     });
 
