@@ -212,11 +212,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             darkMode ? 'bg-[#202C33] border-[#2A3942]' : 'bg-[#F0F2F5] border-gray-200'
           }`}>
             <div className="relative mb-3">
-              <img
-                src={currentUser.avatar}
-                alt={currentUser.name}
-                className="w-24 h-24 rounded-full object-cover border-4 border-[#00A884] shadow-lg bg-[#111B21]"
-              />
+              {currentUser.avatar ? (
+                <img
+                  src={currentUser.avatar}
+                  alt={currentUser.name}
+                  className="w-24 h-24 rounded-full object-cover border-4 border-[#00A884] shadow-lg bg-[#111B21]"
+                />
+              ) : (
+                <div className="w-24 h-24 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-3xl border-4 border-[#25D366]/40 shadow-lg">
+                  {(currentUser.name || 'P').trim().charAt(0).toUpperCase()}
+                </div>
+              )}
               <button
                 type="button"
                 onClick={() => setShowPhotoModal(true)}

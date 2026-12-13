@@ -38,19 +38,24 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   // Scan simulation state
   const [scannedResult, setScannedResult] = useState<string | null>(null);
 
+  const getInitial = (name: string) => (name || 'P').trim().charAt(0).toUpperCase();
+
+  const runProbe = (cleanNrp: string) => {
+    if (cleanNrp.length !== 6) {
+      setProbeStatus('idle');
+      return;
+    }
+    setProbeStatus('checking');
+    p2pManager.probePeer(cleanNrp).then((res) => {
+      setProbeStatus(res.online ? 'online' : 'offline');
+    });
+  };
+
   const handleNrpChange = (val: string) => {
     const clean = normalizeNrp(val).slice(0, 6);
     setNewNrp(clean);
     setError('');
-
-    if (clean.length === 6) {
-      setProbeStatus('checking');
-      p2pManager.probePeer(clean).then((res) => {
-        setProbeStatus(res.online ? 'online' : 'offline');
-      });
-    } else {
-      setProbeStatus('idle');
-    }
+    runProbe(clean);
   };
 
   const handleSaveContact = (e: React.FormEvent) => {
@@ -70,7 +75,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
       name: newName.trim(),
       rank: newName.split(' ')[0] || 'Prajurit',
       unit: newUnit.trim(),
-      avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
+      avatar: '',
       statusText: probeStatus === 'online' ? 'Online di Jaringan P2P' : 'Terdaftar via NRP',
       isOnline: probeStatus === 'online',
     };
@@ -122,7 +127,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
     }
 
     if (parsedNrp.length !== 6) {
-      alert(`QR Code tidak valid (NRP harus 6 digit): ${rawData}`);
+      setError(`QR Code tidak valid (NRP harus 6 digit): ${rawData}`);
       return;
     }
 
@@ -131,7 +136,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
       name: parsedName || `Prajurit (${parsedNrp})`,
       rank: parsedRank || 'Prajurit AU',
       unit: parsedUnit || 'Satuan TNI AU',
-      avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
+      avatar: '',
       statusText: 'Terhubung via QR Code',
       isOnline: true,
     };
@@ -160,71 +165,82 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className={`w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh] ${
-        darkMode ? 'bg-[#111B21] text-white border border-[#222D34]' : 'bg-white text-gray-900'
-      }`}>
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+      <div
+        className={`w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88dvh] ${
+          darkMode ? 'bg-[#111B21] text-white border border-[#222D34]' : 'bg-white text-gray-900'
+        }`}
+      >
         {/* Header */}
-        <div className={`px-5 py-4 flex items-center justify-between border-b ${
-          darkMode ? 'border-[#222D34] bg-[#202C33]' : 'border-gray-100 bg-gray-50'
-        }`}>
-          <h2 className="text-base font-bold text-[#00A884]">
+        <div
+          className={`px-4 sm:px-5 py-3.5 flex items-center justify-between border-b shrink-0 ${
+            darkMode ? 'border-[#222D34] bg-[#202C33]' : 'border-gray-100 bg-gray-50'
+          }`}
+        >
+          <h2 className="text-base font-bold text-[#00A884] truncate pr-2">
             {mode === 'menu' && 'Chat Baru & Kontak'}
             {mode === 'add' && 'Tambah Kontak NRP Baru'}
             {mode === 'scan' && 'Scan QR NRP Prajurit'}
             {mode === 'group' && 'Buat Grup Satuan Baru'}
           </h2>
-          <button onClick={onClose} className="p-1.5 rounded-full hover:bg-gray-200 dark:hover:bg-gray-700">
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-w-[36px] min-h-[36px] rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-700 shrink-0"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Content based on mode */}
         {mode === 'menu' && (
-          <div className="p-4 space-y-3 overflow-y-auto">
+          <div className="p-4 space-y-3 overflow-y-auto flex-1">
             <div className="space-y-2 mb-4">
               <button
+                type="button"
                 onClick={() => setMode('add')}
                 className={`w-full flex items-center gap-3.5 p-3 rounded-xl border transition-colors ${
                   darkMode ? 'bg-[#202C33] border-[#374248] hover:bg-[#2A3942]' : 'bg-gray-50 border-gray-200 hover:bg-gray-100'
                 }`}
               >
-                <div className="w-10 h-10 rounded-full bg-[#00A884] text-white flex items-center justify-center">
+                <div className="w-10 h-10 rounded-full bg-[#00A884] text-white flex items-center justify-center shrink-0">
                   <UserPlus className="w-5 h-5" />
                 </div>
-                <div className="text-left">
-                  <h4 className="text-sm font-bold">Tambah Kontak NRP Baru</h4>
-                  <p className="text-xs text-gray-400">Masukkan 6 digit NRP rekan prajurit</p>
+                <div className="text-left min-w-0">
+                  <h4 className="text-sm font-bold truncate">Tambah Kontak NRP Baru</h4>
+                  <p className="text-xs text-gray-400 truncate">Masukkan 6 digit NRP rekan prajurit</p>
                 </div>
               </button>
 
               <button
+                type="button"
                 onClick={() => setMode('scan')}
                 className={`w-full flex items-center gap-3.5 p-3 rounded-xl border transition-colors ${
                   darkMode ? 'bg-[#202C33] border-[#374248] hover:bg-[#2A3942]' : 'bg-gray-50 border-gray-200 hover:bg-gray-100'
                 }`}
               >
-                <div className="w-10 h-10 rounded-full bg-[#00A884] text-white flex items-center justify-center">
+                <div className="w-10 h-10 rounded-full bg-[#00A884] text-white flex items-center justify-center shrink-0">
                   <QrCode className="w-5 h-5" />
                 </div>
-                <div className="text-left">
-                  <h4 className="text-sm font-bold">Scan QR NRP Prajurit</h4>
-                  <p className="text-xs text-gray-400">Pindai kartu identitas QR rekan</p>
+                <div className="text-left min-w-0">
+                  <h4 className="text-sm font-bold truncate">Scan QR NRP Prajurit</h4>
+                  <p className="text-xs text-gray-400 truncate">Pindai kartu identitas QR rekan</p>
                 </div>
               </button>
 
               <button
+                type="button"
                 onClick={() => setMode('group')}
                 className={`w-full flex items-center gap-3.5 p-3 rounded-xl border transition-colors ${
                   darkMode ? 'bg-[#202C33] border-[#374248] hover:bg-[#2A3942]' : 'bg-gray-50 border-gray-200 hover:bg-gray-100'
                 }`}
               >
-                <div className="w-10 h-10 rounded-full bg-[#00A884] text-white flex items-center justify-center">
+                <div className="w-10 h-10 rounded-full bg-[#00A884] text-white flex items-center justify-center shrink-0">
                   <Users className="w-5 h-5" />
                 </div>
-                <div className="text-left">
-                  <h4 className="text-sm font-bold">Grup Baru (Satuan)</h4>
-                  <p className="text-xs text-gray-400">Buat grup obrolan taktis multi-NRP</p>
+                <div className="text-left min-w-0">
+                  <h4 className="text-sm font-bold truncate">Grup Baru (Satuan)</h4>
+                  <p className="text-xs text-gray-400 truncate">Buat grup obrolan taktis multi-NRP</p>
                 </div>
               </button>
             </div>
@@ -239,11 +255,17 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                     darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-100'
                   }`}
                 >
-                  <img src={c.avatar} alt="" className="w-11 h-11 rounded-full object-cover border" />
+                  {c.avatar ? (
+                    <img src={c.avatar} alt={c.name} className="w-11 h-11 rounded-full object-cover border shrink-0" />
+                  ) : (
+                    <div className="w-11 h-11 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-base shrink-0">
+                      {getInitial(c.name)}
+                    </div>
+                  )}
                   <div className="flex-1 min-w-0">
                     <h4 className="text-sm font-bold truncate">{c.name}</h4>
-                    <p className="text-xs text-[#00A884] font-medium">{c.unit}</p>
-                    <p className="text-[10px] text-gray-400 font-mono">NRP: {c.id}</p>
+                    <p className="text-xs text-[#00A884] font-medium truncate">{c.unit}</p>
+                    <p className="text-[10px] text-gray-400 font-mono tabular-nums">NRP: {c.id}</p>
                   </div>
                 </div>
               ))}
@@ -252,50 +274,69 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
         )}
 
         {mode === 'add' && (
-          <form onSubmit={handleSaveContact} className="p-5 space-y-4">
+          <form onSubmit={handleSaveContact} className="p-4 sm:p-5 space-y-4 overflow-y-auto flex-1">
             <button
               type="button"
               onClick={() => setMode('menu')}
-              className="text-xs text-[#00A884] font-semibold mb-2 flex items-center gap-1"
+              className="text-xs text-[#00A884] font-semibold mb-1 flex items-center gap-1"
             >
               ← Kembali ke Menu
             </button>
 
             <div>
               <label className="block text-xs font-semibold text-gray-400 mb-1">Nomor NRP (Wajib 6 Digit Angka)</label>
-              <input
-                type="text"
-                inputMode="numeric"
-                maxLength={6}
-                placeholder="cth: 524189"
-                value={newNrp}
-                onChange={(e) => handleNrpChange(e.target.value)}
-                className={`w-full px-4 py-2.5 rounded-xl border text-sm font-mono tracking-wider focus:outline-none ${
-                  darkMode ? 'bg-[#202C33] border-[#374248] text-white' : 'bg-gray-50 border-gray-200 text-gray-900'
-                }`}
-              />
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  placeholder="cth: 524189"
+                  value={newNrp}
+                  onChange={(e) => handleNrpChange(e.target.value)}
+                  className={`flex-1 min-w-0 px-4 py-2.5 rounded-xl border text-sm font-mono tracking-wider focus:outline-none ${
+                    darkMode ? 'bg-[#202C33] border-[#374248] text-white' : 'bg-gray-50 border-gray-200 text-gray-900'
+                  }`}
+                />
+                {newNrp.length === 6 && (
+                  <button
+                    type="button"
+                    onClick={() => runProbe(newNrp)}
+                    disabled={probeStatus === 'checking'}
+                    className={`px-3 py-2.5 rounded-xl border text-xs font-semibold shrink-0 transition-colors ${
+                      darkMode
+                        ? 'bg-[#202C33] border-[#374248] text-[#00A884] hover:bg-[#2A3942]'
+                        : 'bg-gray-50 border-gray-200 text-[#008069] hover:bg-gray-100'
+                    }`}
+                    title="Cek Ulang Status NRP"
+                  >
+                    {probeStatus === 'checking' ? 'Mengecek...' : 'Cek Ulang'}
+                  </button>
+                )}
+              </div>
               {probeStatus === 'checking' && (
                 <div className="flex items-center gap-1.5 text-xs text-amber-400 mt-2 font-medium">
-                  <RotateCw className="w-3.5 h-3.5 animate-spin" />
-                  <span>Menghubungkan ke wau-nrp-{newNrp}...</span>
+                  <RotateCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span>Mengecek NRP wau-nrp-{newNrp} di jaringan P2P...</span>
                 </div>
               )}
               {probeStatus === 'online' && (
                 <div className="flex items-center gap-1.5 text-xs text-[#00A884] mt-2 font-medium">
-                  <Wifi className="w-3.5 h-3.5" />
-                  <span>Online / Terhubung di Jaringan P2P (wau-nrp-{newNrp})</span>
+                  <Wifi className="w-3.5 h-3.5 shrink-0" />
+                  <span>NRP Online &amp; siap terhubung P2P (wau-nrp-{newNrp})</span>
                 </div>
               )}
               {probeStatus === 'offline' && (
-                <div className="flex items-center gap-1.5 text-xs text-amber-500 mt-2 font-medium">
-                  <AlertCircle className="w-3.5 h-3.5" />
-                  <span>NRP belum aktif / offline di signaling (Pesan disinkronkan saat online)</span>
+                <div className="flex items-start gap-1.5 text-xs text-amber-500 mt-2 font-medium">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>
+                    Perangkat rekan sedang offline / layar terkunci (tetap dapat disimpan; pesan terkirim otomatis saat aktif).
+                  </span>
                 </div>
               )}
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-gray-400 mb-1">Nama & Pangkat</label>
+              <label className="block text-xs font-semibold text-gray-400 mb-1">Nama &amp; Pangkat</label>
               <input
                 type="text"
                 placeholder="cth: Mayor Tek Agus Prasetyo"
@@ -326,13 +367,13 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
               type="submit"
               className="w-full py-3 bg-[#00A884] hover:bg-[#008f72] text-white text-sm font-bold rounded-xl shadow mt-2"
             >
-              Simpan & Mulai Chat
+              Simpan &amp; Mulai Chat
             </button>
           </form>
         )}
 
         {mode === 'scan' && (
-          <div className="p-6 flex flex-col items-center text-center space-y-4">
+          <div className="p-5 flex flex-col items-center text-center space-y-4 overflow-y-auto flex-1">
             <button
               type="button"
               onClick={() => setMode('menu')}
@@ -341,12 +382,15 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
               ← Kembali ke Menu
             </button>
 
-            <div className="w-64 h-64 bg-black rounded-2xl border-2 border-[#00A884] relative overflow-hidden flex items-center justify-center shadow-xl">
-              <div className="absolute inset-0 border-4 border-dashed border-[#00A884]/50 animate-pulse m-6 rounded-xl" />
+            <div className="w-56 h-56 sm:w-64 sm:h-64 bg-black rounded-2xl border-2 border-[#00A884] relative overflow-hidden flex items-center justify-center shadow-xl shrink-0">
+              <div className="absolute inset-0 border-4 border-dashed border-[#00A884]/50 animate-pulse m-5 rounded-xl" />
               <p className="text-xs text-gray-300 z-10 px-4">Arahkan kamera ke QR Code Kartu NRP Rekan Prajurit</p>
             </div>
 
+            {error && <p className="text-xs text-red-400 font-medium">{error}</p>}
+
             <button
+              type="button"
               onClick={handleSimulatedScan}
               className="px-6 py-3 bg-[#00A884] hover:bg-[#008f72] text-white text-xs font-bold rounded-xl shadow"
             >
@@ -356,11 +400,11 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
         )}
 
         {mode === 'group' && (
-          <form onSubmit={handleCreateGroupSubmit} className="p-5 space-y-4">
+          <form onSubmit={handleCreateGroupSubmit} className="p-4 sm:p-5 space-y-4 overflow-y-auto flex-1">
             <button
               type="button"
               onClick={() => setMode('menu')}
-              className="text-xs text-[#00A884] font-semibold mb-2 flex items-center gap-1"
+              className="text-xs text-[#00A884] font-semibold mb-1 flex items-center gap-1"
             >
               ← Kembali ke Menu
             </button>
@@ -380,7 +424,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
 
             <div>
               <label className="block text-xs font-semibold text-gray-400 mb-2">Pilih Anggota NRP:</label>
-              <div className="space-y-2 max-h-48 overflow-y-auto">
+              <div className="space-y-2 max-h-44 overflow-y-auto">
                 {contacts.map((c) => {
                   const isSelected = selectedNrps.includes(c.id);
                   return (
@@ -399,16 +443,24 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                           : darkMode ? 'border-[#374248] bg-[#202C33]' : 'border-gray-200 bg-gray-50'
                       }`}
                     >
-                      <div className="flex items-center gap-3">
-                        <img src={c.avatar} alt="" className="w-9 h-9 rounded-full object-cover" />
-                        <div>
-                          <h4 className="text-xs font-bold">{c.name}</h4>
-                          <p className="text-[10px] text-gray-400 font-mono">NRP: {c.id}</p>
+                      <div className="flex items-center gap-3 min-w-0">
+                        {c.avatar ? (
+                          <img src={c.avatar} alt={c.name} className="w-9 h-9 rounded-full object-cover shrink-0" />
+                        ) : (
+                          <div className="w-9 h-9 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-sm shrink-0">
+                            {getInitial(c.name)}
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <h4 className="text-xs font-bold truncate">{c.name}</h4>
+                          <p className="text-[10px] text-gray-400 font-mono tabular-nums">NRP: {c.id}</p>
                         </div>
                       </div>
-                      <div className={`w-5 h-5 rounded-md border flex items-center justify-center ${
-                        isSelected ? 'bg-[#00A884] border-[#00A884] text-white' : 'border-gray-400'
-                      }`}>
+                      <div
+                        className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
+                          isSelected ? 'bg-[#00A884] border-[#00A884] text-white' : 'border-gray-400'
+                        }`}
+                      >
                         {isSelected && <Check className="w-3.5 h-3.5" />}
                       </div>
                     </div>

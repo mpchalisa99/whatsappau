@@ -147,7 +147,7 @@ export const CallsTab: React.FC<CallsTabProps> = ({
             <p className="text-xs mt-1">Riwayat panggilan masuk, keluar, dan tak terjawab akan muncul di sini.</p>
           </div>
         ) : (
-          <div className="space-y-1 pb-24">
+          <div className="space-y-1 pb-28">
             {sortedCalls.map((call) => {
               const isMissed = call.direction === 'missed' || call.status === 'missed' || call.status === 'rejected';
               const contactMatch = contacts.find((c) => c.id === call.peerId);
@@ -235,7 +235,7 @@ export const CallsTab: React.FC<CallsTabProps> = ({
       <button
         type="button"
         onClick={onOpenNewCall}
-        className="absolute bottom-6 right-5 w-14 h-14 bg-[#00A884] hover:bg-[#008f72] text-white rounded-2xl shadow-xl flex items-center justify-center transition-transform active:scale-95 z-30"
+        className="absolute bottom-4 right-4 w-[52px] h-[52px] bg-[#00A884] hover:bg-[#008f72] text-white rounded-2xl shadow-xl flex items-center justify-center transition-transform active:scale-95 z-30"
         title="Panggilan Baru"
       >
         <Phone className="w-6 h-6" />

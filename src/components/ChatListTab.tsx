@@ -208,7 +208,7 @@ export const ChatListTab: React.FC<ChatListTabProps> = ({
       </div>
 
       {/* Chat List Items */}
-      <div className="flex-1 overflow-y-auto overflow-x-hidden divide-y divide-gray-100 dark:divide-[#222D34] pb-20">
+      <div className="flex-1 overflow-y-auto overflow-x-hidden divide-y divide-gray-100 dark:divide-[#222D34] pb-28">
         {/* WhatsApp Archived Chats Row */}
         {!showArchivedView && archivedChats.length > 0 && !effectiveSearch && filter === 'all' && (
           <button
@@ -475,7 +475,7 @@ export const ChatListTab: React.FC<ChatListTabProps> = ({
         <button
           type="button"
           onClick={onOpenNewChat}
-          className="absolute bottom-12 right-5 w-14 h-14 bg-[#00A884] hover:bg-[#008f72] text-white rounded-2xl shadow-xl flex items-center justify-center transition-transform active:scale-95 z-30"
+          className="absolute bottom-11 right-4 w-[52px] h-[52px] bg-[#00A884] hover:bg-[#008f72] text-white rounded-2xl shadow-xl flex items-center justify-center transition-transform active:scale-95 z-30"
           title="Mulai Chat Baru"
         >
           <MessageSquarePlus className="w-6 h-6" />

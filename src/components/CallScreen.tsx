@@ -99,6 +99,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
 
   useEffect(() => {
     try {
+      (window as any).AndroidBridge?.setSpeakerphone?.(isSpeakerOn);
       (window as any).AndroidBridge?.setSpeakerphoneOn?.(isSpeakerOn);
     } catch (e) {}
   }, [isSpeakerOn, callStatus]);
@@ -138,6 +139,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     const next = !isSpeakerOn;
     setIsSpeakerOn(next);
     try {
+      (window as any).AndroidBridge?.setSpeakerphone?.(next);
       (window as any).AndroidBridge?.setSpeakerphoneOn?.(next);
     } catch (e) {}
   };
@@ -168,27 +170,27 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         if (audioBlocked) playRemoteMedia();
       }}
       style={{
-        paddingTop: 'max(env(safe-area-inset-top), 20px)',
-        paddingBottom: 'max(env(safe-area-inset-bottom), 20px)',
+        paddingTop: 'max(env(safe-area-inset-top), 16px)',
+        paddingBottom: 'max(env(safe-area-inset-bottom), 16px)',
       }}
-      className="fixed inset-0 h-[100dvh] w-full overflow-hidden z-[90] bg-[#0B141A] flex flex-col justify-between text-white px-5 select-none animate-fadeIn"
+      className="fixed inset-0 h-[100dvh] w-full overflow-hidden z-[90] bg-[#0B141A] flex flex-col justify-between text-white px-4 select-none animate-fadeIn"
     >
       {/* Hidden audio element for remote WebRTC voice audio */}
       <audio ref={remoteAudioRef} data-waau-call-media="true" autoPlay playsInline />
 
       {/* Top Header info */}
       <div className="flex flex-col items-center pt-1 z-20 flex-shrink-0">
-        <div className="flex items-center gap-1.5 text-xs text-[#00A884] font-semibold bg-[#00A884]/10 px-3.5 py-1 rounded-full mb-2.5 border border-[#00A884]/20">
+        <div className="flex items-center gap-1.5 text-[11px] sm:text-xs text-[#00A884] font-semibold bg-[#00A884]/10 px-3 py-1 rounded-full mb-2 border border-[#00A884]/20">
           <Shield className="w-3.5 h-3.5 flex-shrink-0" />
           <span className="whitespace-nowrap">Panggilan Terenkripsi AES-256-GCM</span>
         </div>
-        <h2 className="text-2xl font-bold text-center tracking-tight truncate max-w-full px-2">
+        <h2 className="text-xl sm:text-2xl font-bold text-center tracking-tight truncate max-w-full px-2">
           {peerName}
         </h2>
         <p className="text-xs text-gray-400 mt-0.5 tabular-nums">
           {rank} · NRP: {peerNrp}
         </p>
-        <p className="text-sm font-medium text-gray-200 mt-1.5 tabular-nums">
+        <p className="text-sm font-medium text-gray-200 mt-1 tabular-nums">
           {callStatus === 'calling' && 'Memanggil...'}
           {callStatus === 'ringing' && 'Berdering...'}
           {callStatus === 'connecting' && 'Menghubungkan audio P2P...'}
@@ -206,7 +208,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       </div>
 
       {/* Center avatar or real video feed */}
-      <div className="flex-1 min-h-0 flex items-center justify-center relative my-4 overflow-hidden">
+      <div className="flex-1 min-h-0 flex items-center justify-center relative my-2.5 sm:my-4 overflow-hidden">
         {type === 'video' ? (
           <div className="w-full h-full max-w-md bg-black rounded-3xl overflow-hidden relative border border-[#222D34] shadow-2xl flex items-center justify-center">
             {remoteStream ? (
@@ -223,10 +225,10 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                   <img
                     src={avatar}
                     alt={peerName}
-                    className="w-28 h-28 rounded-full object-cover border-4 border-[#00A884] mb-3"
+                    className="w-24 h-24 sm:w-28 sm:h-28 rounded-full object-cover border-4 border-[#00A884] mb-3"
                   />
                 ) : (
-                  <div className="w-28 h-28 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-4xl mb-3">
+                  <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-3xl sm:text-4xl mb-3">
                     {getInitial(peerName)}
                   </div>
                 )}
@@ -236,7 +238,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
 
             {/* Picture-in-picture local camera stream */}
             {!isVideoOff && localStream && (
-              <div className="absolute bottom-3 right-3 w-24 h-36 sm:w-28 sm:h-40 bg-gray-900 rounded-2xl border-2 border-white/25 overflow-hidden shadow-2xl">
+              <div className="absolute bottom-3 right-3 w-20 h-28 sm:w-28 sm:h-40 bg-gray-900 rounded-2xl border-2 border-white/25 overflow-hidden shadow-2xl">
                 <video
                   ref={localVideoRef}
                   autoPlay
@@ -250,26 +252,26 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         ) : (
           <div className="relative flex flex-col items-center">
             {(callStatus === 'ringing' || callStatus === 'connecting') && (
-              <div className="absolute inset-0 -m-6 bg-[#00A884]/20 rounded-full animate-ping" />
+              <div className="absolute inset-0 -m-5 bg-[#00A884]/20 rounded-full animate-ping" />
             )}
             {avatar ? (
               <img
                 src={avatar}
                 alt={peerName}
-                className="w-36 h-36 rounded-full object-cover border-4 border-[#00A884] relative z-10 shadow-2xl"
+                className="w-28 h-28 sm:w-36 sm:h-36 rounded-full object-cover border-4 border-[#00A884] relative z-10 shadow-2xl"
               />
             ) : (
-              <div className="w-36 h-36 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-5xl border-4 border-[#25D366]/40 relative z-10 shadow-2xl">
+              <div className="w-28 h-28 sm:w-36 sm:h-36 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-4xl sm:text-5xl border-4 border-[#25D366]/40 relative z-10 shadow-2xl">
                 {getInitial(peerName)}
               </div>
             )}
             {callStatus === 'connecting' && (
-              <span className="mt-4 text-xs font-semibold text-amber-300 bg-amber-500/10 px-3.5 py-1 rounded-full border border-amber-400/20">
+              <span className="mt-3 text-xs font-semibold text-amber-300 bg-amber-500/10 px-3.5 py-1 rounded-full border border-amber-400/20">
                 Menyambungkan Jalur Suara...
               </span>
             )}
             {callStatus === 'connected' && (
-              <span className="mt-4 text-xs font-semibold text-[#25D366] bg-[#00A884]/10 px-3.5 py-1 rounded-full border border-[#00A884]/25">
+              <span className="mt-3 text-xs font-semibold text-[#25D366] bg-[#00A884]/10 px-3.5 py-1 rounded-full border border-[#00A884]/25">
                 Audio P2P Aktif
               </span>
             )}
@@ -278,25 +280,29 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       </div>
 
       {/* Bottom Thumb-Friendly Control Deck */}
-      <div className="w-full max-w-md mx-auto bg-[#111B21]/95 border border-[#222D34] rounded-3xl px-4 py-4 flex flex-col items-center gap-4 z-20 flex-shrink-0 shadow-2xl">
-        <div className="w-full flex items-center justify-around gap-2">
+      <div className="w-full max-w-md mx-auto bg-[#111B21]/95 border border-[#222D34] rounded-3xl px-3 sm:px-4 py-3.5 sm:py-4 flex flex-col items-center gap-3.5 z-20 flex-shrink-0 shadow-2xl">
+        <div
+          className={`w-full ${
+            type === 'video' ? 'grid grid-cols-4 gap-1.5' : 'grid grid-cols-2 gap-6 max-w-[220px] mx-auto'
+          }`}
+        >
           {/* Speaker */}
           <button
             type="button"
             onClick={toggleSpeaker}
-            className="flex flex-col items-center gap-1.5 min-w-[64px] group"
+            className="flex flex-col items-center gap-1 min-w-0 group"
             title="Speaker"
           >
             <span
-              className={`w-14 h-14 rounded-full flex items-center justify-center transition-all shadow-md active:scale-95 ${
+              className={`w-12 h-12 sm:w-14 sm:h-14 rounded-full flex items-center justify-center transition-all shadow-md active:scale-95 ${
                 isSpeakerOn
                   ? 'bg-white text-[#111B21]'
                   : 'bg-[#202C33] text-white hover:bg-[#2A3942]'
               }`}
             >
-              {isSpeakerOn ? <Volume2 className="w-6 h-6" /> : <VolumeX className="w-6 h-6" />}
+              {isSpeakerOn ? <Volume2 className="w-5 h-5 sm:w-6 sm:h-6" /> : <VolumeX className="w-5 h-5 sm:w-6 sm:h-6" />}
             </span>
-            <span className="text-[11px] font-medium text-gray-300 whitespace-nowrap">Speaker</span>
+            <span className="text-[11px] font-medium text-gray-300 truncate max-w-full">Speaker</span>
           </button>
 
           {/* Video Call Only: Balik Kamera */}
@@ -305,13 +311,13 @@ export const CallScreen: React.FC<CallScreenProps> = ({
               type="button"
               onClick={handleFlipCamera}
               disabled={isSwitchingCamera}
-              className="flex flex-col items-center gap-1.5 min-w-[64px] group disabled:opacity-60"
+              className="flex flex-col items-center gap-1 min-w-0 group disabled:opacity-60"
               title="Balik Kamera"
             >
-              <span className="w-14 h-14 rounded-full bg-[#202C33] text-white hover:bg-[#2A3942] flex items-center justify-center transition-all shadow-md active:scale-95">
-                <SwitchCamera className="w-6 h-6" />
+              <span className="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-[#202C33] text-white hover:bg-[#2A3942] flex items-center justify-center transition-all shadow-md active:scale-95">
+                <SwitchCamera className="w-5 h-5 sm:w-6 sm:h-6" />
               </span>
-              <span className="text-[11px] font-medium text-gray-300 whitespace-nowrap">Balik Kamera</span>
+              <span className="text-[11px] font-medium text-gray-300 truncate max-w-full">Balik</span>
             </button>
           )}
 
@@ -320,19 +326,19 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             <button
               type="button"
               onClick={toggleVideo}
-              className="flex flex-col items-center gap-1.5 min-w-[64px] group"
+              className="flex flex-col items-center gap-1 min-w-0 group"
               title={isVideoOff ? 'Nyalakan Kamera' : 'Matikan Kamera'}
             >
               <span
-                className={`w-14 h-14 rounded-full flex items-center justify-center transition-all shadow-md active:scale-95 ${
+                className={`w-12 h-12 sm:w-14 sm:h-14 rounded-full flex items-center justify-center transition-all shadow-md active:scale-95 ${
                   isVideoOff
                     ? 'bg-white text-[#111B21]'
                     : 'bg-[#202C33] text-white hover:bg-[#2A3942]'
                 }`}
               >
-                {isVideoOff ? <VideoOff className="w-6 h-6" /> : <Video className="w-6 h-6" />}
+                {isVideoOff ? <VideoOff className="w-5 h-5 sm:w-6 sm:h-6" /> : <Video className="w-5 h-5 sm:w-6 sm:h-6" />}
               </span>
-              <span className="text-[11px] font-medium text-gray-300 whitespace-nowrap">Kamera</span>
+              <span className="text-[11px] font-medium text-gray-300 truncate max-w-full">Kamera</span>
             </button>
           )}
 
@@ -340,19 +346,19 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           <button
             type="button"
             onClick={toggleMute}
-            className="flex flex-col items-center gap-1.5 min-w-[64px] group"
+            className="flex flex-col items-center gap-1 min-w-0 group"
             title={isMuted ? 'Buka Mikrofon' : 'Bisukan'}
           >
             <span
-              className={`w-14 h-14 rounded-full flex items-center justify-center transition-all shadow-md active:scale-95 ${
+              className={`w-12 h-12 sm:w-14 sm:h-14 rounded-full flex items-center justify-center transition-all shadow-md active:scale-95 ${
                 isMuted
                   ? 'bg-white text-[#111B21]'
                   : 'bg-[#202C33] text-white hover:bg-[#2A3942]'
               }`}
             >
-              {isMuted ? <MicOff className="w-6 h-6" /> : <Mic className="w-6 h-6" />}
+              {isMuted ? <MicOff className="w-5 h-5 sm:w-6 sm:h-6" /> : <Mic className="w-5 h-5 sm:w-6 sm:h-6" />}
             </span>
-            <span className="text-[11px] font-medium text-gray-300 whitespace-nowrap">
+            <span className="text-[11px] font-medium text-gray-300 truncate max-w-full">
               {isMuted ? 'Unmute' : 'Mute'}
             </span>
           </button>
@@ -362,10 +368,10 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         <button
           type="button"
           onClick={onEndCall}
-          className="w-full max-w-[240px] h-14 bg-red-600 hover:bg-red-700 text-white rounded-full flex items-center justify-center gap-2.5 shadow-xl transition-transform active:scale-95 font-semibold text-sm"
+          className="w-full max-w-[240px] h-12 sm:h-14 bg-red-600 hover:bg-red-700 text-white rounded-full flex items-center justify-center gap-2.5 shadow-xl transition-transform active:scale-95 font-semibold text-sm"
           title="Akhiri Panggilan"
         >
-          <PhoneOff className="w-6 h-6" />
+          <PhoneOff className="w-5 h-5 sm:w-6 sm:h-6" />
           <span>Akhiri Panggilan</span>
         </button>
       </div>

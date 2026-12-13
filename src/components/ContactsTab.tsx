@@ -70,7 +70,7 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
       </div>
 
       {/* Scrollable Content */}
-      <div className="flex-1 overflow-y-auto overflow-x-hidden pb-20">
+      <div className="flex-1 overflow-y-auto overflow-x-hidden pb-28">
         {/* Quick Contact Actions */}
         <div className="px-3 pb-3 space-y-1">
           <button
@@ -201,32 +201,32 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
                     <button
                       type="button"
                       onClick={() => onSelectContactChat(c)}
-                      className={`min-w-[42px] min-h-[42px] rounded-full flex items-center justify-center text-[#00A884] transition-colors ${
+                      className={`w-9 h-9 rounded-full flex items-center justify-center text-[#00A884] transition-colors ${
                         darkMode ? 'hover:bg-[#2A3942]' : 'hover:bg-gray-100'
                       }`}
                       title="Kirim Pesan"
                     >
-                      <MessageSquare className="w-[18px] h-[18px]" />
+                      <MessageSquare className="w-[17px] h-[17px]" />
                     </button>
                     <button
                       type="button"
                       onClick={() => onStartCall(c.id, c.name, 'voice')}
-                      className={`min-w-[42px] min-h-[42px] rounded-full flex items-center justify-center text-[#00A884] transition-colors ${
+                      className={`w-9 h-9 rounded-full flex items-center justify-center text-[#00A884] transition-colors ${
                         darkMode ? 'hover:bg-[#2A3942]' : 'hover:bg-gray-100'
                       }`}
                       title="Panggilan Suara"
                     >
-                      <Phone className="w-[18px] h-[18px]" />
+                      <Phone className="w-[17px] h-[17px]" />
                     </button>
                     <button
                       type="button"
                       onClick={() => onStartCall(c.id, c.name, 'video')}
-                      className={`min-w-[42px] min-h-[42px] rounded-full flex items-center justify-center text-[#00A884] transition-colors ${
+                      className={`w-9 h-9 rounded-full flex items-center justify-center text-[#00A884] transition-colors ${
                         darkMode ? 'hover:bg-[#2A3942]' : 'hover:bg-gray-100'
                       }`}
                       title="Panggilan Video"
                     >
-                      <Video className="w-[18px] h-[18px]" />
+                      <Video className="w-[17px] h-[17px]" />
                     </button>
                   </div>
                 </div>
@@ -240,7 +240,7 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
       <button
         type="button"
         onClick={() => onOpenNewChatMode('add')}
-        className="absolute bottom-12 right-5 w-14 h-14 bg-[#00A884] hover:bg-[#008f72] text-white rounded-2xl shadow-xl flex items-center justify-center transition-transform active:scale-95 z-30"
+        className="absolute bottom-11 right-4 w-[52px] h-[52px] bg-[#00A884] hover:bg-[#008f72] text-white rounded-2xl shadow-xl flex items-center justify-center transition-transform active:scale-95 z-30"
         title="Tambah Kontak NRP"
       >
         <UserPlus className="w-6 h-6" />

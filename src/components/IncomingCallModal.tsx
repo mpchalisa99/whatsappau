@@ -47,33 +47,33 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
       <div
         data-waau-incoming-call="true"
         data-waau-swabhuwana-splash="true"
-        className="fixed inset-0 h-[100dvh] w-full z-[120] bg-[#060B0E] flex flex-col items-center justify-between text-white px-6 pt-[max(env(safe-area-inset-top),28px)] pb-[max(env(safe-area-inset-bottom),32px)] select-none animate-fadeIn overflow-hidden"
+        className="fixed inset-0 h-[100dvh] w-full z-[120] bg-[#060B0E] flex flex-col items-center justify-between text-white px-5 pt-[max(env(safe-area-inset-top),20px)] pb-[max(env(safe-area-inset-bottom),24px)] select-none animate-fadeIn overflow-hidden"
       >
         {/* Top identity */}
-        <div className="flex flex-col items-center text-center pt-4 w-full max-w-md z-10">
-          <div className="flex items-center gap-1.5 text-xs font-bold tracking-[0.08em] uppercase text-[#5EEAD4]">
-            <Shield className="w-3.5 h-3.5 text-[#FACC15]" />
+        <div className="flex flex-col items-center text-center pt-2 w-full max-w-md z-10">
+          <div className="flex items-center gap-1.5 text-[11px] sm:text-xs font-bold tracking-[0.08em] uppercase text-[#5EEAD4]">
+            <Shield className="w-3.5 h-3.5 text-[#FACC15] shrink-0" />
             <span>WHATSAPPAU · SWA BHUWANA PAKSA</span>
           </div>
 
-          <p className="text-base sm:text-lg text-slate-300 mt-5">
+          <p className="text-sm sm:text-lg text-slate-300 mt-4">
             {isVideo ? 'Panggilan Video Masuk...' : 'Panggilan Suara Masuk...'}
           </p>
 
-          <h2 className="text-3xl sm:text-4xl font-bold text-white tracking-tight leading-tight mt-2 px-2 break-words max-w-full">
+          <h2 className="text-2xl sm:text-4xl font-bold text-white tracking-tight leading-tight mt-1.5 px-2 break-words max-w-full">
             {callerName}
           </h2>
 
           {callerNrp && (
-            <p className="text-sm sm:text-base font-mono text-slate-300 tracking-wide mt-1.5 tabular-nums">
+            <p className="text-sm sm:text-base font-mono text-slate-300 tracking-wide mt-1 tabular-nums">
               NRP: {callerNrp}
             </p>
           )}
         </div>
 
         {/* Center Swa Bhuwana Paksa Emblem */}
-        <div className="flex-1 w-full flex flex-col items-center justify-center relative my-4 z-10">
-          <div className="relative flex items-center justify-center w-[min(78vw,310px)] max-h-[42dvh] aspect-square">
+        <div className="flex-1 w-full flex flex-col items-center justify-center relative my-2 z-10 min-h-0">
+          <div className="relative flex items-center justify-center w-[min(68vw,270px)] max-h-[36dvh] aspect-square">
             <div className="absolute inset-2 rounded-full border border-amber-400/25 animate-ping" />
             <div className="absolute inset-6 rounded-full bg-amber-400/15 blur-2xl animate-pulse pointer-events-none" />
             <img
@@ -105,31 +105,31 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
     <div
       data-waau-incoming-call="true"
       data-waau-call-ready="true"
-      className="fixed inset-0 h-[100dvh] w-full z-[110] bg-[#0B141A] flex flex-col items-center justify-between text-white px-6 pt-[max(env(safe-area-inset-top),28px)] pb-[max(env(safe-area-inset-bottom),36px)] select-none animate-fadeIn overflow-hidden"
+      className="fixed inset-0 h-[100dvh] w-full z-[110] bg-[#0B141A] flex flex-col items-center justify-between text-white px-5 pt-[max(env(safe-area-inset-top),20px)] pb-[max(env(safe-area-inset-bottom),28px)] select-none animate-fadeIn overflow-hidden"
     >
       {/* Top tactical banner & caller identity */}
-      <div className="flex flex-col items-center text-center pt-3 w-full max-w-md z-10">
-        <div className="flex items-center gap-1.5 text-xs text-[#25D366] font-semibold bg-[#00A884]/15 px-3.5 py-1 rounded-full border border-[#00A884]/30">
-          <Wifi className="w-3.5 h-3.5" />
+      <div className="flex flex-col items-center text-center pt-2 w-full max-w-md z-10">
+        <div className="flex items-center gap-1.5 text-[11px] sm:text-xs text-[#25D366] font-semibold bg-[#00A884]/15 px-3.5 py-1 rounded-full border border-[#00A884]/30">
+          <Wifi className="w-3.5 h-3.5 shrink-0" />
           <span>Jalur P2P Online · Terenkripsi AES-256-GCM</span>
         </div>
 
-        <p className="text-sm font-medium text-[#94A3B8] mt-5">
+        <p className="text-sm font-medium text-[#94A3B8] mt-4">
           {isVideo ? 'Panggilan Video Masuk' : 'Panggilan Suara Masuk'}
         </p>
 
-        <h2 className="text-3xl font-bold text-white tracking-tight leading-tight mt-1.5 px-2 break-words max-w-full">
+        <h2 className="text-2xl sm:text-3xl font-bold text-white tracking-tight leading-tight mt-1 px-2 break-words max-w-full">
           {callerName}
         </h2>
 
-        <p className="text-xs sm:text-sm text-[#CBD5E1] mt-1.5 tabular-nums">
+        <p className="text-xs sm:text-sm text-[#CBD5E1] mt-1 tabular-nums">
           {callerRank ? `${callerRank} · ` : ''}
           {callerNrp ? `NRP: ${callerNrp}` : 'TNI AU'}
         </p>
       </div>
 
       {/* Center Caller Avatar with Ringing Halo */}
-      <div className="flex-1 flex items-center justify-center relative my-4">
+      <div className="flex-1 flex items-center justify-center relative my-3 min-h-0">
         <div className="relative flex items-center justify-center">
           <div className="absolute -inset-6 rounded-full bg-[#00A884]/20 animate-ping" />
           <div className="absolute -inset-3 rounded-full border-2 border-[#00A884]/40 animate-pulse" />
@@ -137,10 +137,10 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
             <img
               src={callerAvatar}
               alt={callerName}
-              className="w-36 h-36 sm:w-40 sm:h-40 rounded-full object-cover border-4 border-[#00A884] shadow-2xl relative z-10 bg-[#111B21]"
+              className="w-32 h-32 sm:w-40 sm:h-40 rounded-full object-cover border-4 border-[#00A884] shadow-2xl relative z-10 bg-[#111B21]"
             />
           ) : (
-            <div className="w-36 h-36 sm:w-40 sm:h-40 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-5xl border-4 border-[#25D366]/50 shadow-2xl relative z-10">
+            <div className="w-32 h-32 sm:w-40 sm:h-40 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-4xl sm:text-5xl border-4 border-[#25D366]/50 shadow-2xl relative z-10">
               {getInitial(callerName)}
             </div>
           )}
@@ -148,7 +148,7 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
       </div>
 
       {/* Bottom Action Buttons: TOLAK & TERIMA */}
-      <div className="w-full max-w-xs flex items-center justify-between gap-8 pb-4 z-10">
+      <div className="w-full max-w-[290px] flex items-center justify-around gap-6 pb-2 z-10 shrink-0">
         {/* Tombol TOLAK */}
         <div className="flex flex-col items-center gap-2.5">
           <button

@@ -599,6 +599,8 @@ export default function App() {
           try {
             (window as any).AndroidBridge?.stopRingtone?.();
             (window as any).AndroidBridge?.dismissCallNotification?.();
+            (window as any).AndroidBridge?.setCallState?.(false, false);
+            (window as any).AndroidBridge?.setOutgoingTarget?.('');
           } catch (e) {}
           p2pManager.cleanupCallTracks();
 
@@ -880,6 +882,7 @@ export default function App() {
       p2pManager.answerIncomingCall(stream);
       void p2pManager.sendCallSignal(currentIncoming.callerNrp, 'ANSWERED');
       try {
+        (window as any).AndroidBridge?.setCallState?.(true, currentIncoming.isVideo);
         (window as any).AndroidBridge?.onCallConnectionReady?.(
           currentIncoming.callerName,
           currentIncoming.callerNrp,
@@ -917,6 +920,8 @@ export default function App() {
     try {
       (window as any).AndroidBridge?.stopRingtone?.();
       (window as any).AndroidBridge?.dismissCallNotification?.();
+      (window as any).AndroidBridge?.setCallState?.(false, false);
+      (window as any).AndroidBridge?.setOutgoingTarget?.('');
     } catch (e) {}
     void p2pManager.sendCallSignal(currentIncoming.callerNrp, 'HANGUP');
     p2pManager.cleanupCallTracks();
@@ -944,6 +949,8 @@ export default function App() {
     soundManager.stopAllRingtones();
     try {
       (window as any).AndroidBridge?.dismissCallNotification?.();
+      (window as any).AndroidBridge?.setCallState?.(false, false);
+      (window as any).AndroidBridge?.setOutgoingTarget?.('');
     } catch (e) {}
     p2pManager.hangup(curActive.peerNrp);
 

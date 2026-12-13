@@ -34,7 +34,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete }) 
       name: name.trim(),
       rank: name.split(' ')[0] || 'Prajurit',
       unit: unit.trim(),
-      avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
+      avatar: '',
       statusText: 'Siaga Pertahanan Udara Nasional',
       isOnline: true,
     };
@@ -43,8 +43,8 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete }) 
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-[#111B21] flex items-center justify-center p-4">
-      <div className="w-full max-w-md bg-[#222D34] rounded-3xl p-8 shadow-2xl border border-[#374248] text-white">
+    <div className="fixed inset-0 z-50 bg-[#111B21] flex items-center justify-center p-4 overflow-y-auto">
+      <div className="w-full max-w-md bg-[#222D34] rounded-3xl p-6 sm:p-8 shadow-2xl border border-[#374248] text-white max-h-[92dvh] overflow-y-auto">
         <div className="flex flex-col items-center mb-6 text-center">
           <div className="w-22 h-22 rounded-full overflow-hidden border-2 border-[#EAB308]/70 shadow-lg bg-black mx-auto mb-3 flex items-center justify-center">
             {!logoError ? (

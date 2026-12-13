@@ -74,8 +74,7 @@ export const Header: React.FC<HeaderProps> = ({
   if (searchOpen) {
     return (
       <header
-        style={{ paddingTop: 'max(env(safe-area-inset-top), 20px)' }}
-        className={`sticky top-0 z-30 flex items-center gap-2 px-3 pb-2.5 shadow-md transition-colors ${
+        className={`sticky top-0 z-30 flex items-center gap-2 px-3 pt-2.5 pb-2.5 shadow-md transition-colors shrink-0 ${
           darkMode ? 'bg-[#111B21] text-[#E9EDEF] border-b border-[#222D34]' : 'bg-[#FFFFFF] text-[#111B21] border-b border-gray-200'
         }`}
       >
@@ -111,37 +110,33 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <header
-      style={{ paddingTop: 'max(env(safe-area-inset-top), 20px)' }}
-      className={`sticky top-0 z-30 flex items-center justify-between px-4 pb-2.5 shadow-md transition-colors ${
+      className={`sticky top-0 z-30 flex items-center justify-between gap-2 px-3.5 pt-2.5 pb-2.5 shadow-md transition-colors shrink-0 ${
         darkMode ? 'bg-[#111B21] text-[#E9EDEF]' : 'bg-[#FFFFFF] text-[#111B21]'
       }`}
     >
-      <div className="flex items-center gap-2">
-        <div className="relative flex items-center">
-          <h1 className="text-xl font-bold tracking-tight text-[#00A884] flex items-center">
-            WhatsappAU
-          </h1>
-          <span
-            className={`w-2.5 h-2.5 rounded-full ${getStatusColor()} absolute -top-0.5 -right-3 shadow`}
-            title={`Status P2P: ${connectionStatus}`}
-          />
-        </div>
-
+      <div className="flex items-center gap-2 min-w-0">
+        <h1 className="text-xl font-bold tracking-tight text-[#00A884] truncate">
+          WhatsappAU
+        </h1>
+        <span
+          className={`w-2.5 h-2.5 rounded-full shrink-0 ${getStatusColor()} shadow`}
+          title={`Status P2P: ${connectionStatus}`}
+        />
         <button
           type="button"
           onClick={onResetConnection}
-          className="min-w-[34px] min-h-[34px] rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-400 hover:text-[#00A884] ml-1.5"
+          className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-400 hover:text-[#00A884] shrink-0"
           title="Sinkronisasi / Reset Koneksi P2P"
         >
-          <RotateCw className={`w-3.5 h-3.5 ${connectionStatus === 'connecting' ? 'animate-spin text-amber-400' : ''}`} />
+          <RotateCw className={`w-4 h-4 ${connectionStatus === 'connecting' ? 'animate-spin text-amber-400' : ''}`} />
         </button>
       </div>
 
-      <div className="flex items-center gap-1 relative">
+      <div className="flex items-center gap-0.5 relative shrink-0">
         <button
           type="button"
           onClick={onOpenStatus}
-          className="relative min-w-[42px] min-h-[42px] rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-600 dark:text-gray-300"
+          className="relative w-10 h-10 rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-600 dark:text-gray-300 shrink-0"
           title="Status / Pembaruan"
         >
           <Camera className="w-5 h-5" />
@@ -153,17 +148,17 @@ export const Header: React.FC<HeaderProps> = ({
         <button
           type="button"
           onClick={openSearch}
-          className="min-w-[42px] min-h-[42px] rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-600 dark:text-gray-300"
+          className="w-10 h-10 rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-600 dark:text-gray-300 shrink-0"
           title="Cari"
         >
           <Search className="w-5 h-5" />
         </button>
 
-        <div className="relative" ref={menuRef}>
+        <div className="relative shrink-0" ref={menuRef}>
           <button
             type="button"
             onClick={() => setMenuOpen(!menuOpen)}
-            className="min-w-[42px] min-h-[42px] rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-600 dark:text-gray-300"
+            className="w-10 h-10 rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-600 dark:text-gray-300"
             title="Menu Lainnya"
           >
             <MoreVertical className="w-5 h-5" />
@@ -171,7 +166,7 @@ export const Header: React.FC<HeaderProps> = ({
 
           {menuOpen && (
             <div
-              className={`absolute right-0 mt-2 w-56 rounded-xl shadow-2xl py-1.5 z-50 border transition-all ${
+              className={`absolute right-0 mt-2 w-56 max-w-[calc(100vw-24px)] rounded-xl shadow-2xl py-1.5 z-50 border transition-all ${
                 darkMode ? 'bg-[#233138] border-[#374248] text-gray-200' : 'bg-white border-gray-100 text-gray-800'
               }`}
             >
