@@ -185,7 +185,7 @@ jobs:
               if (!clean) return false;
               const ts = window.__WAAU_REJECTED_CALLERS__[clean];
               if (!ts) return false;
-              if (Date.now() - ts > 25000) {
+              if (Date.now() - ts > 30000) {
                 delete window.__WAAU_REJECTED_CALLERS__[clean];
                 return false;
               }
@@ -299,7 +299,7 @@ jobs:
               set: function(val) { _PeerRef = wrapPeerConstructor(val); }
             });
 
-            // 4. Penyatuan Eksekusi Tombol TERIMA & TOLAK (Layar Swa Bhuwana Paksa / Notifikasi / UI Web)
+            // 4. Penyatuan Eksekusi Tombol TERIMA & TOLAK (Layar Swa Bhuwana Paksa / Cold-Start / UI Web)
             function savePendingDecision(decision, callerNrp, callerName, callType) {
               const payload = {
                 decision: decision,
@@ -320,7 +320,21 @@ jobs:
                   if (raw) p = JSON.parse(raw);
                 } catch (e) {}
               }
-              if (p && (Date.now() - p.ts < 30000)) return p;
+              if (!p) {
+                try {
+                  if (window.AndroidBridge && typeof window.AndroidBridge.consumePendingCallDecision === 'function') {
+                    const nativeRaw = window.AndroidBridge.consumePendingCallDecision();
+                    if (nativeRaw) {
+                      p = JSON.parse(nativeRaw);
+                      if (p && p.decision) {
+                        p.ts = Date.now();
+                        savePendingDecision(p.decision, p.callerNrp, p.callerName, p.callType);
+                      }
+                    }
+                  }
+                } catch (e) {}
+              }
+              if (p && (Date.now() - p.ts < 35000)) return p;
               clearPendingDecision();
               return null;
             }
@@ -445,7 +459,7 @@ jobs:
               }
 
               let attempts = 0;
-              const maxAttempts = 80;
+              const maxAttempts = 100;
               const timer = setInterval(function() {
                 attempts++;
                 if (executeDecisionNow(decision, callerNrp, callerName, callType)) {
@@ -458,6 +472,27 @@ jobs:
                 }
               }, 250);
             };
+
+            function hydrateColdStartDecision() {
+              const p = getPendingDecision();
+              if (p && p.decision) {
+                window.__WAAU_DISPATCH_UNIFIED_CALL__(p.decision, p.callerNrp, p.callerName, p.callType);
+              }
+              try {
+                if (window.AndroidBridge && typeof window.AndroidBridge.getFcmToken === 'function') {
+                  const tok = window.AndroidBridge.getFcmToken();
+                  if (tok) {
+                    window.__WAAU_FCM_TOKEN__ = tok;
+                    window.dispatchEvent(new CustomEvent('waau-fcm-token', { detail: { token: tok } }));
+                  }
+                }
+              } catch (e) {}
+            }
+            if (document.readyState === 'loading') {
+              document.addEventListener('DOMContentLoaded', function() { setTimeout(hydrateColdStartDecision, 300); });
+            } else {
+              setTimeout(hydrateColdStartDecision, 300);
+            }
 
             // 5. Helper Fitur Lengkap Setara WhatsApp Terkini
             window.WAAUModern = {
@@ -602,7 +637,7 @@ jobs:
             done
           fi
 
-      - name: 8. Configure Gradle, Mirrors & AndroidManifest.xml (Anti HTTP 429 + Safe Android 14 + PiP)
+      - name: 8. Configure Gradle, Mirrors & AndroidManifest.xml (Native CallStyle + SpecialUse FGS + PiP)
         run: |
           cat << 'EOF' >> android/gradle.properties
 
@@ -693,6 +728,7 @@ jobs:
               "android.permission.SCHEDULE_EXACT_ALARM",
               "android.permission.RECEIVE_BOOT_COMPLETED",
               "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
               "android.permission.FOREGROUND_SERVICE_DATA_SYNC"
           ]
           perm_xml = "\n".join([f'    <uses-permission android:name="{p}" />' for p in permissions if p not in mf])
@@ -736,9 +772,14 @@ jobs:
 
                   <service
                       android:name=".KeepAliveService"
+                      android:enabled="true"
                       android:exported="false"
                       android:stopWithTask="false"
-                      android:foregroundServiceType="dataSync" />
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Tactical VoIP and incoming call standby service" />
+                  </service>
 
                   <receiver
                       android:name=".BootReceiver"
@@ -759,7 +800,7 @@ jobs:
               f.write(mf)
           EOF
 
-      - name: 9. Generate Native Tactical Java Classes (Front Swa Bhuwana Logo + Direct TOLAK/TERIMA + WA Modern Features)
+      - name: 9. Generate Native Tactical Java Classes (Native CallStyle + Lockscreen Swa Bhuwana + Anti-Sleep)
         run: |
           JAVA_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$JAVA_DIR"
@@ -804,11 +845,13 @@ jobs:
           import androidx.core.app.ActivityCompat;
           import androidx.core.content.ContextCompat;
           import com.getcapacitor.BridgeActivity;
+          import com.google.firebase.messaging.FirebaseMessaging;
           import java.io.File;
           import java.io.FileOutputStream;
           import java.io.OutputStream;
           import java.util.ArrayList;
           import java.util.List;
+          import org.json.JSONObject;
 
           public class MainActivity extends BridgeActivity {
               public static volatile MainActivity activeInstance = null;
@@ -854,6 +897,27 @@ jobs:
                   pendingCallerName = callerName != null ? callerName : "";
                   pendingCallType = (callType != null && !callType.isEmpty()) ? callType : "audio";
                   pendingDecisionTimestamp = System.currentTimeMillis();
+
+                  MainActivity inst = activeInstance;
+                  if (inst != null) {
+                      persistDecisionToPrefs(inst.getApplicationContext(), pendingCallDecision, pendingCallerNrp, pendingCallerName, pendingCallType);
+                  }
+              }
+
+              public static void persistDecisionToPrefs(Context ctx, String decision, String callerNrp, String callerName, String callType) {
+                  if (ctx == null) return;
+                  try {
+                      JSONObject obj = new JSONObject();
+                      obj.put("decision", decision != null ? decision : "");
+                      obj.put("callerNrp", callerNrp != null ? callerNrp : "");
+                      obj.put("callerName", callerName != null ? callerName : "");
+                      obj.put("callType", (callType != null && !callType.isEmpty()) ? callType : "audio");
+                      obj.put("ts", System.currentTimeMillis());
+                      ctx.getSharedPreferences("waau_prefs", MODE_PRIVATE)
+                          .edit()
+                          .putString("pending_call_decision_json", obj.toString())
+                          .apply();
+                  } catch (Exception ignored) {}
               }
 
               private static String escapeJs(String raw) {
@@ -905,20 +969,25 @@ jobs:
               public void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
                   activeInstance = this;
-                  try { applyLockScreenFlags(); } catch (Exception ignored) {}
+                  try { applyLockScreenFlags(false); } catch (Exception ignored) {}
                   try { handleIncomingIntent(getIntent()); } catch (Exception ignored) {}
-                  new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                  try { refreshFcmTokenActively(); } catch (Exception ignored) {}
+
+                  Handler h = new Handler(Looper.getMainLooper());
+                  h.postDelayed(() -> {
                       try { setupWebViewBridge(); } catch (Exception ignored) {}
                       try { startKeepAliveService(); } catch (Exception ignored) {}
                       try { replayPendingDecision(); } catch (Exception ignored) {}
-                  }, 450);
+                  }, 400);
+                  h.postDelayed(() -> {
+                      try { replayPendingDecision(); } catch (Exception ignored) {}
+                  }, 1500);
               }
 
               @Override
               protected void onNewIntent(Intent intent) {
                   super.onNewIntent(intent);
                   setIntent(intent);
-                  try { applyLockScreenFlags(); } catch (Exception ignored) {}
                   try { handleIncomingIntent(intent); } catch (Exception ignored) {}
               }
 
@@ -930,9 +999,10 @@ jobs:
                   new Handler(Looper.getMainLooper()).postDelayed(() -> {
                       try { setupWebViewBridge(); } catch (Exception ignored) {}
                       try { startKeepAliveService(); } catch (Exception ignored) {}
+                      try { refreshFcmTokenActively(); } catch (Exception ignored) {}
                       try { replayPendingDecision(); } catch (Exception ignored) {}
                       try { requestAllAuthorizationsSequentially(); } catch (Exception ignored) {}
-                  }, 400);
+                  }, 350);
               }
 
               @Override
@@ -947,6 +1017,20 @@ jobs:
                       activeInstance = null;
                   }
                   super.onDestroy();
+              }
+
+              private void refreshFcmTokenActively() {
+                  try {
+                      FirebaseMessaging.getInstance().getToken().addOnSuccessListener(token -> {
+                          if (token != null && !token.trim().isEmpty()) {
+                              getSharedPreferences("waau_prefs", MODE_PRIVATE)
+                                  .edit()
+                                  .putString("fcm_token", token.trim())
+                                  .apply();
+                              evalJs("window.__WAAU_FCM_TOKEN__='" + escapeJs(token.trim()) + "';window.dispatchEvent(new CustomEvent('waau-fcm-token',{detail:{token:'" + escapeJs(token.trim()) + "'}}));");
+                          }
+                      });
+                  } catch (Exception ignored) {}
               }
 
               @Override
@@ -1011,17 +1095,18 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
-              private void applyLockScreenFlags() {
+              private void applyLockScreenFlags(boolean dismissKeyguardNow) {
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                       setShowWhenLocked(true);
                       setTurnScreenOn(true);
-                      KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-                      if (km != null) km.requestDismissKeyguard(this, null);
+                      if (dismissKeyguardNow) {
+                          KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                          if (km != null) km.requestDismissKeyguard(this, null);
+                      }
                   }
                   getWindow().addFlags(
                       WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
                       WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
-                      WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD |
                       WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
                   );
               }
@@ -1058,52 +1143,43 @@ jobs:
                       }
                   }
 
-                  SharedPreferences prefs = getSharedPreferences("waau_prefs", MODE_PRIVATE);
-
                   if (permissionStep <= 1) {
                       permissionStep = 2;
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-                          if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
-                              if (!prefs.getBoolean("asked_battery_opt", false)) {
-                                  prefs.edit().putBoolean("asked_battery_opt", true).apply();
-                                  try {
-                                      Intent bat = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
-                                      bat.setData(Uri.parse("package:" + getPackageName()));
-                                      startActivity(bat);
-                                      return;
-                                  } catch (Exception ignored) {}
-                              }
+                      if (Build.VERSION.SDK_INT >= 34) {
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          if (nm != null && !nm.canUseFullScreenIntent()) {
+                              Toast.makeText(this, "Aktifkan 'Notifikasi layar penuh' agar panggilan muncul di layar kunci", Toast.LENGTH_LONG).show();
+                              try {
+                                  Intent fsi = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT);
+                                  fsi.setData(Uri.parse("package:" + getPackageName()));
+                                  startActivity(fsi);
+                                  return;
+                              } catch (Exception ignored) {}
                           }
                       }
                   }
 
                   if (permissionStep <= 2) {
                       permissionStep = 3;
-                      if (Build.VERSION.SDK_INT >= 34) {
-                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                          if (nm != null && !nm.canUseFullScreenIntent()) {
-                              if (!prefs.getBoolean("asked_fullscreen_intent", false)) {
-                                  prefs.edit().putBoolean("asked_fullscreen_intent", true).apply();
-                                  try {
-                                      Intent fsi = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT);
-                                      fsi.setData(Uri.parse("package:" + getPackageName()));
-                                      startActivity(fsi);
-                                      return;
-                                  } catch (Exception ignored) {}
-                              }
-                          }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "Aktifkan 'Muncul di atas aplikasi lain' untuk layar panggilan penuh", Toast.LENGTH_LONG).show();
+                          try {
+                              Intent ov = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
+                              startActivity(ov);
+                              return;
+                          } catch (Exception ignored) {}
                       }
                   }
 
                   if (permissionStep <= 3) {
                       permissionStep = 4;
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
-                          if (!prefs.getBoolean("asked_overlay_perm", false)) {
-                              prefs.edit().putBoolean("asked_overlay_perm", true).apply();
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                          if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
                               try {
-                                  Intent ov = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
-                                  startActivity(ov);
+                                  Intent bat = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                                  bat.setData(Uri.parse("package:" + getPackageName()));
+                                  startActivity(bat);
                               } catch (Exception ignored) {}
                           }
                       }
@@ -1195,30 +1271,53 @@ jobs:
                       MyFirebaseMessagingService.markCallerRejected(callerNrp);
                       MyFirebaseMessagingService.cancelHeldAndActiveCall(this);
                   }
+                  if ("answer".equals(action)) {
+                      applyLockScreenFlags(true);
+                  }
                   if ("answer".equals(action) || "reject".equals(action)) {
                       storePendingDecision(action, callerNrp, callerName, callType);
+                      persistDecisionToPrefs(this, action, callerNrp, callerName, callType);
                       replayPendingDecision();
                   }
               }
 
               private void replayPendingDecision() {
-                  if (pendingCallDecision.isEmpty()) return;
-                  if (System.currentTimeMillis() - pendingDecisionTimestamp > 30000L) {
+                  String action = pendingCallDecision;
+                  String nrp = pendingCallerNrp;
+                  String name = pendingCallerName;
+                  String type = pendingCallType;
+                  long ts = pendingDecisionTimestamp;
+
+                  if (action.isEmpty()) {
+                      try {
+                          SharedPreferences prefs = getSharedPreferences("waau_prefs", MODE_PRIVATE);
+                          String raw = prefs.getString("pending_call_decision_json", "");
+                          if (!raw.isEmpty()) {
+                              JSONObject obj = new JSONObject(raw);
+                              action = obj.optString("decision", "");
+                              nrp = obj.optString("callerNrp", "");
+                              name = obj.optString("callerName", "");
+                              type = obj.optString("callType", "audio");
+                              ts = obj.optLong("ts", 0L);
+                          }
+                      } catch (Exception ignored) {}
+                  }
+
+                  if (action.isEmpty() || (System.currentTimeMillis() - ts > 35000L)) {
                       pendingCallDecision = "";
+                      getSharedPreferences("waau_prefs", MODE_PRIVATE).edit().remove("pending_call_decision_json").apply();
                       return;
                   }
-                  final String safeAction = escapeJs(pendingCallDecision);
-                  final String safeNrp = escapeJs(pendingCallerNrp);
-                  final String safeName = escapeJs(pendingCallerName);
-                  final String safeType = escapeJs(pendingCallType);
-                  pendingCallDecision = "";
 
-                  new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                      evalJs(
-                          "if(typeof window.__WAAU_DISPATCH_UNIFIED_CALL__==='function'){window.__WAAU_DISPATCH_UNIFIED_CALL__('" +
-                          safeAction + "','" + safeNrp + "','" + safeName + "','" + safeType + "');}"
-                      );
-                  }, 250);
+                  final String safeAction = escapeJs(action);
+                  final String safeNrp = escapeJs(nrp);
+                  final String safeName = escapeJs(name);
+                  final String safeType = escapeJs(type);
+
+                  evalJs(
+                      "if(typeof window.__WAAU_DISPATCH_UNIFIED_CALL__==='function'){window.__WAAU_DISPATCH_UNIFIED_CALL__('" +
+                      safeAction + "','" + safeNrp + "','" + safeName + "','" + safeType + "');}"
+                  );
               }
 
               private void evalJs(String js) {
@@ -1230,6 +1329,19 @@ jobs:
               }
 
               public class AndroidBridge {
+                  @JavascriptInterface
+                  public String consumePendingCallDecision() {
+                      try {
+                          SharedPreferences prefs = getSharedPreferences("waau_prefs", MODE_PRIVATE);
+                          String raw = prefs.getString("pending_call_decision_json", "");
+                          prefs.edit().remove("pending_call_decision_json").apply();
+                          pendingCallDecision = "";
+                          return raw;
+                      } catch (Exception e) {
+                          return "";
+                      }
+                  }
+
                   @JavascriptInterface
                   public void onCallSystemReady(String callerName, String callerNrp, String callType) {
                       IncomingCallActivity.notifyP2PReady(callerName, callerNrp, callType);
@@ -1510,6 +1622,8 @@ jobs:
                   String callerNrp = intent.getStringExtra("callerNrp");
                   String callType = intent.getStringExtra("callType");
 
+                  MainActivity.persistDecisionToPrefs(context, safeDecision, callerNrp, callerName, callType);
+
                   if ("reject".equalsIgnoreCase(safeDecision)) {
                       MyFirebaseMessagingService.markCallerRejected(callerNrp);
                       MyFirebaseMessagingService.cancelHeldAndActiveCall(context);
@@ -1560,7 +1674,7 @@ jobs:
           }
           EOF
 
-          # C. MyFirebaseMessagingService.java
+          # C. MyFirebaseMessagingService.java (Native Android CallStyle + Lockscreen FullScreenIntent)
           cat << 'EOF' > "$JAVA_DIR/MyFirebaseMessagingService.java"
           package id.mil.tniau.whatsappau;
 
@@ -1582,6 +1696,7 @@ jobs:
           import android.os.VibrationEffect;
           import android.os.Vibrator;
           import androidx.core.app.NotificationCompat;
+          import androidx.core.app.Person;
           import androidx.core.app.RemoteInput;
           import com.google.firebase.messaging.FirebaseMessagingService;
           import com.google.firebase.messaging.RemoteMessage;
@@ -1589,8 +1704,8 @@ jobs:
           import java.util.concurrent.ConcurrentHashMap;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              public static final String CALL_LOCK_CHANNEL_ID = "waau_lockscreen_call_v8";
-              public static final String MSG_CHANNEL_ID = "waau_messages_v8";
+              public static final String CALL_LOCK_CHANNEL_ID = "waau_call_urgent_v10";
+              public static final String MSG_CHANNEL_ID = "waau_messages_v10";
 
               private static volatile MediaPlayer activeMediaPlayer = null;
               private static volatile Vibrator activeVibrator = null;
@@ -1625,7 +1740,7 @@ jobs:
                   if (clean.isEmpty()) return false;
                   Long ts = rejectedCallers.get(clean);
                   if (ts == null) return false;
-                  if (System.currentTimeMillis() - ts > 25000L) {
+                  if (System.currentTimeMillis() - ts > 30000L) {
                       rejectedCallers.remove(clean);
                       return false;
                   }
@@ -1673,8 +1788,8 @@ jobs:
                   }
 
                   String callKey = safeNrp + "|" + safeName;
-                  if (now - lastHandledCallTime < 4500) return;
-                  if (callKey.equals(lastIncomingCallKey) && (now - lastIncomingCallTime < 9000)) return;
+                  if (now - lastHandledCallTime < 4000) return;
+                  if (callKey.equals(lastIncomingCallKey) && (now - lastIncomingCallTime < 8000)) return;
                   lastIncomingCallKey = callKey;
                   lastIncomingCallTime = now;
 
@@ -1740,17 +1855,32 @@ jobs:
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       NotificationChannel lockCh = new NotificationChannel(
                           CALL_LOCK_CHANNEL_ID,
-                          "Panggilan Layar Kunci WhatsappAU",
+                          "Panggilan Masuk Layar Kunci WhatsappAU",
                           NotificationManager.IMPORTANCE_HIGH
                       );
+                      lockCh.setDescription("Notifikasi panggilan layar penuh WhatsappAU");
                       lockCh.setSound(null, null);
-                      lockCh.enableVibration(false);
+                      lockCh.enableVibration(true);
                       lockCh.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
                       lockCh.setBypassDnd(true);
                       if (manager != null) manager.createNotificationChannel(lockCh);
                   }
 
                   String callerHeader = safeNrp.isEmpty() ? safeName : (safeName + " / " + safeNrp);
+                  Person callerPerson = new Person.Builder()
+                      .setName(callerHeader)
+                      .setImportant(true)
+                      .build();
+
+                  NotificationCompat.CallStyle callStyle = NotificationCompat.CallStyle.forIncomingCall(
+                      callerPerson,
+                      rejectPendingIntent,
+                      answerPendingIntent
+                  );
+                  if ("video".equalsIgnoreCase(safeType)) {
+                      callStyle.setIsVideo(true);
+                  }
+
                   NotificationCompat.Builder lockBuilder = new NotificationCompat.Builder(ctx, CALL_LOCK_CHANNEL_ID)
                       .setSmallIcon(android.R.drawable.sym_call_incoming)
                       .setContentTitle(callerHeader)
@@ -1760,8 +1890,7 @@ jobs:
                       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                       .setOngoing(true)
                       .setAutoCancel(false)
-                      .addAction(android.R.drawable.ic_menu_close_clear_cancel, "TOLAK", rejectPendingIntent)
-                      .addAction(android.R.drawable.sym_action_call, "TERIMA", answerPendingIntent)
+                      .setStyle(callStyle)
                       .setFullScreenIntent(fullScreenPendingIntent, true)
                       .setContentIntent(fullScreenPendingIntent);
 
@@ -1808,7 +1937,7 @@ jobs:
                               PowerManager.ON_AFTER_RELEASE,
                               "WhatsappAU:ScreenWakeLock"
                           );
-                          wl.acquire(20000L);
+                          wl.acquire(25000L);
                       }
                   } catch (Exception ignored) {}
               }
@@ -1950,7 +2079,7 @@ jobs:
           }
           EOF
 
-          # D. IncomingCallActivity.java (Layar Swa Bhuwana Paksa di Paling Depan dengan Tombol TOLAK & TERIMA Langsung Aktif)
+          # D. IncomingCallActivity.java (Tampil di Atas Layar Kunci Tanpa Terhalang PIN)
           cat << 'EOF' > "$JAVA_DIR/IncomingCallActivity.java"
           package id.mil.tniau.whatsappau;
 
@@ -1959,7 +2088,6 @@ jobs:
           import android.animation.ValueAnimator;
           import android.app.Activity;
           import android.app.ActivityOptions;
-          import android.app.KeyguardManager;
           import android.app.NotificationManager;
           import android.content.Context;
           import android.content.Intent;
@@ -2000,22 +2128,7 @@ jobs:
                       if (name != null && !name.trim().isEmpty()) inst.callerName = name.trim();
                       if (nrp != null && !nrp.trim().isEmpty()) inst.callerNrp = nrp.trim();
                       if (type != null && !type.trim().isEmpty()) inst.callType = type.trim();
-                      if (inst.tvCallerView != null) {
-                          String headerText = inst.callerNrp.isEmpty() ? inst.callerName.toUpperCase() : (inst.callerName.toUpperCase() + " / " + inst.callerNrp);
-                          inst.tvCallerView.setText(headerText);
-                      }
-                      if (inst.tvSubView != null) {
-                          inst.tvSubView.setText("video".equalsIgnoreCase(inst.callType) ? "PANGGILAN VIDEO MASUK" : "PANGGILAN SUARA MASUK");
-                      }
-                      if (inst.tvStatusPill != null) {
-                          inst.tvStatusPill.setText("JALUR P2P ONLINE  •  AES-256-GCM");
-                          inst.tvStatusPill.setTextColor(Color.parseColor("#25D366"));
-                          GradientDrawable readyBg = new GradientDrawable();
-                          readyBg.setColor(Color.parseColor("#0F2A22"));
-                          readyBg.setStroke(2, Color.parseColor("#00A884"));
-                          readyBg.setCornerRadius(60f);
-                          inst.tvStatusPill.setBackground(readyBg);
-                      }
+                      inst.updateLiveP2PStatus();
                   });
               }
 
@@ -2028,18 +2141,16 @@ jobs:
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                       setShowWhenLocked(true);
                       setTurnScreenOn(true);
-                      KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-                      if (km != null) km.requestDismissKeyguard(this, null);
                   }
                   getWindow().addFlags(
                       WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
                       WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
-                      WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD |
-                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON |
+                      WindowManager.LayoutParams.FLAG_ALLOW_LOCK_WHILE_SCREEN_ON
                   );
 
                   extractExtras(getIntent());
-                  buildSwaBhuwanaLayout();
+                  buildSwaBhuwanaCallLayout();
               }
 
               @Override
@@ -2048,7 +2159,7 @@ jobs:
                   setIntent(intent);
                   decisionDispatched = false;
                   extractExtras(intent);
-                  buildSwaBhuwanaLayout();
+                  buildSwaBhuwanaCallLayout();
               }
 
               private void extractExtras(Intent intent) {
@@ -2068,7 +2179,26 @@ jobs:
                   activeAnimators.clear();
               }
 
-              private void buildSwaBhuwanaLayout() {
+              private void updateLiveP2PStatus() {
+                  if (tvCallerView != null) {
+                      String headerText = callerNrp.isEmpty() ? callerName.toUpperCase() : (callerName.toUpperCase() + " / " + callerNrp);
+                      tvCallerView.setText(headerText);
+                  }
+                  if (tvSubView != null) {
+                      tvSubView.setText("video".equalsIgnoreCase(callType) ? "PANGGILAN VIDEO MASUK" : "PANGGILAN SUARA MASUK");
+                  }
+                  if (tvStatusPill != null) {
+                      tvStatusPill.setText("JALUR P2P ONLINE  •  AES-256-GCM");
+                      tvStatusPill.setTextColor(Color.parseColor("#25D366"));
+                      GradientDrawable readyBg = new GradientDrawable();
+                      readyBg.setColor(Color.parseColor("#0F2A22"));
+                      readyBg.setStroke(2, Color.parseColor("#00A884"));
+                      readyBg.setCornerRadius(60f);
+                      tvStatusPill.setBackground(readyBg);
+                  }
+              }
+
+              private void buildSwaBhuwanaCallLayout() {
                   clearAnimations();
 
                   LinearLayout root = new LinearLayout(this);
@@ -2078,8 +2208,8 @@ jobs:
                   root.setPadding(44, 68, 44, 48);
 
                   tvStatusPill = new TextView(this);
-                  tvStatusPill.setText("WHATSAPPAU  •  SWA BHUWANA PAKSA");
-                  tvStatusPill.setTextColor(Color.parseColor("#5EEAD4"));
+                  tvStatusPill.setText("SWA BHUWANA PAKSA  •  AES-256-GCM");
+                  tvStatusPill.setTextColor(Color.parseColor("#FCD34D"));
                   tvStatusPill.setTextSize(12f);
                   tvStatusPill.setTypeface(Typeface.DEFAULT_BOLD);
                   tvStatusPill.setGravity(Gravity.CENTER);
@@ -2099,8 +2229,9 @@ jobs:
 
                   tvSubView = new TextView(this);
                   tvSubView.setText("video".equalsIgnoreCase(callType) ? "PANGGILAN VIDEO MASUK..." : "PANGGILAN SUARA MASUK...");
-                  tvSubView.setTextColor(Color.parseColor("#CBD5E1"));
-                  tvSubView.setTextSize(15f);
+                  tvSubView.setTextColor(Color.parseColor("#34D399"));
+                  tvSubView.setTextSize(14f);
+                  tvSubView.setTypeface(Typeface.DEFAULT_BOLD);
                   tvSubView.setGravity(Gravity.CENTER);
                   root.addView(tvSubView);
 
@@ -2108,38 +2239,38 @@ jobs:
                   String headerText = callerNrp.isEmpty() ? callerName.toUpperCase() : (callerName.toUpperCase() + " / " + callerNrp);
                   tvCallerView.setText(headerText);
                   tvCallerView.setTextColor(Color.WHITE);
-                  tvCallerView.setTextSize(25f);
+                  tvCallerView.setTextSize(24f);
                   tvCallerView.setTypeface(Typeface.DEFAULT_BOLD);
                   tvCallerView.setGravity(Gravity.CENTER);
-                  tvCallerView.setPadding(0, 8, 0, 6);
+                  tvCallerView.setPadding(0, 8, 0, 8);
                   root.addView(tvCallerView);
 
                   View topSpacer = new View(this);
-                  root.addView(topSpacer, new LinearLayout.LayoutParams(1, 0, 0.55f));
+                  root.addView(topSpacer, new LinearLayout.LayoutParams(1, 0, 0.5f));
 
                   FrameLayout logoBox = new FrameLayout(this);
-                  LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(520, 520);
+                  LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(500, 500);
                   boxLp.gravity = Gravity.CENTER;
 
-                  for (int i = 0; i < 2; i++) {
+                  for (int i = 0; i < 3; i++) {
                       View ring = new View(this);
                       GradientDrawable rd = new GradientDrawable();
                       rd.setShape(GradientDrawable.OVAL);
                       rd.setColor(Color.TRANSPARENT);
                       rd.setStroke(4, i == 0 ? Color.parseColor("#F59E0B") : Color.parseColor("#10B981"));
                       ring.setBackground(rd);
-                      logoBox.addView(ring, new FrameLayout.LayoutParams(280, 280, Gravity.CENTER));
+                      logoBox.addView(ring, new FrameLayout.LayoutParams(270, 270, Gravity.CENTER));
 
-                      ObjectAnimator sx = ObjectAnimator.ofFloat(ring, "scaleX", 0.9f, 1.75f);
-                      ObjectAnimator sy = ObjectAnimator.ofFloat(ring, "scaleY", 0.9f, 1.75f);
-                      ObjectAnimator al = ObjectAnimator.ofFloat(ring, "alpha", 0.8f, 0.0f);
+                      ObjectAnimator sx = ObjectAnimator.ofFloat(ring, "scaleX", 0.88f, 1.80f);
+                      ObjectAnimator sy = ObjectAnimator.ofFloat(ring, "scaleY", 0.88f, 1.80f);
+                      ObjectAnimator al = ObjectAnimator.ofFloat(ring, "alpha", 0.85f, 0.0f);
                       sx.setRepeatCount(ValueAnimator.INFINITE);
                       sy.setRepeatCount(ValueAnimator.INFINITE);
                       al.setRepeatCount(ValueAnimator.INFINITE);
                       AnimatorSet set = new AnimatorSet();
                       set.playTogether(sx, sy, al);
-                      set.setDuration(1400L);
-                      set.setStartDelay(i * 500L);
+                      set.setDuration(1350L);
+                      set.setStartDelay(i * 420L);
                       set.setInterpolator(new DecelerateInterpolator());
                       set.start();
                       activeAnimators.add(set);
@@ -2153,15 +2284,16 @@ jobs:
                       ivLogo.setImageResource(android.R.drawable.sym_def_app_icon);
                   }
                   ivLogo.setElevation(24f);
-                  logoBox.addView(ivLogo, new FrameLayout.LayoutParams(330, 330, Gravity.CENTER));
+                  logoBox.addView(ivLogo, new FrameLayout.LayoutParams(320, 320, Gravity.CENTER));
+                  ivLogo.bringToFront();
 
-                  ObjectAnimator beatX = ObjectAnimator.ofFloat(ivLogo, "scaleX", 0.96f, 1.06f, 0.96f);
-                  ObjectAnimator beatY = ObjectAnimator.ofFloat(ivLogo, "scaleY", 0.96f, 1.06f, 0.96f);
+                  ObjectAnimator beatX = ObjectAnimator.ofFloat(ivLogo, "scaleX", 0.96f, 1.07f, 0.96f);
+                  ObjectAnimator beatY = ObjectAnimator.ofFloat(ivLogo, "scaleY", 0.96f, 1.07f, 0.96f);
                   beatX.setRepeatCount(ValueAnimator.INFINITE);
                   beatY.setRepeatCount(ValueAnimator.INFINITE);
                   AnimatorSet beatSet = new AnimatorSet();
                   beatSet.playTogether(beatX, beatY);
-                  beatSet.setDuration(750L);
+                  beatSet.setDuration(700L);
                   beatSet.setInterpolator(new AccelerateDecelerateInterpolator());
                   beatSet.start();
                   activeAnimators.add(beatSet);
@@ -2169,13 +2301,12 @@ jobs:
                   root.addView(logoBox, boxLp);
 
                   View bottomSpacer = new View(this);
-                  root.addView(bottomSpacer, new LinearLayout.LayoutParams(1, 0, 0.85f));
+                  root.addView(bottomSpacer, new LinearLayout.LayoutParams(1, 0, 0.8f));
 
-                  // Tombol TOLAK & TERIMA langsung berfungsi di layar Swa Bhuwana Paksa
                   LinearLayout btnRow = new LinearLayout(this);
                   btnRow.setOrientation(LinearLayout.HORIZONTAL);
                   btnRow.setGravity(Gravity.CENTER);
-                  btnRow.setPadding(12, 12, 12, 26);
+                  btnRow.setPadding(12, 12, 12, 24);
 
                   Button btnReject = createUnifiedButton("TOLAK", "#DC2626");
                   btnReject.setOnClickListener(v -> dispatchUnifiedDecision("reject"));
@@ -2183,7 +2314,7 @@ jobs:
                   Button btnAnswer = createUnifiedButton("TERIMA", "#16A34A");
                   btnAnswer.setOnClickListener(v -> dispatchUnifiedDecision("answer"));
 
-                  LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, 162, 1.0f);
+                  LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, 164, 1.0f);
                   bp.setMargins(18, 0, 18, 0);
 
                   btnRow.addView(btnReject, bp);
@@ -2218,10 +2349,10 @@ jobs:
                   b.setTextSize(17f);
                   b.setTypeface(Typeface.DEFAULT_BOLD);
                   b.setAllCaps(true);
-                  b.setElevation(12f);
+                  b.setElevation(14f);
                   GradientDrawable bg = new GradientDrawable();
                   bg.setColor(Color.parseColor(hexColor));
-                  bg.setCornerRadius(80f);
+                  bg.setCornerRadius(82f);
                   b.setBackground(bg);
                   return b;
               }
@@ -2230,6 +2361,8 @@ jobs:
                   if (decisionDispatched) return;
                   decisionDispatched = true;
                   clearAnimations();
+
+                  MainActivity.persistDecisionToPrefs(this, action, callerNrp, callerName, callType);
 
                   if ("reject".equalsIgnoreCase(action)) {
                       MyFirebaseMessagingService.markCallerRejected(callerNrp);
@@ -2242,7 +2375,7 @@ jobs:
                       }
                   } else {
                       MyFirebaseMessagingService.stopCallRingtone();
-                      MainActivity.storePendingDecision(action, callerNrp, callerName, callType);
+                      MainActivity.storePendingDecision("answer", callerNrp, callerName, callType);
                       NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                       if (nm != null) nm.cancel(202);
                   }
@@ -2286,7 +2419,7 @@ jobs:
           }
           EOF
 
-          # E. KeepAliveService.java
+          # E. KeepAliveService.java (SpecialUse Anti-Sleep Android 14/15 + Watchdog 30 Detik)
           cat << 'EOF' > "$JAVA_DIR/KeepAliveService.java"
           package id.mil.tniau.whatsappau;
 
@@ -2332,7 +2465,9 @@ jobs:
                           .setContentIntent(pi)
                           .build();
 
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      if (Build.VERSION.SDK_INT >= 34) {
+                          startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                      } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                           startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
                       } else {
                           startForeground(101, notif);
@@ -2352,7 +2487,7 @@ jobs:
                           this, 777, restartIntent,
                           PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                       );
-                      long triggerAt = SystemClock.elapsedRealtime() + 60000L;
+                      long triggerAt = SystemClock.elapsedRealtime() + 30000L;
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                           am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
                       } else {
