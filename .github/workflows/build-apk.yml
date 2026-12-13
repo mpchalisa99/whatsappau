@@ -25,7 +25,7 @@ jobs:
           node-version: '20'
 
       - name: 3. Setup Java 21
-        uses: setup-java@v4
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '21'
@@ -555,7 +555,7 @@ jobs:
               f.write(mf)
           EOF
 
-      - name: 9. Generate Native Tactical Java Classes (Aligned with p2pManager.ts Events & Isolated :standby)
+      - name: 9. Generate Native Tactical Java Classes (Modern WhatsApp CallStyle + Lockscreen Controls)
         run: |
           JAVA_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$JAVA_DIR"
@@ -1531,7 +1531,7 @@ jobs:
           }
           EOF
 
-          # C. MyFirebaseMessagingService.java (Mendukung type: ring / call / incoming_call)
+          # C. MyFirebaseMessagingService.java (WhatsApp-style CallStyle + MessagingStyle)
           cat << 'EOF' > "$JAVA_DIR/MyFirebaseMessagingService.java"
           package id.mil.tniau.whatsappau;
 
@@ -1542,6 +1542,7 @@ jobs:
           import android.app.PendingIntent;
           import android.content.Context;
           import android.content.Intent;
+          import android.graphics.Color;
           import android.media.AudioAttributes;
           import android.media.MediaPlayer;
           import android.media.RingtoneManager;
@@ -1553,6 +1554,7 @@ jobs:
           import android.os.VibrationEffect;
           import android.os.Vibrator;
           import androidx.core.app.NotificationCompat;
+          import androidx.core.app.Person;
           import androidx.core.app.RemoteInput;
           import com.google.firebase.messaging.FirebaseMessagingService;
           import com.google.firebase.messaging.RemoteMessage;
@@ -1560,8 +1562,8 @@ jobs:
           import java.util.concurrent.ConcurrentHashMap;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              public static final String CALL_LOCK_CHANNEL_ID = "waau_lockscreen_call_v14";
-              public static final String MSG_CHANNEL_ID = "waau_messages_v14";
+              public static final String CALL_LOCK_CHANNEL_ID = "waau_lockscreen_call_v15";
+              public static final String MSG_CHANNEL_ID = "waau_messages_v15";
 
               private static volatile MediaPlayer activeMediaPlayer = null;
               private static volatile Vibrator activeVibrator = null;
@@ -1731,20 +1733,44 @@ jobs:
                           if (manager != null) manager.createNotificationChannel(lockCh);
                       }
 
-                      String callerHeader = safeNrp.isEmpty() ? safeName : (safeName + " / " + safeNrp);
+                      String callerHeader = safeNrp.isEmpty() ? safeName : (safeName + " (" + safeNrp + ")");
+                      String subLabel = "video".equalsIgnoreCase(safeType)
+                          ? "Panggilan video WhatsappAU"
+                          : "Panggilan suara WhatsappAU";
+
                       NotificationCompat.Builder lockBuilder = new NotificationCompat.Builder(ctx, CALL_LOCK_CHANNEL_ID)
                           .setSmallIcon(android.R.drawable.sym_call_incoming)
+                          .setColor(Color.parseColor("#00A884"))
                           .setContentTitle(callerHeader)
-                          .setContentText("video".equalsIgnoreCase(safeType) ? "Panggilan Video Masuk • WhatsappAU" : "Panggilan Suara Masuk • WhatsappAU")
+                          .setContentText(subLabel)
                           .setPriority(NotificationCompat.PRIORITY_MAX)
                           .setCategory(NotificationCompat.CATEGORY_CALL)
                           .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                           .setOngoing(true)
                           .setAutoCancel(false)
-                          .addAction(android.R.drawable.ic_menu_close_clear_cancel, "TOLAK", rejectPendingIntent)
-                          .addAction(android.R.drawable.sym_action_call, "TERIMA", answerPendingIntent)
                           .setFullScreenIntent(fullScreenPendingIntent, true)
                           .setContentIntent(fullScreenPendingIntent);
+
+                      // Gunakan CallStyle modern ala WhatsApp terkini (tombol pil merah Tolak & hijau Terima)
+                      try {
+                          Person callerPerson = new Person.Builder()
+                              .setName(callerHeader)
+                              .setImportant(true)
+                              .build();
+                          NotificationCompat.CallStyle callStyle = NotificationCompat.CallStyle.forIncomingCall(
+                              callerPerson,
+                              rejectPendingIntent,
+                              answerPendingIntent
+                          );
+                          if ("video".equalsIgnoreCase(safeType)) {
+                              callStyle.setIsVideo(true);
+                          }
+                          lockBuilder.setStyle(callStyle);
+                      } catch (Throwable styleErr) {
+                          lockBuilder
+                              .addAction(android.R.drawable.ic_menu_close_clear_cancel, "TOLAK", rejectPendingIntent)
+                              .addAction(android.R.drawable.sym_action_call, "TERIMA", answerPendingIntent);
+                      }
 
                       if (manager != null) {
                           manager.notify(202, lockBuilder.build());
@@ -1889,7 +1915,8 @@ jobs:
                       int notifId = (int) (System.currentTimeMillis() % 10000) + 1000;
                       String safeSender = senderName != null ? senderName : "Personel TNI AU";
                       String safeNrp = senderNrp != null ? senderNrp : "";
-                      String title = safeNrp.isEmpty() ? safeSender : (safeSender + " / " + safeNrp);
+                      String title = safeNrp.isEmpty() ? safeSender : (safeSender + " (" + safeNrp + ")");
+                      String msgText = body != null ? body : "Pesan baru diterima";
 
                       Intent openIntent = new Intent(ctx, MainActivity.class);
                       openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -1916,10 +1943,19 @@ jobs:
                           replyPi
                       ).addRemoteInput(remoteInput).build();
 
+                      Person senderPerson = new Person.Builder()
+                          .setName(title)
+                          .build();
+
+                      NotificationCompat.MessagingStyle msgStyle = new NotificationCompat.MessagingStyle(senderPerson)
+                          .addMessage(msgText, System.currentTimeMillis(), senderPerson);
+
                       NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, MSG_CHANNEL_ID)
                           .setSmallIcon(android.R.drawable.stat_notify_chat)
+                          .setColor(Color.parseColor("#00A884"))
+                          .setStyle(msgStyle)
                           .setContentTitle(title)
-                          .setContentText(body != null ? body : "Pesan baru diterima")
+                          .setContentText(msgText)
                           .setAutoCancel(true)
                           .setPriority(NotificationCompat.PRIORITY_HIGH)
                           .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -1934,7 +1970,7 @@ jobs:
           }
           EOF
 
-          # D. IncomingCallActivity.java
+          # D. IncomingCallActivity.java (Tampilan Panggilan Masuk Modern ala WhatsApp Terkini)
           cat << 'EOF' > "$JAVA_DIR/IncomingCallActivity.java"
           package id.mil.tniau.whatsappau;
 
@@ -1943,6 +1979,7 @@ jobs:
           import android.animation.ValueAnimator;
           import android.app.Activity;
           import android.app.ActivityOptions;
+          import android.app.AlertDialog;
           import android.app.NotificationManager;
           import android.content.Context;
           import android.content.Intent;
@@ -1951,12 +1988,12 @@ jobs:
           import android.graphics.drawable.GradientDrawable;
           import android.os.Build;
           import android.os.Bundle;
+          import android.util.TypedValue;
           import android.view.Gravity;
           import android.view.View;
           import android.view.WindowManager;
           import android.view.animation.AccelerateDecelerateInterpolator;
           import android.view.animation.DecelerateInterpolator;
-          import android.widget.Button;
           import android.widget.FrameLayout;
           import android.widget.ImageView;
           import android.widget.LinearLayout;
@@ -1975,6 +2012,12 @@ jobs:
               private TextView tvCallerView = null;
               private TextView tvSubView = null;
               private final List<AnimatorSet> activeAnimators = new ArrayList<>();
+
+              private int dp(int val) {
+                  return Math.round(TypedValue.applyDimension(
+                      TypedValue.COMPLEX_UNIT_DIP, val, getResources().getDisplayMetrics()
+                  ));
+              }
 
               public static void notifyP2PReady(final String name, final String nrp, final String type) {
                   final IncomingCallActivity inst = activeInstance;
@@ -2005,7 +2048,7 @@ jobs:
                   );
 
                   extractExtras(getIntent());
-                  buildSwaBhuwanaCallLayout();
+                  buildWhatsAppStyleCallLayout();
               }
 
               @Override
@@ -2014,7 +2057,7 @@ jobs:
                   setIntent(intent);
                   decisionDispatched = false;
                   extractExtras(intent);
-                  buildSwaBhuwanaCallLayout();
+                  buildWhatsAppStyleCallLayout();
               }
 
               private void extractExtras(Intent intent) {
@@ -2036,96 +2079,97 @@ jobs:
 
               private void updateLiveP2PStatus() {
                   if (tvCallerView != null) {
-                      String headerText = callerNrp.isEmpty() ? callerName.toUpperCase() : (callerName.toUpperCase() + " / " + callerNrp);
-                      tvCallerView.setText(headerText);
+                      tvCallerView.setText(callerName);
                   }
                   if (tvSubView != null) {
-                      tvSubView.setText("video".equalsIgnoreCase(callType) ? "PANGGILAN VIDEO MASUK" : "PANGGILAN SUARA MASUK");
+                      String kind = "video".equalsIgnoreCase(callType) ? "Panggilan video WhatsappAU" : "Panggilan suara WhatsappAU";
+                      tvSubView.setText(callerNrp.isEmpty() ? kind : ("NRP " + callerNrp + "  •  " + kind));
                   }
                   if (tvStatusPill != null) {
-                      tvStatusPill.setText("JALUR P2P ONLINE  •  AES-256-GCM");
+                      tvStatusPill.setText("🔒 Terenkripsi end-to-end  •  Jalur P2P Siap");
                       tvStatusPill.setTextColor(Color.parseColor("#25D366"));
-                      GradientDrawable readyBg = new GradientDrawable();
-                      readyBg.setColor(Color.parseColor("#0F2A22"));
-                      readyBg.setStroke(2, Color.parseColor("#00A884"));
-                      readyBg.setCornerRadius(60f);
-                      tvStatusPill.setBackground(readyBg);
                   }
               }
 
-              private void buildSwaBhuwanaCallLayout() {
+              private void buildWhatsAppStyleCallLayout() {
                   clearAnimations();
 
                   LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
                   root.setGravity(Gravity.CENTER_HORIZONTAL);
-                  root.setBackgroundColor(Color.parseColor("#060B0E"));
-                  root.setPadding(44, 68, 44, 48);
+                  root.setBackgroundColor(Color.parseColor("#0B141A"));
+                  root.setPadding(dp(24), dp(44), dp(24), dp(36));
 
+                  // Header terenkripsi ala WhatsApp terkini
                   tvStatusPill = new TextView(this);
-                  tvStatusPill.setText("SWA BHUWANA PAKSA  •  AES-256-GCM");
-                  tvStatusPill.setTextColor(Color.parseColor("#FCD34D"));
+                  tvStatusPill.setText("🔒 Terenkripsi end-to-end  •  AES-256-GCM");
+                  tvStatusPill.setTextColor(Color.parseColor("#8696A0"));
                   tvStatusPill.setTextSize(12f);
-                  tvStatusPill.setTypeface(Typeface.DEFAULT_BOLD);
                   tvStatusPill.setGravity(Gravity.CENTER);
-                  tvStatusPill.setPadding(32, 12, 32, 12);
+                  tvStatusPill.setPadding(dp(14), dp(6), dp(14), dp(6));
                   GradientDrawable pillBg = new GradientDrawable();
-                  pillBg.setColor(Color.parseColor("#111B21"));
-                  pillBg.setStroke(2, Color.parseColor("#F59E0B"));
-                  pillBg.setCornerRadius(60f);
+                  pillBg.setColor(Color.parseColor("#182229"));
+                  pillBg.setCornerRadius(dp(20));
                   tvStatusPill.setBackground(pillBg);
                   LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
                       LinearLayout.LayoutParams.WRAP_CONTENT,
                       LinearLayout.LayoutParams.WRAP_CONTENT
                   );
                   pillLp.gravity = Gravity.CENTER_HORIZONTAL;
-                  pillLp.setMargins(0, 6, 0, 16);
+                  pillLp.setMargins(0, 0, 0, dp(24));
                   root.addView(tvStatusPill, pillLp);
 
-                  tvSubView = new TextView(this);
-                  tvSubView.setText("video".equalsIgnoreCase(callType) ? "PANGGILAN VIDEO MASUK..." : "PANGGILAN SUARA MASUK...");
-                  tvSubView.setTextColor(Color.parseColor("#34D399"));
-                  tvSubView.setTextSize(14f);
-                  tvSubView.setTypeface(Typeface.DEFAULT_BOLD);
-                  tvSubView.setGravity(Gravity.CENTER);
-                  root.addView(tvSubView);
-
+                  // Nama Penelepon Besar (Gaya WhatsApp)
                   tvCallerView = new TextView(this);
-                  String headerText = callerNrp.isEmpty() ? callerName.toUpperCase() : (callerName.toUpperCase() + " / " + callerNrp);
-                  tvCallerView.setText(headerText);
-                  tvCallerView.setTextColor(Color.WHITE);
-                  tvCallerView.setTextSize(24f);
+                  tvCallerView.setText(callerName);
+                  tvCallerView.setTextColor(Color.parseColor("#E9EDEF"));
+                  tvCallerView.setTextSize(28f);
                   tvCallerView.setTypeface(Typeface.DEFAULT_BOLD);
                   tvCallerView.setGravity(Gravity.CENTER);
-                  tvCallerView.setPadding(0, 8, 0, 8);
+                  tvCallerView.setMaxLines(2);
                   root.addView(tvCallerView);
 
+                  // Subjudul NRP & Jenis Panggilan
+                  tvSubView = new TextView(this);
+                  String kind = "video".equalsIgnoreCase(callType) ? "Panggilan video WhatsappAU" : "Panggilan suara WhatsappAU";
+                  tvSubView.setText(callerNrp.isEmpty() ? kind : ("NRP " + callerNrp + "  •  " + kind));
+                  tvSubView.setTextColor(Color.parseColor("#00A884"));
+                  tvSubView.setTextSize(15f);
+                  tvSubView.setGravity(Gravity.CENTER);
+                  tvSubView.setPadding(0, dp(6), 0, 0);
+                  root.addView(tvSubView);
+
                   View topSpacer = new View(this);
-                  root.addView(topSpacer, new LinearLayout.LayoutParams(1, 0, 0.5f));
+                  root.addView(topSpacer, new LinearLayout.LayoutParams(1, 0, 0.45f));
+
+                  // Avatar / Logo Swa Bhuwana Paksa dengan Pulse Ring Halus
+                  int boxSize = dp(200);
+                  int ringSize = dp(136);
+                  int logoSize = dp(132);
 
                   FrameLayout logoBox = new FrameLayout(this);
-                  LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(500, 500);
+                  LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(boxSize, boxSize);
                   boxLp.gravity = Gravity.CENTER;
 
-                  for (int i = 0; i < 3; i++) {
+                  for (int i = 0; i < 2; i++) {
                       View ring = new View(this);
                       GradientDrawable rd = new GradientDrawable();
                       rd.setShape(GradientDrawable.OVAL);
                       rd.setColor(Color.TRANSPARENT);
-                      rd.setStroke(4, i == 0 ? Color.parseColor("#F59E0B") : Color.parseColor("#10B981"));
+                      rd.setStroke(dp(2), Color.parseColor("#00A884"));
                       ring.setBackground(rd);
-                      logoBox.addView(ring, new FrameLayout.LayoutParams(270, 270, Gravity.CENTER));
+                      logoBox.addView(ring, new FrameLayout.LayoutParams(ringSize, ringSize, Gravity.CENTER));
 
-                      ObjectAnimator sx = ObjectAnimator.ofFloat(ring, "scaleX", 0.88f, 1.80f);
-                      ObjectAnimator sy = ObjectAnimator.ofFloat(ring, "scaleY", 0.88f, 1.80f);
-                      ObjectAnimator al = ObjectAnimator.ofFloat(ring, "alpha", 0.85f, 0.0f);
+                      ObjectAnimator sx = ObjectAnimator.ofFloat(ring, "scaleX", 0.95f, 1.48f);
+                      ObjectAnimator sy = ObjectAnimator.ofFloat(ring, "scaleY", 0.95f, 1.48f);
+                      ObjectAnimator al = ObjectAnimator.ofFloat(ring, "alpha", 0.70f, 0.0f);
                       sx.setRepeatCount(ValueAnimator.INFINITE);
                       sy.setRepeatCount(ValueAnimator.INFINITE);
                       al.setRepeatCount(ValueAnimator.INFINITE);
                       AnimatorSet set = new AnimatorSet();
                       set.playTogether(sx, sy, al);
-                      set.setDuration(1350L);
-                      set.setStartDelay(i * 420L);
+                      set.setDuration(1600L);
+                      set.setStartDelay(i * 750L);
                       set.setInterpolator(new DecelerateInterpolator());
                       set.start();
                       activeAnimators.add(set);
@@ -2138,17 +2182,16 @@ jobs:
                   } else {
                       ivLogo.setImageResource(android.R.drawable.sym_def_app_icon);
                   }
-                  ivLogo.setElevation(24f);
-                  logoBox.addView(ivLogo, new FrameLayout.LayoutParams(320, 320, Gravity.CENTER));
+                  logoBox.addView(ivLogo, new FrameLayout.LayoutParams(logoSize, logoSize, Gravity.CENTER));
                   ivLogo.bringToFront();
 
-                  ObjectAnimator beatX = ObjectAnimator.ofFloat(ivLogo, "scaleX", 0.96f, 1.07f, 0.96f);
-                  ObjectAnimator beatY = ObjectAnimator.ofFloat(ivLogo, "scaleY", 0.96f, 1.07f, 0.96f);
+                  ObjectAnimator beatX = ObjectAnimator.ofFloat(ivLogo, "scaleX", 0.98f, 1.04f, 0.98f);
+                  ObjectAnimator beatY = ObjectAnimator.ofFloat(ivLogo, "scaleY", 0.98f, 1.04f, 0.98f);
                   beatX.setRepeatCount(ValueAnimator.INFINITE);
                   beatY.setRepeatCount(ValueAnimator.INFINITE);
                   AnimatorSet beatSet = new AnimatorSet();
                   beatSet.playTogether(beatX, beatY);
-                  beatSet.setDuration(700L);
+                  beatSet.setDuration(900L);
                   beatSet.setInterpolator(new AccelerateDecelerateInterpolator());
                   beatSet.start();
                   activeAnimators.add(beatSet);
@@ -2156,60 +2199,121 @@ jobs:
                   root.addView(logoBox, boxLp);
 
                   View bottomSpacer = new View(this);
-                  root.addView(bottomSpacer, new LinearLayout.LayoutParams(1, 0, 0.8f));
+                  root.addView(bottomSpacer, new LinearLayout.LayoutParams(1, 0, 0.65f));
 
+                  // Chip Balas Cepat (Pesan) ala WhatsApp Terkini
+                  TextView btnQuickMsg = new TextView(this);
+                  btnQuickMsg.setText("💬  Balas dengan pesan");
+                  btnQuickMsg.setTextColor(Color.parseColor("#E9EDEF"));
+                  btnQuickMsg.setTextSize(13f);
+                  btnQuickMsg.setGravity(Gravity.CENTER);
+                  btnQuickMsg.setPadding(dp(18), dp(10), dp(18), dp(10));
+                  GradientDrawable msgBg = new GradientDrawable();
+                  msgBg.setColor(Color.parseColor("#1F2C34"));
+                  msgBg.setCornerRadius(dp(24));
+                  btnQuickMsg.setBackground(msgBg);
+                  btnQuickMsg.setOnClickListener(v -> showQuickReplySheet());
+                  LinearLayout.LayoutParams qmLp = new LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.WRAP_CONTENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  );
+                  qmLp.gravity = Gravity.CENTER_HORIZONTAL;
+                  qmLp.setMargins(0, 0, 0, dp(28));
+                  root.addView(btnQuickMsg, qmLp);
+
+                  // Baris Tombol Bulat TOLAK (Merah) & TERIMA (Hijau) ala WhatsApp Asli
                   LinearLayout btnRow = new LinearLayout(this);
                   btnRow.setOrientation(LinearLayout.HORIZONTAL);
                   btnRow.setGravity(Gravity.CENTER);
-                  btnRow.setPadding(12, 12, 12, 24);
 
-                  Button btnReject = createUnifiedButton("TOLAK", "#DC2626");
-                  btnReject.setOnClickListener(v -> dispatchUnifiedDecision("reject"));
+                  LinearLayout colReject = createWhatsAppCircleAction(
+                      "✕",
+                      "Tolak",
+                      "#EF4444",
+                      v -> dispatchUnifiedDecision("reject")
+                  );
 
-                  Button btnAnswer = createUnifiedButton("TERIMA", "#16A34A");
-                  btnAnswer.setOnClickListener(v -> dispatchUnifiedDecision("answer"));
+                  View centerGap = new View(this);
+                  LinearLayout.LayoutParams gapLp = new LinearLayout.LayoutParams(dp(72), 1);
 
-                  LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, 164, 1.0f);
-                  bp.setMargins(18, 0, 18, 0);
+                  boolean isVid = "video".equalsIgnoreCase(callType);
+                  LinearLayout colAnswer = createWhatsAppCircleAction(
+                      isVid ? "📹" : "📞",
+                      "Terima",
+                      "#25D366",
+                      v -> dispatchUnifiedDecision("answer")
+                  );
 
-                  btnRow.addView(btnReject, bp);
-                  btnRow.addView(btnAnswer, bp);
+                  btnRow.addView(colReject);
+                  btnRow.addView(centerGap, gapLp);
+                  btnRow.addView(colAnswer);
                   root.addView(btnRow, new LinearLayout.LayoutParams(
                       LinearLayout.LayoutParams.MATCH_PARENT,
                       LinearLayout.LayoutParams.WRAP_CONTENT
                   ));
 
-                  TextView tvFooter1 = new TextView(this);
-                  tvFooter1.setText("WhatsappAU  •  TNI ANGKATAN UDARA");
-                  tvFooter1.setTextColor(Color.parseColor("#64748B"));
-                  tvFooter1.setTextSize(13f);
-                  tvFooter1.setTypeface(Typeface.DEFAULT_BOLD);
-                  tvFooter1.setGravity(Gravity.CENTER);
-                  root.addView(tvFooter1);
-
-                  TextView tvFooter2 = new TextView(this);
-                  tvFooter2.setText("Secure Peer-to-Peer Communication");
-                  tvFooter2.setTextColor(Color.parseColor("#475569"));
-                  tvFooter2.setTextSize(11f);
-                  tvFooter2.setGravity(Gravity.CENTER);
-                  root.addView(tvFooter2);
-
                   setContentView(root);
               }
 
-              private Button createUnifiedButton(String label, String hexColor) {
-                  Button b = new Button(this);
-                  b.setText(label);
-                  b.setTextColor(Color.WHITE);
-                  b.setTextSize(17f);
-                  b.setTypeface(Typeface.DEFAULT_BOLD);
-                  b.setAllCaps(true);
-                  b.setElevation(14f);
-                  GradientDrawable bg = new GradientDrawable();
-                  bg.setColor(Color.parseColor(hexColor));
-                  bg.setCornerRadius(82f);
-                  b.setBackground(bg);
-                  return b;
+              private LinearLayout createWhatsAppCircleAction(String iconSymbol, String labelText, String circleHex, View.OnClickListener listener) {
+                  LinearLayout col = new LinearLayout(this);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  col.setGravity(Gravity.CENTER_HORIZONTAL);
+                  col.setClickable(true);
+                  col.setFocusable(true);
+                  col.setOnClickListener(listener);
+
+                  int circleSize = dp(70);
+                  FrameLayout circle = new FrameLayout(this);
+                  GradientDrawable gd = new GradientDrawable();
+                  gd.setShape(GradientDrawable.OVAL);
+                  gd.setColor(Color.parseColor(circleHex));
+                  circle.setBackground(gd);
+
+                  TextView tvIcon = new TextView(this);
+                  tvIcon.setText(iconSymbol);
+                  tvIcon.setTextColor(Color.WHITE);
+                  tvIcon.setTextSize(26f);
+                  tvIcon.setTypeface(Typeface.DEFAULT_BOLD);
+                  tvIcon.setGravity(Gravity.CENTER);
+                  circle.addView(tvIcon, new FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.MATCH_PARENT,
+                      FrameLayout.LayoutParams.MATCH_PARENT,
+                      Gravity.CENTER
+                  ));
+
+                  col.addView(circle, new LinearLayout.LayoutParams(circleSize, circleSize));
+
+                  TextView tvLabel = new TextView(this);
+                  tvLabel.setText(labelText);
+                  tvLabel.setTextColor(Color.parseColor("#E9EDEF"));
+                  tvLabel.setTextSize(14f);
+                  tvLabel.setTypeface(Typeface.DEFAULT_BOLD);
+                  tvLabel.setGravity(Gravity.CENTER);
+                  tvLabel.setPadding(0, dp(10), 0, 0);
+                  col.addView(tvLabel);
+
+                  return col;
+              }
+
+              private void showQuickReplySheet() {
+                  final String[] presets = new String[]{
+                      "Siap, sedang rapat/giat, segera saya hubungi balik.",
+                      "Mohon tunggu 5 menit.",
+                      "Siap, silakan kirim pesan teks terlebih dahulu."
+                  };
+                  try {
+                      new AlertDialog.Builder(this)
+                          .setTitle("Tolak & Kirim Pesan Cepat")
+                          .setItems(presets, (dialog, which) -> {
+                              MainActivity.dispatchInlineReplyToWebView(callerNrp, callerName, presets[which]);
+                              dispatchUnifiedDecision("reject");
+                          })
+                          .setNegativeButton("Batal", null)
+                          .show();
+                  } catch (Exception e) {
+                      dispatchUnifiedDecision("reject");
+                  }
               }
 
               private void dispatchUnifiedDecision(String action) {
