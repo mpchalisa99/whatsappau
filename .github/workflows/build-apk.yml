@@ -45,7 +45,7 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
 
-      - name: 5. Install Dependencies & Inject Fit-Screen + TURN + Unified Call & Permission Guard
+      - name: 5. Install Dependencies & Inject Auto-Lockscreen Call Intercept + Permission Guard
         run: |
           npm install --legacy-peer-deps || npm install
 
@@ -160,17 +160,63 @@ jobs:
               });
             }
 
-            // 3. Auto-Reconnect PeerJS + Penangkapan Sesi Panggilan Masuk Langsung
+            // 3. Pemicu Otomatis Layar Kunci Native Saat Panggilan Masuk Terdeteksi di WebView
             window.__WAAU_ACTIVE_PEER__ = null;
             window.__WAAU_INCOMING_MEDIA_CALLS__ = [];
             window.__WAAU_DATA_CONNECTIONS__ = new Map();
             window.__WAAU_REJECTED_CALLERS__ = {};
+            let lastNativeTriggerTs = 0;
 
             function normalizeNrpDigits(val) {
               const raw = String(val || '');
               const noPrefix = raw.replace(/^wau-nrp-/i, '');
               const digits = noPrefix.replace(/\D/g, '');
               return digits || noPrefix.trim();
+            }
+
+            function extractCallerInfoFromDom(fallbackNrp) {
+              let callerNrp = normalizeNrpDigits(fallbackNrp || '');
+              let callerName = '';
+              try {
+                const bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
+                const lines = bodyText.split('\n').map(l => l.trim()).filter(Boolean);
+                for (let i = 0; i < lines.length; i++) {
+                  const low = lines[i].toLowerCase();
+                  if (low.includes('panggilan masuk') || low.includes('incoming call') || low.includes('panggilan video') || low.includes('panggilan suara')) {
+                    if (i > 0 && lines[i - 1].length >= 3 && lines[i - 1].length <= 45) {
+                      callerName = lines[i - 1];
+                    } else if (i + 1 < lines.length && lines[i + 1].length >= 3 && lines[i + 1].length <= 45) {
+                      callerName = lines[i + 1];
+                    }
+                    break;
+                  }
+                }
+                if (!callerNrp) {
+                  const nrpMatch = bodyText.match(/\b\d{6,12}\b/);
+                  if (nrpMatch) callerNrp = nrpMatch[0];
+                }
+              } catch (e) {}
+              return {
+                callerName: callerName || (callerNrp ? ('Personel ' + callerNrp) : 'Panggilan Masuk'),
+                callerNrp: callerNrp
+              };
+            }
+
+            function triggerNativeIncomingIfLocked(callerName, callerNrp, callType) {
+              const now = Date.now();
+              if (now - lastNativeTriggerTs < 4000) return;
+              lastNativeTriggerTs = now;
+
+              const info = extractCallerInfoFromDom(callerNrp);
+              const finalName = (callerName && callerName.trim()) ? callerName.trim() : info.callerName;
+              const finalNrp = (callerNrp && callerNrp.trim()) ? normalizeNrpDigits(callerNrp) : info.callerNrp;
+              const finalType = callType || 'audio';
+
+              try {
+                if (window.AndroidBridge && typeof window.AndroidBridge.onIncomingCall === 'function') {
+                  window.AndroidBridge.onIncomingCall(finalName, finalNrp, finalType);
+                }
+              } catch (e) {}
             }
 
             function markRejectedCaller(nrpOrPeer) {
@@ -205,6 +251,12 @@ jobs:
                 window.__WAAU_INCOMING_MEDIA_CALLS__ = window.__WAAU_INCOMING_MEDIA_CALLS__.filter(c => c !== callObj);
               });
 
+              const meta = callObj.metadata || {};
+              const cName = meta.callerName || meta.name || meta.senderName || '';
+              const cNrp = meta.callerNrp || meta.nrp || callObj.peer || '';
+              const cType = meta.callType || (meta.video ? 'video' : 'audio');
+              triggerNativeIncomingIfLocked(cName, cNrp, cType);
+
               const pending = getPendingDecision();
               if (pending && pending.decision === 'reject') {
                 markRejectedCaller(pending.callerNrp || callObj.peer);
@@ -228,6 +280,33 @@ jobs:
                 if (conn && conn.open && (normalizeNrpDigits(key) === clean || normalizeNrpDigits(conn.peer) === clean)) {
                   try { conn.send(hangupPayload); } catch (e) {}
                 }
+              });
+            }
+
+            function monitorDataConnection(conn) {
+              if (!conn || !conn.on) return;
+              conn.on('data', function(data) {
+                try {
+                  const obj = (typeof data === 'string') ? JSON.parse(data) : data;
+                  if (!obj || typeof obj !== 'object') return;
+                  const t = String(obj.type || obj.event || '').toUpperCase();
+                  const act = String(obj.action || '').toUpperCase();
+                  if (
+                    t.includes('CALL') ||
+                    t.includes('RING') ||
+                    act === 'INVITE' ||
+                    act === 'OFFER' ||
+                    act === 'RINGING'
+                  ) {
+                    if (act !== 'HANGUP' && act !== 'REJECT' && act !== 'END') {
+                      triggerNativeIncomingIfLocked(
+                        obj.callerName || obj.senderName || obj.name || '',
+                        obj.callerNrp || obj.fromNrp || obj.senderNrp || conn.peer || '',
+                        obj.callType || (obj.isVideo ? 'video' : 'audio')
+                      );
+                    }
+                  }
+                } catch (e) {}
               });
             }
 
@@ -258,6 +337,7 @@ jobs:
                 instance.on('connection', function(conn) {
                   if (conn && conn.peer) {
                     window.__WAAU_DATA_CONNECTIONS__.set(String(conn.peer), conn);
+                    monitorDataConnection(conn);
                   }
                 });
 
@@ -267,6 +347,7 @@ jobs:
                     const c = origConnect(dest, connOpts);
                     if (c && dest) {
                       window.__WAAU_DATA_CONNECTIONS__.set(String(dest), c);
+                      monitorDataConnection(c);
                     }
                     return c;
                   };
@@ -298,6 +379,37 @@ jobs:
               get: function() { return _PeerRef; },
               set: function(val) { _PeerRef = wrapPeerConstructor(val); }
             });
+
+            // Sadap Pemutaran Nada Dering JS / DOM Panggilan Masuk Saat Layar Terkunci
+            if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype.play) {
+              const origPlay = HTMLMediaElement.prototype.play;
+              HTMLMediaElement.prototype.play = function() {
+                try {
+                  if (document.hidden && !this.srcObject) {
+                    const txt = (document.body && document.body.innerText) ? document.body.innerText.toLowerCase() : '';
+                    if (txt.includes('panggilan masuk') || txt.includes('incoming') || txt.includes('terima')) {
+                      triggerNativeIncomingIfLocked('', '', txt.includes('video') ? 'video' : 'audio');
+                    }
+                  }
+                } catch (e) {}
+                return origPlay.apply(this, arguments);
+              };
+            }
+
+            const domCallObserver = new MutationObserver(function() {
+              if (!document.hidden) return;
+              try {
+                const txt = (document.body && document.body.innerText) ? document.body.innerText.toLowerCase() : '';
+                if ((txt.includes('panggilan masuk') || txt.includes('incoming call')) && (txt.includes('terima') || txt.includes('tolak'))) {
+                  triggerNativeIncomingIfLocked('', '', txt.includes('video') ? 'video' : 'audio');
+                }
+              } catch (e) {}
+            });
+            setTimeout(function() {
+              if (document.body) {
+                domCallObserver.observe(document.body, { childList: true, subtree: true });
+              }
+            }, 1000);
 
             // 4. Penyatuan Eksekusi Tombol TERIMA & TOLAK
             function savePendingDecision(decision, callerNrp, callerName, callType) {
@@ -473,7 +585,7 @@ jobs:
               }, 250);
             };
 
-            // 5. Panel Cek Status Izin Layar Kunci & Anti-Tidur (1-Ketuk Langsung ke Pengaturan OS)
+            // 5. Panel Cek Izin + Tombol Tes Layar Kunci 5 Detik
             function renderSystemPermissionGuard() {
               try {
                 if (!window.AndroidBridge || typeof window.AndroidBridge.getSystemReadiness !== 'function') return;
@@ -487,23 +599,50 @@ jobs:
                 if (!st.battery) missing.push({ key: 'battery', label: 'Baterai Tanpa Pembatasan' });
 
                 const existing = document.getElementById('waau-perm-guard-banner');
-                if (missing.length === 0) {
-                  if (existing) existing.remove();
-                  return;
-                }
-
                 if (existing) existing.remove();
-                const bar = document.createElement('div');
-                bar.id = 'waau-perm-guard-banner';
-                bar.style.cssText = 'position:fixed;top:calc(env(safe-area-inset-top, 0px) + 6px);left:10px;right:10px;z-index:999999;background:#7f1d1d;color:#fff;border:1px solid #f59e0b;border-radius:12px;padding:10px 12px;font-family:sans-serif;font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,0.65);display:flex;align-items:center;justify-content:space-between;gap:8px;';
-                const nextMissing = missing[0];
-                bar.innerHTML = '<div style="line-height:1.35;"><b style="color:#fcd34d;">Izin Layar Kunci (' + (4 - missing.length) + '/4):</b><br/>Wajib aktifkan: <u>' + nextMissing.label + '</u></div>' +
-                  '<button id="waau-fix-perm-btn" style="background:#16a34a;color:#fff;border:none;border-radius:8px;padding:8px 12px;font-weight:bold;font-size:11px;white-space:nowrap;">AKTIFKAN</button>';
-                document.body.appendChild(bar);
-                document.getElementById('waau-fix-perm-btn').onclick = function() {
-                  try { window.AndroidBridge.openPermissionSetting(nextMissing.key); } catch (e) {}
-                };
+
+                if (missing.length > 0) {
+                  const bar = document.createElement('div');
+                  bar.id = 'waau-perm-guard-banner';
+                  bar.style.cssText = 'position:fixed;top:calc(env(safe-area-inset-top, 0px) + 6px);left:10px;right:10px;z-index:999999;background:#7f1d1d;color:#fff;border:1px solid #f59e0b;border-radius:12px;padding:10px 12px;font-family:sans-serif;font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,0.65);display:flex;align-items:center;justify-content:space-between;gap:8px;';
+                  const nextMissing = missing[0];
+                  bar.innerHTML = '<div style="line-height:1.35;"><b style="color:#fcd34d;">Izin Layar Kunci (' + (4 - missing.length) + '/4):</b><br/>Wajib aktifkan: <u>' + nextMissing.label + '</u></div>' +
+                    '<button id="waau-fix-perm-btn" style="background:#16a34a;color:#fff;border:none;border-radius:8px;padding:8px 12px;font-weight:bold;font-size:11px;white-space:nowrap;">AKTIFKAN</button>';
+                  document.body.appendChild(bar);
+                  document.getElementById('waau-fix-perm-btn').onclick = function() {
+                    try { window.AndroidBridge.openPermissionSetting(nextMissing.key); } catch (e) {}
+                  };
+                } else {
+                  if (sessionStorage.getItem('waau_hide_test_pill') === '1') return;
+                  const pill = document.createElement('div');
+                  pill.id = 'waau-perm-guard-banner';
+                  pill.style.cssText = 'position:fixed;bottom:calc(env(safe-area-inset-bottom, 0px) + 74px);right:10px;z-index:999998;background:#0f172a;color:#e2e8f0;border:1px solid #0284c7;border-radius:999px;padding:6px 12px;font-family:sans-serif;font-size:11px;box-shadow:0 4px 14px rgba(0,0,0,0.5);display:flex;align-items:center;gap:8px;';
+                  pill.innerHTML = '<span id="waau-test-lock-btn" style="color:#38bdf8;font-weight:bold;cursor:pointer;">Tes Layar Kunci (5d)</span><span id="waau-close-pill" style="color:#94a3b8;font-weight:bold;cursor:pointer;padding-left:4px;">✕</span>';
+                  document.body.appendChild(pill);
+                  document.getElementById('waau-test-lock-btn').onclick = function() {
+                    try {
+                      window.AndroidBridge.scheduleTestIncomingCall(5);
+                      this.textContent = 'Kunci layar HP sekarang (5d)...';
+                      this.style.color = '#fbbf24';
+                    } catch (e) {}
+                  };
+                  document.getElementById('waau-close-pill').onclick = function() {
+                    sessionStorage.setItem('waau_hide_test_pill', '1');
+                    pill.remove();
+                  };
+                }
               } catch (e) {}
+            }
+
+            function syncFcmTokenEverywhere(tok) {
+              if (!tok) return;
+              window.__WAAU_FCM_TOKEN__ = tok;
+              try {
+                localStorage.setItem('fcm_token', tok);
+                localStorage.setItem('fcmToken', tok);
+                localStorage.setItem('waau_fcm_token', tok);
+              } catch (e) {}
+              window.dispatchEvent(new CustomEvent('waau-fcm-token', { detail: { token: tok } }));
             }
 
             function hydrateColdStartDecision() {
@@ -514,10 +653,7 @@ jobs:
               try {
                 if (window.AndroidBridge && typeof window.AndroidBridge.getFcmToken === 'function') {
                   const tok = window.AndroidBridge.getFcmToken();
-                  if (tok) {
-                    window.__WAAU_FCM_TOKEN__ = tok;
-                    window.dispatchEvent(new CustomEvent('waau-fcm-token', { detail: { token: tok } }));
-                  }
+                  if (tok) syncFcmTokenEverywhere(tok);
                 }
               } catch (e) {}
               renderSystemPermissionGuard();
@@ -685,7 +821,7 @@ jobs:
             done
           fi
 
-      - name: 8. Configure Gradle, Mirrors & AndroidManifest.xml (VoIP PhoneCall FGS + Lockscreen FullScreenIntent)
+      - name: 8. Configure Gradle, Mirrors & AndroidManifest.xml (SpecialUse FGS + JobScheduler + Lockscreen)
         run: |
           cat << 'EOF' >> android/gradle.properties
 
@@ -776,9 +912,8 @@ jobs:
               "android.permission.SCHEDULE_EXACT_ALARM",
               "android.permission.USE_EXACT_ALARM",
               "android.permission.RECEIVE_BOOT_COMPLETED",
-              "android.permission.MANAGE_OWN_CALLS",
               "android.permission.FOREGROUND_SERVICE",
-              "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
+              "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
               "android.permission.FOREGROUND_SERVICE_DATA_SYNC"
           ]
           perm_xml = "\n".join([f'    <uses-permission android:name="{p}" />' for p in permissions if p not in mf])
@@ -808,6 +943,7 @@ jobs:
                       <intent-filter>
                           <action android:name="id.mil.tniau.whatsappau.ACTION_CALL_DECISION" />
                           <action android:name="id.mil.tniau.whatsappau.ACTION_INLINE_REPLY" />
+                          <action android:name="id.mil.tniau.whatsappau.ACTION_TEST_CALL" />
                       </intent-filter>
                   </receiver>
 
@@ -825,7 +961,16 @@ jobs:
                       android:enabled="true"
                       android:exported="false"
                       android:stopWithTask="false"
-                      android:foregroundServiceType="phoneCall|dataSync" />
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Tactical VoIP and incoming call standby service" />
+                  </service>
+
+                  <service
+                      android:name=".RestartJobService"
+                      android:permission="android.permission.BIND_JOB_SERVICE"
+                      android:exported="true" />
 
                   <receiver
                       android:name=".BootReceiver"
@@ -846,7 +991,7 @@ jobs:
               f.write(mf)
           EOF
 
-      - name: 9. Generate Native Tactical Java Classes (Crash-Proof Lockscreen Notification + Anti-Kill Guard)
+      - name: 9. Generate Native Tactical Java Classes (Lockscreen Call + CPU/WiFi WakeLock + JobScheduler)
         run: |
           JAVA_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$JAVA_DIR"
@@ -857,8 +1002,10 @@ jobs:
 
           import android.Manifest;
           import android.app.Activity;
+          import android.app.AlarmManager;
           import android.app.KeyguardManager;
           import android.app.NotificationManager;
+          import android.app.PendingIntent;
           import android.app.PictureInPictureParams;
           import android.content.ContentValues;
           import android.content.Context;
@@ -1069,11 +1216,16 @@ jobs:
                   try {
                       FirebaseMessaging.getInstance().getToken().addOnSuccessListener(token -> {
                           if (token != null && !token.trim().isEmpty()) {
+                              String clean = token.trim();
                               getSharedPreferences("waau_prefs", MODE_PRIVATE)
                                   .edit()
-                                  .putString("fcm_token", token.trim())
+                                  .putString("fcm_token", clean)
                                   .apply();
-                              evalJs("window.__WAAU_FCM_TOKEN__='" + escapeJs(token.trim()) + "';window.dispatchEvent(new CustomEvent('waau-fcm-token',{detail:{token:'" + escapeJs(token.trim()) + "'}}));");
+                              evalJs(
+                                  "try{localStorage.setItem('fcm_token','" + escapeJs(clean) + "');localStorage.setItem('fcmToken','" + escapeJs(clean) + "');}catch(e){};" +
+                                  "window.__WAAU_FCM_TOKEN__='" + escapeJs(clean) + "';" +
+                                  "window.dispatchEvent(new CustomEvent('waau-fcm-token',{detail:{token:'" + escapeJs(clean) + "'}}));"
+                              );
                           }
                       });
                   } catch (Exception ignored) {}
@@ -1253,6 +1405,7 @@ jobs:
                       } else {
                           startService(svc);
                       }
+                      RestartJobService.scheduleRestartJob(this, 2000L);
                   } catch (Exception ignored) {}
               }
 
@@ -1389,6 +1542,30 @@ jobs:
 
               public class AndroidBridge {
                   @JavascriptInterface
+                  public void scheduleTestIncomingCall(int delaySeconds) {
+                      try {
+                          AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                          if (am == null) return;
+                          Intent testIntent = new Intent(MainActivity.this, CallActionReceiver.class);
+                          testIntent.setAction(CallActionReceiver.ACTION_TEST_CALL);
+                          PendingIntent pi = PendingIntent.getBroadcast(
+                              MainActivity.this, 888, testIntent,
+                              PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                          );
+                          long triggerAt = System.currentTimeMillis() + (Math.max(2, delaySeconds) * 1000L);
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                              PendingIntent showPi = PendingIntent.getActivity(
+                                  MainActivity.this, 889, new Intent(MainActivity.this, MainActivity.class),
+                                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                              );
+                              am.setAlarmClock(new AlarmManager.AlarmClockInfo(triggerAt, showPi), pi);
+                          } else {
+                              am.setExact(AlarmManager.RTC_WAKEUP, triggerAt, pi);
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+
+                  @JavascriptInterface
                   public String getSystemReadiness() {
                       try {
                           NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
@@ -1447,8 +1624,13 @@ jobs:
 
                   @JavascriptInterface
                   public void onIncomingCall(String callerName, String callerNrp) {
+                      onIncomingCall(callerName, callerNrp, "audio");
+                  }
+
+                  @JavascriptInterface
+                  public void onIncomingCall(String callerName, String callerNrp, String callType) {
                       if (!isAppInForeground && !MyFirebaseMessagingService.isCallerRejected(callerNrp)) {
-                          MyFirebaseMessagingService.presentIncomingCall(MainActivity.this, callerName, callerNrp, "audio");
+                          MyFirebaseMessagingService.presentIncomingCall(MainActivity.this, callerName, callerNrp, callType);
                       }
                   }
 
@@ -1677,12 +1859,23 @@ jobs:
           public class CallActionReceiver extends BroadcastReceiver {
               public static final String ACTION_CALL_DECISION = "id.mil.tniau.whatsappau.ACTION_CALL_DECISION";
               public static final String ACTION_INLINE_REPLY = "id.mil.tniau.whatsappau.ACTION_INLINE_REPLY";
+              public static final String ACTION_TEST_CALL = "id.mil.tniau.whatsappau.ACTION_TEST_CALL";
               public static final String KEY_TEXT_REPLY = "key_waau_inline_reply";
 
               @Override
               public void onReceive(Context context, Intent intent) {
                   if (intent == null) return;
                   String actionType = intent.getAction();
+
+                  if (ACTION_TEST_CALL.equals(actionType)) {
+                      MyFirebaseMessagingService.presentIncomingCall(
+                          context,
+                          "TES PANGGILAN LAYAR KUNCI",
+                          "000000",
+                          "audio"
+                      );
+                      return;
+                  }
 
                   if (ACTION_INLINE_REPLY.equals(actionType)) {
                       Bundle remoteInput = RemoteInput.getResultsFromIntent(intent);
@@ -1762,7 +1955,7 @@ jobs:
           }
           EOF
 
-          # C. MyFirebaseMessagingService.java (Bebas CallStyle Exception + Guaranteed Notify & FullScreen Launch)
+          # C. MyFirebaseMessagingService.java
           cat << 'EOF' > "$JAVA_DIR/MyFirebaseMessagingService.java"
           package id.mil.tniau.whatsappau;
 
@@ -1791,8 +1984,8 @@ jobs:
           import java.util.concurrent.ConcurrentHashMap;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              public static final String CALL_LOCK_CHANNEL_ID = "waau_lockscreen_call_v11";
-              public static final String MSG_CHANNEL_ID = "waau_messages_v11";
+              public static final String CALL_LOCK_CHANNEL_ID = "waau_lockscreen_call_v12";
+              public static final String MSG_CHANNEL_ID = "waau_messages_v12";
 
               private static volatile MediaPlayer activeMediaPlayer = null;
               private static volatile Vibrator activeVibrator = null;
@@ -1847,19 +2040,26 @@ jobs:
               public void onMessageReceived(RemoteMessage remoteMessage) {
                   super.onMessageReceived(remoteMessage);
                   Map<String, String> data = remoteMessage.getData();
-                  if (data == null || data.isEmpty()) return;
+                  String type = data != null ? data.getOrDefault("type", "") : "";
+                  String callerName = data != null ? data.getOrDefault("callerName", data.getOrDefault("senderName", "Personel TNI AU")) : "Personel TNI AU";
+                  String callerNrp = data != null ? data.getOrDefault("callerNrp", data.getOrDefault("senderNrp", "")) : "";
+                  String callType = data != null ? data.getOrDefault("callType", "audio") : "audio";
 
-                  String type = data.getOrDefault("type", "");
-                  String callerName = data.getOrDefault("callerName", data.getOrDefault("senderName", "Personel TNI AU"));
-                  String callerNrp = data.getOrDefault("callerNrp", data.getOrDefault("senderNrp", ""));
-                  String callType = data.getOrDefault("callType", "audio");
+                  if (remoteMessage.getNotification() != null && type.isEmpty()) {
+                      String nTitle = remoteMessage.getNotification().getTitle();
+                      String nBody = remoteMessage.getNotification().getBody();
+                      if (nTitle != null && !nTitle.isEmpty()) callerName = nTitle;
+                      if (nBody != null && (nBody.toLowerCase().contains("panggilan") || nBody.toLowerCase().contains("call"))) {
+                          type = "call";
+                      }
+                  }
 
                   if ("call".equalsIgnoreCase(type) || "incoming_call".equalsIgnoreCase(type)) {
                       presentIncomingCall(getApplicationContext(), callerName, callerNrp, callType);
                   } else if ("cancel_call".equalsIgnoreCase(type) || "end_call".equalsIgnoreCase(type)) {
                       cancelHeldAndActiveCall(getApplicationContext());
                   } else {
-                      String body = data.getOrDefault("body", data.getOrDefault("message", "Pesan taktis baru diterima"));
+                      String body = data != null ? data.getOrDefault("body", data.getOrDefault("message", "Pesan taktis baru diterima")) : "Pesan taktis baru diterima";
                       showMessageNotificationStatic(getApplicationContext(), callerName, callerNrp, body);
                   }
               }
@@ -1910,7 +2110,6 @@ jobs:
                   fullScreenIntent.putExtra("callerNrp", safeNrp);
                   fullScreenIntent.putExtra("callType", safeType);
 
-                  // 1. Posting Notifikasi Layar Kunci Standar CATEGORY_CALL (Tanpa CallStyle agar tidak pernah throw exception)
                   try {
                       NotificationManager manager = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
 
@@ -1976,7 +2175,6 @@ jobs:
                       }
                   } catch (Throwable ignored) {}
 
-                  // 2. Luncurkan Langsung Layar Swa Bhuwana Paksa di Atas Layar Kunci
                   try {
                       if (Build.VERSION.SDK_INT >= 34) {
                           ActivityOptions opts = ActivityOptions.makeBasic();
@@ -2500,7 +2698,7 @@ jobs:
           }
           EOF
 
-          # E. KeepAliveService.java (PhoneCall VoIP FGS + Doze-Exempt AlarmClock Watchdog)
+          # E. KeepAliveService.java (SpecialUse FGS + CPU/WiFi WakeLock + JobScheduler Anti-Kill)
           cat << 'EOF' > "$JAVA_DIR/KeepAliveService.java"
           package id.mil.tniau.whatsappau;
 
@@ -2513,16 +2711,64 @@ jobs:
           import android.content.Context;
           import android.content.Intent;
           import android.content.pm.ServiceInfo;
+          import android.net.wifi.WifiManager;
           import android.os.Build;
           import android.os.IBinder;
+          import android.os.PowerManager;
           import androidx.core.app.NotificationCompat;
 
           public class KeepAliveService extends Service {
               private static final String CHANNEL_ID = "waau_tactical_standby";
+              private PowerManager.WakeLock cpuWakeLock = null;
+              private WifiManager.WifiLock wifiLock = null;
+
+              private void acquireStandbyLocks() {
+                  try {
+                      PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                      if (pm != null) {
+                          if (cpuWakeLock == null) {
+                              cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WhatsappAU:StandbyCpuLock");
+                          }
+                          if (!cpuWakeLock.isHeld()) {
+                              cpuWakeLock.acquire();
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+
+                  try {
+                      WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                      if (wm != null) {
+                          if (wifiLock == null) {
+                              int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                                  ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                  : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                              wifiLock = wm.createWifiLock(mode, "WhatsappAU:StandbyWifiLock");
+                          }
+                          if (!wifiLock.isHeld()) {
+                              wifiLock.acquire();
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              private void releaseStandbyLocks() {
+                  try {
+                      if (cpuWakeLock != null && cpuWakeLock.isHeld()) {
+                          cpuWakeLock.release();
+                      }
+                  } catch (Throwable ignored) {}
+                  try {
+                      if (wifiLock != null && wifiLock.isHeld()) {
+                          wifiLock.release();
+                      }
+                  } catch (Throwable ignored) {}
+              }
 
               @Override
               public int onStartCommand(Intent intent, int flags, int startId) {
                   try {
+                      acquireStandbyLocks();
+
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                           NotificationChannel ch = new NotificationChannel(
                               CHANNEL_ID,
@@ -2546,17 +2792,14 @@ jobs:
                           .build();
 
                       if (Build.VERSION.SDK_INT >= 34) {
-                          try {
-                              startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL | ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-                          } catch (Throwable t) {
-                              startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-                          }
+                          startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
                       } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                           startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
                       } else {
                           startForeground(101, notif);
                       }
                       scheduleWatchdogAlarm();
+                      RestartJobService.scheduleRestartJob(this, 15000L);
                   } catch (Throwable ignored) {}
                   return START_STICKY;
               }
@@ -2588,6 +2831,7 @@ jobs:
               @Override
               public void onTaskRemoved(Intent rootIntent) {
                   scheduleWatchdogAlarm();
+                  RestartJobService.scheduleRestartJob(this, 1500L);
                   try {
                       Intent broadcast = new Intent(this, BootReceiver.class);
                       broadcast.setAction("id.mil.tniau.whatsappau.RESTART_SERVICE");
@@ -2597,13 +2841,74 @@ jobs:
               }
 
               @Override
+              public void onDestroy() {
+                  releaseStandbyLocks();
+                  RestartJobService.scheduleRestartJob(this, 1500L);
+                  super.onDestroy();
+              }
+
+              @Override
               public IBinder onBind(Intent intent) {
                   return null;
               }
           }
           EOF
 
-          # F. BootReceiver.java
+          # F. RestartJobService.java (System JobScheduler Anti-Swipe Kill)
+          cat << 'EOF' > "$JAVA_DIR/RestartJobService.java"
+          package id.mil.tniau.whatsappau;
+
+          import android.app.job.JobInfo;
+          import android.app.job.JobParameters;
+          import android.app.job.JobScheduler;
+          import android.app.job.JobService;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Build;
+
+          public class RestartJobService extends JobService {
+              private static final int JOB_ID = 9421;
+
+              public static void scheduleRestartJob(Context ctx, long delayMs) {
+                  try {
+                      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return;
+                      JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+                      if (js == null) return;
+                      ComponentName comp = new ComponentName(ctx, RestartJobService.class);
+                      JobInfo.Builder builder = new JobInfo.Builder(JOB_ID, comp)
+                          .setMinimumLatency(Math.max(1000L, delayMs))
+                          .setOverrideDeadline(Math.max(2500L, delayMs + 2000L))
+                          .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                          .setPersisted(true);
+                      js.schedule(builder.build());
+                  } catch (Throwable ignored) {}
+              }
+
+              @Override
+              public boolean onStartJob(JobParameters params) {
+                  try {
+                      Intent svc = new Intent(this, KeepAliveService.class);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          startForegroundService(svc);
+                      } else {
+                          startService(svc);
+                      }
+                  } catch (Throwable ignored) {}
+                  scheduleRestartJob(this, 30000L);
+                  jobFinished(params, false);
+                  return false;
+              }
+
+              @Override
+              public boolean onStopJob(JobParameters params) {
+                  scheduleRestartJob(this, 2000L);
+                  return true;
+              }
+          }
+          EOF
+
+          # G. BootReceiver.java
           cat << 'EOF' > "$JAVA_DIR/BootReceiver.java"
           package id.mil.tniau.whatsappau;
 
@@ -2622,6 +2927,7 @@ jobs:
                       } else {
                           context.startService(svc);
                       }
+                      RestartJobService.scheduleRestartJob(context, 15000L);
                   } catch (Throwable ignored) {}
               }
           }
