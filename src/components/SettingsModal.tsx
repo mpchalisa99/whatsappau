@@ -21,6 +21,7 @@ export interface PrivacySettings {
   readReceipts: boolean;
   showOnline: boolean;
   soundEnabled: boolean;
+  secureScreen?: boolean;
 }
 
 interface SettingsModalProps {
@@ -336,6 +337,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <>
                 <div
                   onClick={() =>
+                    onUpdatePrivacy({ ...privacySettings, showOnline: !privacySettings.showOnline })
+                  }
+                  className={`flex items-center justify-between p-3.5 rounded-xl cursor-pointer transition-colors ${
+                    darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-100'
+                  }`}
+                >
+                  <div className="flex items-center gap-3.5 pr-3">
+                    <Shield className="w-5 h-5 text-[#00A884] flex-shrink-0" />
+                    <div>
+                      <h4 className="text-sm font-semibold">Status Online &amp; Kehadiran</h4>
+                      <p className="text-xs text-gray-400">Tampilkan status online ke personel lain</p>
+                    </div>
+                  </div>
+                  <span
+                    className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors flex-shrink-0 ${
+                      privacySettings.showOnline ? 'bg-[#00A884] justify-end' : 'bg-gray-500 justify-start'
+                    }`}
+                  >
+                    <span className="w-4 h-4 rounded-full bg-white shadow-md" />
+                  </span>
+                </div>
+
+                <div
+                  onClick={() =>
                     onUpdatePrivacy({ ...privacySettings, readReceipts: !privacySettings.readReceipts })
                   }
                   className={`flex items-center justify-between p-3.5 rounded-xl cursor-pointer transition-colors ${
@@ -376,6 +401,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <span
                     className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors flex-shrink-0 ${
                       privacySettings.soundEnabled ? 'bg-[#00A884] justify-end' : 'bg-gray-500 justify-start'
+                    }`}
+                  >
+                    <span className="w-4 h-4 rounded-full bg-white shadow-md" />
+                  </span>
+                </div>
+
+                <div
+                  onClick={() =>
+                    onUpdatePrivacy({ ...privacySettings, secureScreen: !privacySettings.secureScreen })
+                  }
+                  className={`flex items-center justify-between p-3.5 rounded-xl cursor-pointer transition-colors ${
+                    darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-100'
+                  }`}
+                >
+                  <div className="flex items-center gap-3.5 pr-3">
+                    <Lock className="w-5 h-5 text-amber-400 flex-shrink-0" />
+                    <div>
+                      <h4 className="text-sm font-semibold">Kunci Layar Privasi (Anti Screenshot)</h4>
+                      <p className="text-xs text-gray-400">Cegah tangkapan layar pada aplikasi Android</p>
+                    </div>
+                  </div>
+                  <span
+                    className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors flex-shrink-0 ${
+                      privacySettings.secureScreen ? 'bg-[#00A884] justify-end' : 'bg-gray-500 justify-start'
                     }`}
                   >
                     <span className="w-4 h-4 rounded-full bg-white shadow-md" />

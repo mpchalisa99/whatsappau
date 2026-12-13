@@ -74,6 +74,7 @@ export default function App() {
       readReceipts: true,
       showOnline: true,
       soundEnabled: true,
+      secureScreen: false,
     })
   );
 
@@ -176,6 +177,10 @@ export default function App() {
   useEffect(() => {
     privacySettingsRef.current = privacySettings;
     localStorage.setItem('wau_privacy_settings', JSON.stringify(privacySettings));
+    p2pManager.setShowOnlinePresence(privacySettings.showOnline);
+    try {
+      (window as any).AndroidBridge?.setSecureScreen?.(Boolean(privacySettings.secureScreen));
+    } catch (e) {}
   }, [privacySettings]);
 
   // Persistence
@@ -304,25 +309,31 @@ export default function App() {
       };
     });
 
-    void p2pManager.ensureCallReadyGate(750, 3200).then(() => {
-      if (readyGateTokenRef.current !== token) return;
-      const cur = incomingCallRef.current;
-      if (!cur || normalizeNrp(cur.callerNrp) !== cleanCaller) return;
-      if (p2pManager.isCallerRecentlyRejected(cleanCaller)) {
-        setIncomingCall(null);
-        return;
-      }
+    void p2pManager
+      .ensureCallReadyGate(750, 3200, {
+        callerName,
+        callerNrp,
+        callType: isVideo ? 'video' : 'audio',
+      })
+      .then(() => {
+        if (readyGateTokenRef.current !== token) return;
+        const cur = incomingCallRef.current;
+        if (!cur || normalizeNrp(cur.callerNrp) !== cleanCaller) return;
+        if (p2pManager.isCallerRecentlyRejected(cleanCaller)) {
+          setIncomingCall(null);
+          return;
+        }
 
-      setIncomingCall((latest) =>
-        latest && normalizeNrp(latest.callerNrp) === cleanCaller
-          ? { ...latest, isSystemReady: true }
-          : latest
-      );
+        setIncomingCall((latest) =>
+          latest && normalizeNrp(latest.callerNrp) === cleanCaller
+            ? { ...latest, isSystemReady: true }
+            : latest
+        );
 
-      if (privacySettingsRef.current.soundEnabled) {
-        soundManager.startIncomingRingtone();
-      }
-    });
+        if (privacySettingsRef.current.soundEnabled) {
+          soundManager.startIncomingRingtone();
+        }
+      });
   };
 
   // Initialize PeerJS ONLY when currentUser.id changes
@@ -499,6 +510,17 @@ export default function App() {
         setChats((prev) =>
           prev.map((c) => (c.id === peerNrp ? { ...c, isOnline } : c))
         );
+      },
+      onDisappearingChanged: (peerNrp, seconds) => {
+        setChats((prev) =>
+          prev.map((c) => (c.id === peerNrp ? { ...c, disappearingSeconds: seconds } : c))
+        );
+      },
+      onStatusReceived: (incomingStatus) => {
+        setStatuses((prev) => {
+          if (prev.some((s) => s.id === incomingStatus.id)) return prev;
+          return [incomingStatus, ...prev];
+        });
       },
       onContactDiscovered: (discoveredContact) => {
         setOnlinePeers((prev) => ({ ...prev, [discoveredContact.id]: true }));
@@ -774,6 +796,28 @@ export default function App() {
 
   const handleForwardMessage = async (msg: Message, targetChatId: string) => {
     try {
+      const targetExists = chatsRef.current.some((c) => c.id === targetChatId);
+      if (!targetExists) {
+        const contact = contactsRef.current.find((c) => c.id === targetChatId);
+        if (contact) {
+          const newChat: Chat = {
+            id: contact.id,
+            isGroup: false,
+            name: contact.name,
+            rank: contact.rank,
+            unit: contact.unit,
+            avatar: contact.avatar,
+            lastMessage: buildPreviewLabel(msg),
+            lastMessageTime: Date.now(),
+            lastSenderId: 'ME',
+            lastMessageStatus: 'sent',
+            lastMessageType: msg.type,
+            unreadCount: 0,
+            isOnline: contact.isOnline,
+          };
+          setChats((prev) => [newChat, ...prev]);
+        }
+      }
       await dispatchMessageToChat(targetChatId, msg.text, msg.type, {
         isForwarded: true,
         mediaUrl: msg.mediaUrl,
@@ -860,10 +904,28 @@ export default function App() {
     }
   };
 
-  // Real Answer Incoming Call (works from both IncomingCallModal Terima button & AndroidBridge)
-  const handleAcceptIncomingCall = async () => {
+  // Real Answer Incoming Call (works from IncomingCallModal Terima button, IncomingCallActivity, & notification)
+  const handleAcceptIncomingCall = async (
+    callerNrpOverride?: string,
+    callerNameOverride?: string,
+    callTypeOverride?: string
+  ) => {
     const currentIncoming = incomingCallRef.current;
-    if (!currentIncoming) return;
+    const targetNrp = normalizeNrp(currentIncoming?.callerNrp || callerNrpOverride || '');
+    if (!targetNrp) return;
+
+    const matchedContact = contactsRef.current.find((c) => normalizeNrp(c.id) === targetNrp);
+    const resolvedName =
+      currentIncoming?.callerName ||
+      callerNameOverride ||
+      matchedContact?.name ||
+      `Prajurit (${targetNrp})`;
+    const resolvedRank = currentIncoming?.callerRank || matchedContact?.rank || 'Prajurit AU';
+    const resolvedAvatar = currentIncoming?.callerAvatar || matchedContact?.avatar || '';
+    const isVideoCall =
+      currentIncoming !== null
+        ? currentIncoming.isVideo
+        : callTypeOverride === 'video';
 
     readyGateTokenRef.current++;
     soundManager.stopAllRingtones();
@@ -875,27 +937,27 @@ export default function App() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
-        video: currentIncoming.isVideo,
+        video: isVideoCall,
       });
 
       callConnectedAtRef.current = null;
       p2pManager.answerIncomingCall(stream);
-      void p2pManager.sendCallSignal(currentIncoming.callerNrp, 'ANSWERED');
+      void p2pManager.sendCallSignal(targetNrp, 'ANSWERED');
       try {
-        (window as any).AndroidBridge?.setCallState?.(true, currentIncoming.isVideo);
+        (window as any).AndroidBridge?.setCallState?.(true, isVideoCall);
         (window as any).AndroidBridge?.onCallConnectionReady?.(
-          currentIncoming.callerName,
-          currentIncoming.callerNrp,
-          currentIncoming.isVideo ? 'video' : 'audio'
+          resolvedName,
+          targetNrp,
+          isVideoCall ? 'video' : 'audio'
         );
       } catch (e) {}
 
       setActiveCall({
-        peerNrp: currentIncoming.callerNrp,
-        peerName: currentIncoming.callerName,
-        rank: currentIncoming.callerRank,
-        avatar: currentIncoming.callerAvatar,
-        type: currentIncoming.isVideo ? 'video' : 'voice',
+        peerNrp: targetNrp,
+        peerName: resolvedName,
+        rank: resolvedRank,
+        avatar: resolvedAvatar,
+        type: isVideoCall ? 'video' : 'voice',
         direction: 'incoming',
         callStatus: 'connecting',
         localStream: stream,
@@ -905,40 +967,50 @@ export default function App() {
       setIncomingCall(null);
     } catch (err) {
       console.error('Failed to get media for answering call:', err);
-      handleRejectIncomingCall();
+      handleRejectIncomingCall(targetNrp);
     }
   };
 
-  // Real Reject Incoming Call (marks caller rejected so PeerJS retries don't re-open modal)
-  const handleRejectIncomingCall = () => {
+  // Real Reject Incoming Call (marks caller rejected in both JS & Android native so retries never re-open UI)
+  const handleRejectIncomingCall = (callerNrpOverride?: string) => {
     const currentIncoming = incomingCallRef.current;
-    if (!currentIncoming) return;
+    const targetNrp = normalizeNrp(currentIncoming?.callerNrp || callerNrpOverride || '');
+    if (!currentIncoming && !targetNrp) return;
 
     readyGateTokenRef.current++;
-    p2pManager.markCallerRejected(currentIncoming.callerNrp);
+    if (targetNrp) {
+      p2pManager.markCallerRejected(targetNrp);
+    }
     soundManager.stopAllRingtones();
     try {
+      if (targetNrp) {
+        (window as any).AndroidBridge?.markCallRejected?.(targetNrp);
+      }
       (window as any).AndroidBridge?.stopRingtone?.();
       (window as any).AndroidBridge?.dismissCallNotification?.();
       (window as any).AndroidBridge?.setCallState?.(false, false);
       (window as any).AndroidBridge?.setOutgoingTarget?.('');
     } catch (e) {}
-    void p2pManager.sendCallSignal(currentIncoming.callerNrp, 'HANGUP');
+    if (targetNrp) {
+      void p2pManager.sendCallSignal(targetNrp, 'HANGUP');
+    }
     p2pManager.cleanupCallTracks();
 
-    const record: CallRecord = {
-      id: 'call-' + Date.now(),
-      peerId: currentIncoming.callerNrp,
-      name: currentIncoming.callerName,
-      rank: currentIncoming.callerRank,
-      avatar: currentIncoming.callerAvatar,
-      type: currentIncoming.isVideo ? 'video' : 'voice',
-      direction: 'missed',
-      status: 'rejected',
-      timestamp: Date.now(),
-      durationSec: 0,
-    };
-    setCalls((prev) => [record, ...prev]);
+    if (currentIncoming) {
+      const record: CallRecord = {
+        id: 'call-' + Date.now(),
+        peerId: currentIncoming.callerNrp,
+        name: currentIncoming.callerName,
+        rank: currentIncoming.callerRank,
+        avatar: currentIncoming.callerAvatar,
+        type: currentIncoming.isVideo ? 'video' : 'voice',
+        direction: 'missed',
+        status: 'rejected',
+        timestamp: Date.now(),
+        durationSec: 0,
+      };
+      setCalls((prev) => [record, ...prev]);
+    }
     setIncomingCall(null);
   };
 
@@ -985,19 +1057,34 @@ export default function App() {
   endRef.current = handleEndActiveCall;
 
   useEffect(() => {
-    (window as any).__WAAU_NATIVE_ANSWER__ = () => {
-      void acceptRef.current();
+    (window as any).__WAAU_NATIVE_ANSWER__ = (
+      callerNrp?: string,
+      callerName?: string,
+      callType?: string
+    ) => {
+      void acceptRef.current(callerNrp, callerName, callType);
     };
-    (window as any).__WAAU_NATIVE_REJECT__ = () => {
-      if (incomingCallRef.current) {
-        rejectRef.current();
+    (window as any).__WAAU_NATIVE_REJECT__ = (callerNrp?: string) => {
+      if (incomingCallRef.current || callerNrp) {
+        rejectRef.current(callerNrp);
       } else if (activeCallRef.current) {
         endRef.current();
       }
     };
+    const handleUnifiedDecisionEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (!detail || !detail.decision) return;
+      if (detail.decision === 'reject') {
+        rejectRef.current(detail.callerNrp);
+      } else if (detail.decision === 'answer') {
+        void acceptRef.current(detail.callerNrp, detail.callerName, detail.callType);
+      }
+    };
+    window.addEventListener('waau-native-call-decision', handleUnifiedDecisionEvent);
     return () => {
       delete (window as any).__WAAU_NATIVE_ANSWER__;
       delete (window as any).__WAAU_NATIVE_REJECT__;
+      window.removeEventListener('waau-native-call-decision', handleUnifiedDecisionEvent);
     };
   }, []);
 
@@ -1077,7 +1164,22 @@ export default function App() {
             }
             isPeerTyping={typingPeers[activeChat.id] || false}
             darkMode={darkMode}
-            forwardTargets={chats.filter((c) => c.id !== activeChat.id)}
+            forwardTargets={[
+              ...chats.filter((c) => c.id !== activeChat.id),
+              ...contacts
+                .filter((ct) => ct.id !== activeChat.id && !chats.some((c) => c.id === ct.id))
+                .map((ct) => ({
+                  id: ct.id,
+                  isGroup: false,
+                  name: ct.name,
+                  rank: ct.rank,
+                  unit: ct.unit,
+                  avatar: ct.avatar,
+                  lastMessage: '',
+                  unreadCount: 0,
+                  isOnline: ct.isOnline,
+                })),
+            ]}
             onBack={() => setActiveChatId(null)}
             onSendMessage={handleSendMessage}
             onTypingChange={(isTyping, mode = 'typing') => {
@@ -1178,6 +1280,9 @@ export default function App() {
                   c.id === activeChatId ? { ...c, disappearingSeconds: seconds } : c
                 )
               );
+              if (!activeChat.isGroup) {
+                p2pManager.sendDisappearingSetting(activeChatId, seconds);
+              }
             }}
             onAddReaction={(msgId, emoji) => {
               setMessagesMap((prev) => ({
@@ -1337,7 +1442,13 @@ export default function App() {
               statuses={statuses}
               currentUser={currentUser}
               darkMode={darkMode}
-              onAddStatus={(st) => setStatuses((prev) => [st, ...prev])}
+              onAddStatus={(st) => {
+                setStatuses((prev) => [st, ...prev]);
+                p2pManager.broadcastStatus(
+                  st,
+                  contactsRef.current.map((c) => c.id)
+                );
+              }}
               onMarkViewed={(id) =>
                 setStatuses((prev) => prev.map((s) => (s.id === id ? { ...s, viewed: true } : s)))
               }

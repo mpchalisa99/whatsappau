@@ -117,8 +117,7 @@ export const StatusTab: React.FC<StatusTabProps> = ({
 
       {/* Top Header */}
       <header
-        style={{ paddingTop: 'max(env(safe-area-inset-top), 20px)' }}
-        className={`flex items-center justify-between px-3 pb-3 border-b ${
+        className={`flex items-center justify-between px-3 pt-3 pb-3 border-b shrink-0 ${
           darkMode ? 'bg-[#111B21] border-[#222D34]' : 'bg-white border-gray-200'
         }`}
       >

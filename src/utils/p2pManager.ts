@@ -1,5 +1,5 @@
 import Peer, { DataConnection, MediaConnection } from 'peerjs';
-import { UserProfile, Message, CallAction } from '../types';
+import { UserProfile, Message, CallAction, StatusStory } from '../types';
 import {
   derivePairAesKey,
   encryptMessage,
@@ -104,6 +104,7 @@ export class P2PManager {
   private bgLockRelease: (() => void) | null = null;
 
   private rejectedCallers: Map<string, number> = new Map();
+  private showOnlinePresence: boolean = true;
 
   private onMessageCallback?: (nrp: string, message: Message) => void;
   private onMessageStatusCallback?: (nrp: string, msgId: string, status: 'sent' | 'delivered' | 'read') => void;
@@ -112,6 +113,8 @@ export class P2PManager {
   private onMessageReactionCallback?: (nrp: string, msgId: string, emoji: string, userId: string, userName: string) => void;
   private onTypingStatusCallback?: (nrp: string, isTyping: boolean, mode?: 'typing' | 'recording') => void;
   private onPeerPresenceCallback?: (nrp: string, isOnline: boolean) => void;
+  private onDisappearingChangedCallback?: (nrp: string, seconds: number) => void;
+  private onStatusReceivedCallback?: (status: StatusStory) => void;
   private onContactDiscoveredCallback?: (profile: UserProfile) => void;
   private onConnectionStatusCallback?: (status: 'connected' | 'connecting' | 'disconnected') => void;
   private onIncomingCallCallback?: (call: MediaConnection, callerNrp: string, isVideo: boolean) => void;
@@ -248,11 +251,30 @@ export class P2PManager {
     if (!clean) return false;
     const ts = this.rejectedCallers.get(clean);
     if (!ts) return false;
-    if (Date.now() - ts > 12000) {
+    if (Date.now() - ts > 25000) {
       this.rejectedCallers.delete(clean);
       return false;
     }
     return true;
+  }
+
+  public setShowOnlinePresence(showOnline: boolean) {
+    this.showOnlinePresence = showOnline;
+    if (!showOnline && this.myProfile) {
+      this.connections.forEach((conn) => {
+        if (this.isDataConnHealthy(conn)) {
+          try {
+            conn.send({
+              type: 'WAU_PRESENCE_PRIVACY',
+              fromNrp: this.myNrp,
+              showOnline: false,
+            });
+          } catch (e) {}
+        }
+      });
+    } else if (showOnline && this.myProfile) {
+      this.updateLocalProfile(this.myProfile);
+    }
   }
 
   public waitForPeerOpenAndNotifyReady(
@@ -304,7 +326,11 @@ export class P2PManager {
     }, 100);
   }
 
-  public ensureCallReadyGate(minDisplayMs: number = 750, maxWaitMs: number = 3200): Promise<boolean> {
+  public ensureCallReadyGate(
+    minDisplayMs: number = 750,
+    maxWaitMs: number = 3200,
+    callMeta?: { callerName?: string; callerNrp?: string; callType?: string }
+  ): Promise<boolean> {
     const start = Date.now();
     const peer = this.peerRef.current;
     if (peer && peer.disconnected) {
@@ -321,6 +347,18 @@ export class P2PManager {
         const curPeer = this.peerRef.current;
         const isPeerOnline = Boolean(curPeer && curPeer.open && !curPeer.disconnected);
         if ((isPeerOnline && elapsed >= minDisplayMs) || elapsed >= maxWaitMs) {
+          if (callMeta) {
+            try {
+              const bridge = (window as any).AndroidBridge;
+              if (bridge && typeof bridge.onCallSystemReady === 'function') {
+                bridge.onCallSystemReady(
+                  callMeta.callerName || 'Panggilan Masuk',
+                  callMeta.callerNrp || '',
+                  callMeta.callType || 'audio'
+                );
+              }
+            } catch (e) {}
+          }
           resolve(isPeerOnline);
           return;
         }
@@ -680,6 +718,8 @@ export class P2PManager {
       onMessageReaction?: (nrp: string, msgId: string, emoji: string, userId: string, userName: string) => void;
       onTypingStatus?: (nrp: string, isTyping: boolean, mode?: 'typing' | 'recording') => void;
       onPeerPresence?: (nrp: string, isOnline: boolean) => void;
+      onDisappearingChanged?: (nrp: string, seconds: number) => void;
+      onStatusReceived?: (status: StatusStory) => void;
       onContactDiscovered: (profile: UserProfile) => void;
       onConnectionStatus: (status: 'connected' | 'connecting' | 'disconnected') => void;
       onIncomingCall: (call: MediaConnection, callerNrp: string, isVideo: boolean) => void;
@@ -698,6 +738,8 @@ export class P2PManager {
     this.onMessageReactionCallback = callbacks.onMessageReaction;
     this.onTypingStatusCallback = callbacks.onTypingStatus;
     this.onPeerPresenceCallback = callbacks.onPeerPresence;
+    this.onDisappearingChangedCallback = callbacks.onDisappearingChanged;
+    this.onStatusReceivedCallback = callbacks.onStatusReceived;
     this.onContactDiscoveredCallback = callbacks.onContactDiscovered;
     this.onConnectionStatusCallback = callbacks.onConnectionStatus;
     this.onIncomingCallCallback = callbacks.onIncomingCall;
@@ -731,6 +773,8 @@ export class P2PManager {
             rank: profile.rank,
             unit: profile.unit,
             avatar: profile.avatar,
+            statusText: profile.statusText || '',
+            showOnline: this.showOnlinePresence,
           });
         } catch (e) {}
       }
@@ -1345,8 +1389,9 @@ export class P2PManager {
       }
 
       if (data && data.type === 'WAU_PROFILE_SYNC') {
+        const peerVisible = data.showOnline !== false;
         if (peerNrp) {
-          this.onPeerPresenceCallback?.(peerNrp, true);
+          this.onPeerPresenceCallback?.(peerNrp, peerVisible);
         }
         if (this.onContactDiscoveredCallback && peerNrp) {
           this.onContactDiscoveredCallback({
@@ -1355,9 +1400,43 @@ export class P2PManager {
             rank: data.rank || 'Prajurit AU',
             unit: data.unit || 'Satuan P2P',
             avatar: data.avatar || '',
-            statusText: 'Terhubung P2P',
-            isOnline: true,
+            statusText: data.statusText || 'Terhubung P2P',
+            isOnline: peerVisible,
           });
+        }
+        return;
+      }
+
+      if (data && data.type === 'WAU_PRESENCE_PRIVACY') {
+        if (peerNrp) {
+          this.onPeerPresenceCallback?.(peerNrp, Boolean(data.showOnline));
+        }
+        return;
+      }
+
+      if (data && data.type === 'WAU_DISAPPEARING') {
+        if (peerNrp && typeof data.seconds === 'number') {
+          this.onDisappearingChangedCallback?.(peerNrp, data.seconds);
+        }
+        return;
+      }
+
+      if (data && data.type === 'WAU_STATUS') {
+        if (peerNrp && data.status && this.onStatusReceivedCallback) {
+          const st: StatusStory = {
+            id: data.status.id || `st-${peerNrp}-${Date.now()}`,
+            userId: peerNrp,
+            userName: data.status.userName || `Prajurit (${peerNrp})`,
+            rank: data.status.rank || 'Prajurit AU',
+            avatar: data.status.avatar || '',
+            timestamp: typeof data.status.timestamp === 'number' ? data.status.timestamp : Date.now(),
+            caption: data.status.caption || '',
+            mediaUrl: data.status.mediaUrl,
+            type: data.status.type === 'image' ? 'image' : 'text',
+            bgColor: data.status.bgColor || '#005C4B',
+            viewed: false,
+          };
+          this.onStatusReceivedCallback(st);
         }
         return;
       }
@@ -1568,6 +1647,8 @@ export class P2PManager {
           rank: activeProfile.rank,
           unit: activeProfile.unit,
           avatar: activeProfile.avatar,
+          statusText: activeProfile.statusText || '',
+          showOnline: this.showOnlinePresence,
         });
       } catch (e) {}
 
@@ -1828,6 +1909,56 @@ export class P2PManager {
       try {
         conn.send(packet);
       } catch (e) {}
+    }
+  }
+
+  public sendDisappearingSetting(peerNrp: string, seconds: number) {
+    const cleanNrp = normalizeNrp(peerNrp);
+    if (!cleanNrp || !this.myNrp) return;
+    const packet = {
+      type: 'WAU_DISAPPEARING',
+      fromNrp: this.myNrp,
+      seconds,
+      timestamp: Date.now(),
+    };
+    const conn = this.connections.get(cleanNrp);
+    if (this.isDataConnHealthy(conn)) {
+      try {
+        conn.send(packet);
+        return;
+      } catch (e) {}
+    }
+    this.outboxQueue.push({ peerNrp: cleanNrp, packet, createdAt: Date.now(), attempts: 0 });
+    this.ensureOutboxRetryLoop();
+  }
+
+  public broadcastStatus(status: StatusStory, targetNrps: string[] = []) {
+    if (!this.myNrp) return;
+    const packet = {
+      type: 'WAU_STATUS',
+      fromNrp: this.myNrp,
+      status,
+      timestamp: Date.now(),
+    };
+    const delivered = new Set<string>();
+    this.connections.forEach((conn, peerNrp) => {
+      if (this.isDataConnHealthy(conn)) {
+        try {
+          conn.send(packet);
+          delivered.add(peerNrp);
+        } catch (e) {}
+      }
+    });
+    targetNrps.forEach((nrp) => {
+      const clean = normalizeNrp(nrp);
+      if (!clean || clean === this.myNrp || delivered.has(clean)) return;
+      if (this.myProfile) {
+        void this.connectToPeer(clean, this.myProfile);
+      }
+      this.outboxQueue.push({ peerNrp: clean, packet, createdAt: Date.now(), attempts: 0 });
+    });
+    if (this.outboxQueue.length > 0) {
+      this.ensureOutboxRetryLoop();
     }
   }
 

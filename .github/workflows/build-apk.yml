@@ -164,9 +164,42 @@ jobs:
             window.__WAAU_ACTIVE_PEER__ = null;
             window.__WAAU_INCOMING_MEDIA_CALLS__ = [];
             window.__WAAU_DATA_CONNECTIONS__ = new Map();
+            window.__WAAU_REJECTED_CALLERS__ = {};
+
+            function normalizeNrpDigits(val) {
+              const raw = String(val || '');
+              const noPrefix = raw.replace(/^wau-nrp-/i, '');
+              const digits = noPrefix.replace(/\D/g, '');
+              return digits || noPrefix.trim();
+            }
+
+            function markRejectedCaller(nrpOrPeer) {
+              const clean = normalizeNrpDigits(nrpOrPeer);
+              if (clean) {
+                window.__WAAU_REJECTED_CALLERS__[clean] = Date.now();
+              }
+            }
+
+            function isRejectedCaller(nrpOrPeer) {
+              const clean = normalizeNrpDigits(nrpOrPeer);
+              if (!clean) return false;
+              const ts = window.__WAAU_REJECTED_CALLERS__[clean];
+              if (!ts) return false;
+              if (Date.now() - ts > 25000) {
+                delete window.__WAAU_REJECTED_CALLERS__[clean];
+                return false;
+              }
+              return true;
+            }
 
             function registerIncomingMediaCall(callObj) {
               if (!callObj) return;
+              if (isRejectedCaller(callObj.peer)) {
+                try { callObj.close(); } catch (e) {}
+                sendRejectSignal(callObj.peer);
+                return;
+              }
+
               window.__WAAU_INCOMING_MEDIA_CALLS__.push(callObj);
               callObj.on('close', function() {
                 window.__WAAU_INCOMING_MEDIA_CALLS__ = window.__WAAU_INCOMING_MEDIA_CALLS__.filter(c => c !== callObj);
@@ -174,24 +207,26 @@ jobs:
 
               const pending = getPendingDecision();
               if (pending && pending.decision === 'reject') {
+                markRejectedCaller(pending.callerNrp || callObj.peer);
                 try { callObj.close(); } catch (e) {}
                 sendRejectSignal(pending.callerNrp || callObj.peer);
                 clearPendingDecision();
               } else if (pending && pending.decision === 'answer') {
                 setTimeout(function() {
-                  executeDecisionNow('answer', pending.callerNrp || callObj.peer);
+                  executeDecisionNow('answer', pending.callerNrp || callObj.peer, pending.callerName || '', pending.callType || '');
                 }, 150);
               }
             }
 
             function sendRejectSignal(targetPeerId) {
-              if (!targetPeerId) return;
-              const conn = window.__WAAU_DATA_CONNECTIONS__.get(String(targetPeerId));
-              if (conn && conn.open) {
-                try {
-                  conn.send({ type: 'call-rejected', reason: 'declined', ts: Date.now() });
-                } catch (e) {}
-              }
+              const clean = normalizeNrpDigits(targetPeerId);
+              if (!clean) return;
+              const hangupPayload = { type: 'CALL_SIGNAL', action: 'HANGUP', fromNrp: '', sentAt: Date.now() };
+              window.__WAAU_DATA_CONNECTIONS__.forEach(function(conn, key) {
+                if (conn && conn.open && (normalizeNrpDigits(key) === clean || normalizeNrpDigits(conn.peer) === clean)) {
+                  try { conn.send(hangupPayload); } catch (e) {}
+                }
+              });
             }
 
             function wrapPeerConstructor(OrigPeer) {
@@ -263,8 +298,14 @@ jobs:
             });
 
             // 4. Penyatuan Eksekusi Tombol TERIMA & TOLAK (Layar Kunci / Notifikasi / UI Web)
-            function savePendingDecision(decision, callerNrp) {
-              const payload = { decision: decision, callerNrp: callerNrp || '', ts: Date.now() };
+            function savePendingDecision(decision, callerNrp, callerName, callType) {
+              const payload = {
+                decision: decision,
+                callerNrp: callerNrp || '',
+                callerName: callerName || '',
+                callType: callType || '',
+                ts: Date.now()
+              };
               window.__WAAU_PENDING_CALL_DECISION__ = payload;
               try { sessionStorage.setItem('__waau_call_decision__', JSON.stringify(payload)); } catch (e) {}
             }
@@ -325,11 +366,26 @@ jobs:
               return false;
             }
 
-            function executeDecisionNow(decision, callerNrp) {
+            function executeDecisionNow(decision, callerNrp, callerName, callType) {
               if (decision === 'reject') {
                 let handled = false;
+                if (callerNrp) markRejectedCaller(callerNrp);
+                try {
+                  if (window.AndroidBridge) {
+                    if (callerNrp && typeof window.AndroidBridge.markCallRejected === 'function') {
+                      window.AndroidBridge.markCallRejected(String(callerNrp));
+                    }
+                    if (typeof window.AndroidBridge.stopRingtone === 'function') {
+                      window.AndroidBridge.stopRingtone();
+                    }
+                    if (typeof window.AndroidBridge.dismissCallNotification === 'function') {
+                      window.AndroidBridge.dismissCallNotification();
+                    }
+                  }
+                } catch (e) {}
                 if (window.__WAAU_INCOMING_MEDIA_CALLS__.length > 0) {
                   window.__WAAU_INCOMING_MEDIA_CALLS__.forEach(c => {
+                    markRejectedCaller(c.peer);
                     try { c.close(); } catch (e) {}
                     sendRejectSignal(c.peer);
                   });
@@ -349,7 +405,7 @@ jobs:
 
               if (decision === 'answer') {
                 if (typeof window.__WAAU_NATIVE_ANSWER__ === 'function') {
-                  window.__WAAU_NATIVE_ANSWER__(callerNrp || '');
+                  window.__WAAU_NATIVE_ANSWER__(callerNrp || '', callerName || '', callType || '');
                   return true;
                 }
                 if (findAndClickButton(['terima', 'jawab', 'answer', 'accept', 'angkat'], 'green')) {
@@ -359,20 +415,29 @@ jobs:
               return false;
             }
 
-            window.__WAAU_DISPATCH_UNIFIED_CALL__ = function(decision, callerNrp) {
+            window.__WAAU_DISPATCH_UNIFIED_CALL__ = function(decision, callerNrp, callerName, callType) {
               try {
                 if (window.AndroidBridge && typeof window.AndroidBridge.stopRingtone === 'function') {
                   window.AndroidBridge.stopRingtone();
                 }
               } catch (e) {}
 
-              savePendingDecision(decision, callerNrp);
+              if (decision === 'reject' && callerNrp) {
+                markRejectedCaller(callerNrp);
+              }
+
+              savePendingDecision(decision, callerNrp, callerName, callType);
 
               window.dispatchEvent(new CustomEvent('waau-native-call-decision', {
-                detail: { decision: decision, callerNrp: callerNrp || '' }
+                detail: {
+                  decision: decision,
+                  callerNrp: callerNrp || '',
+                  callerName: callerName || '',
+                  callType: callType || ''
+                }
               }));
 
-              if (executeDecisionNow(decision, callerNrp)) {
+              if (executeDecisionNow(decision, callerNrp, callerName, callType)) {
                 clearPendingDecision();
                 return;
               }
@@ -381,7 +446,7 @@ jobs:
               const maxAttempts = 60;
               const timer = setInterval(function() {
                 attempts++;
-                if (executeDecisionNow(decision, callerNrp)) {
+                if (executeDecisionNow(decision, callerNrp, callerName, callType)) {
                   clearPendingDecision();
                   clearInterval(timer);
                   return;
@@ -438,7 +503,9 @@ jobs:
               },
               saveBase64File: function(base64Data, fileName, mimeType) {
                 try {
-                  if (window.AndroidBridge && typeof window.AndroidBridge.saveBase64File === 'function') {
+                  if (window.AndroidBridge && typeof window.AndroidBridge.saveFile === 'function') {
+                    window.AndroidBridge.saveFile(String(base64Data), String(fileName || 'file_waau'), String(mimeType || 'application/octet-stream'));
+                  } else if (window.AndroidBridge && typeof window.AndroidBridge.saveBase64File === 'function') {
                     window.AndroidBridge.saveBase64File(String(base64Data), String(fileName || 'file_waau'), String(mimeType || 'application/octet-stream'));
                   }
                 } catch (e) {}
@@ -493,6 +560,8 @@ jobs:
         run: |
           if [ -f "google-services.json" ]; then
             cp google-services.json android/app/google-services.json
+          elif [ -f "public/google-services.json" ]; then
+            cp public/google-services.json android/app/google-services.json
           elif [ -n "${{ secrets.FIREBASE_GOOGLE_SERVICES_JSON }}" ]; then
             echo '${{ secrets.FIREBASE_GOOGLE_SERVICES_JSON }}' > android/app/google-services.json
           else
@@ -500,7 +569,7 @@ jobs:
           fi
 
           LOGO_FILE=""
-          for candidate in "logo.png" "public/logo.png" "src/logo.png" "src/assets/logo.png" "assets/logo.png"; do
+          for candidate in "public/logo-tniau.png" "logo-tniau.png" "logo.png" "public/logo.png" "src/logo.png" "src/assets/logo.png" "assets/logo.png"; do
             if [ -f "$candidate" ]; then
               LOGO_FILE="$candidate"
               break
@@ -730,6 +799,7 @@ jobs:
           import java.util.List;
 
           public class MainActivity extends BridgeActivity {
+              public static volatile MainActivity activeInstance = null;
               public static volatile boolean isAppInForeground = false;
               private static volatile String activeOutgoingNrp = "";
               private static volatile long activeOutgoingTimestamp = 0L;
@@ -738,6 +808,8 @@ jobs:
 
               private static volatile String pendingCallDecision = "";
               private static volatile String pendingCallerNrp = "";
+              private static volatile String pendingCallerName = "";
+              private static volatile String pendingCallType = "audio";
               private static volatile long pendingDecisionTimestamp = 0L;
 
               private int permissionStep = 0;
@@ -760,14 +832,53 @@ jobs:
               }
 
               public static void storePendingDecision(String decision, String callerNrp) {
+                  storePendingDecision(decision, callerNrp, "", "audio");
+              }
+
+              public static void storePendingDecision(String decision, String callerNrp, String callerName, String callType) {
                   pendingCallDecision = decision != null ? decision : "";
                   pendingCallerNrp = callerNrp != null ? callerNrp : "";
+                  pendingCallerName = callerName != null ? callerName : "";
+                  pendingCallType = (callType != null && !callType.isEmpty()) ? callType : "audio";
                   pendingDecisionTimestamp = System.currentTimeMillis();
+              }
+
+              private static String escapeJs(String raw) {
+                  if (raw == null) return "";
+                  return raw
+                      .replace("\\", "\\\\")
+                      .replace("'", "\\'")
+                      .replace("\n", " ")
+                      .replace("\r", " ");
+              }
+
+              public static void notifyIncomingCallToWebView(final String callerName, final String callerNrp, final String callType, final boolean holdRing) {
+                  final MainActivity inst = activeInstance;
+                  if (inst == null) return;
+                  inst.runOnUiThread(() -> {
+                      String js = "window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:{" +
+                          "callerName:'" + escapeJs(callerName) + "'," +
+                          "callerNrp:'" + escapeJs(callerNrp) + "'," +
+                          "callType:'" + escapeJs(callType) + "'," +
+                          "holdRing:" + (holdRing ? "true" : "false") +
+                          "}}));";
+                      inst.evalJs(js);
+                  });
+              }
+
+              public static void dispatchRejectToWebView(final String callerNrp) {
+                  final MainActivity inst = activeInstance;
+                  if (inst == null) return;
+                  final String safeNrp = escapeJs(callerNrp);
+                  inst.runOnUiThread(() -> inst.evalJs(
+                      "if(typeof window.__WAAU_DISPATCH_UNIFIED_CALL__==='function'){window.__WAAU_DISPATCH_UNIFIED_CALL__('reject','" + safeNrp + "','','');}"
+                  ));
               }
 
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
+                  activeInstance = this;
                   try { applyLockScreenFlags(); } catch (Exception ignored) {}
                   try { handleIncomingIntent(getIntent()); } catch (Exception ignored) {}
                   new Handler(Looper.getMainLooper()).postDelayed(() -> {
@@ -788,6 +899,7 @@ jobs:
               @Override
               public void onResume() {
                   super.onResume();
+                  activeInstance = this;
                   isAppInForeground = true;
                   new Handler(Looper.getMainLooper()).postDelayed(() -> {
                       try { setupWebViewBridge(); } catch (Exception ignored) {}
@@ -801,6 +913,14 @@ jobs:
               public void onPause() {
                   super.onPause();
                   isAppInForeground = false;
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (activeInstance == this) {
+                      activeInstance = null;
+                  }
+                  super.onDestroy();
               }
 
               @Override
@@ -1037,9 +1157,15 @@ jobs:
                   if (intent == null) return;
                   String action = intent.getStringExtra("waau_call_action");
                   String callerNrp = intent.getStringExtra("callerNrp");
+                  String callerName = intent.getStringExtra("callerName");
+                  String callType = intent.getStringExtra("callType");
 
+                  if ("reject".equals(action)) {
+                      MyFirebaseMessagingService.markCallerRejected(callerNrp);
+                      MyFirebaseMessagingService.cancelHeldAndActiveCall(this);
+                  }
                   if ("answer".equals(action) || "reject".equals(action)) {
-                      storePendingDecision(action, callerNrp);
+                      storePendingDecision(action, callerNrp, callerName, callType);
                       replayPendingDecision();
                   }
               }
@@ -1050,12 +1176,17 @@ jobs:
                       pendingCallDecision = "";
                       return;
                   }
-                  final String safeAction = pendingCallDecision;
-                  final String safeNrp = pendingCallerNrp.replace("'", "");
+                  final String safeAction = escapeJs(pendingCallDecision);
+                  final String safeNrp = escapeJs(pendingCallerNrp);
+                  final String safeName = escapeJs(pendingCallerName);
+                  final String safeType = escapeJs(pendingCallType);
                   pendingCallDecision = "";
 
                   new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                      evalJs("if(typeof window.__WAAU_DISPATCH_UNIFIED_CALL__==='function'){window.__WAAU_DISPATCH_UNIFIED_CALL__('" + safeAction + "','" + safeNrp + "');}");
+                      evalJs(
+                          "if(typeof window.__WAAU_DISPATCH_UNIFIED_CALL__==='function'){window.__WAAU_DISPATCH_UNIFIED_CALL__('" +
+                          safeAction + "','" + safeNrp + "','" + safeName + "','" + safeType + "');}"
+                      );
                   }, 250);
               }
 
@@ -1069,7 +1200,33 @@ jobs:
 
               public class AndroidBridge {
                   @JavascriptInterface
-                  public void onCallSystemReady(String callerName, String callerNrp, String callType) {}
+                  public void onCallSystemReady(String callerName, String callerNrp, String callType) {
+                      IncomingCallActivity.notifyP2PReady(callerName, callerNrp, callType);
+                  }
+
+                  @JavascriptInterface
+                  public void markCallRejected(String nrp) {
+                      MyFirebaseMessagingService.markCallerRejected(nrp);
+                  }
+
+                  @JavascriptInterface
+                  public void dismissCallNotification() {
+                      MyFirebaseMessagingService.cancelHeldAndActiveCall(MainActivity.this);
+                  }
+
+                  @JavascriptInterface
+                  public void onIncomingCall(String callerName, String callerNrp) {
+                      if (!isAppInForeground && !MyFirebaseMessagingService.isCallerRejected(callerNrp)) {
+                          MyFirebaseMessagingService.presentIncomingCall(MainActivity.this, callerName, callerNrp, "audio");
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void onIncomingMessage(String senderName, String senderNrp, String body) {
+                      if (!isAppInForeground) {
+                          MyFirebaseMessagingService.showMessageNotificationStatic(MainActivity.this, senderName, senderNrp, body);
+                      }
+                  }
 
                   @JavascriptInterface
                   public void stopRingtone() {
@@ -1195,6 +1352,11 @@ jobs:
                   }
 
                   @JavascriptInterface
+                  public void saveFile(String base64Data, String fileName, String mimeType) {
+                      saveBase64File(base64Data, fileName, mimeType);
+                  }
+
+                  @JavascriptInterface
                   public void saveBase64File(String base64Data, String fileName, String mimeType) {
                       try {
                           String cleanBase64 = base64Data.contains(",") ? base64Data.split(",")[1] : base64Data;
@@ -1219,6 +1381,12 @@ jobs:
                           .putString("fcm_token", token)
                           .apply();
                   }
+
+                  @JavascriptInterface
+                  public String getFcmToken() {
+                      return getSharedPreferences("waau_prefs", MODE_PRIVATE)
+                          .getString("fcm_token", "");
+                  }
               }
           }
           EOF
@@ -1242,20 +1410,29 @@ jobs:
               public void onReceive(Context context, Intent intent) {
                   if (intent == null) return;
                   String decision = intent.getStringExtra("waau_call_action");
+                  String safeDecision = decision != null ? decision : "answer";
                   String callerName = intent.getStringExtra("callerName");
                   String callerNrp = intent.getStringExtra("callerNrp");
                   String callType = intent.getStringExtra("callType");
 
-                  MyFirebaseMessagingService.stopCallRingtone();
-                  MainActivity.storePendingDecision(decision != null ? decision : "answer", callerNrp);
-
-                  NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-                  if (nm != null) nm.cancel(202);
-
-                  if (IncomingCallActivity.activeInstance != null) {
-                      try {
-                          IncomingCallActivity.activeInstance.finish();
-                      } catch (Exception ignored) {}
+                  if ("reject".equalsIgnoreCase(safeDecision)) {
+                      MyFirebaseMessagingService.markCallerRejected(callerNrp);
+                      MyFirebaseMessagingService.cancelHeldAndActiveCall(context);
+                      MainActivity.storePendingDecision("reject", callerNrp, callerName, callType);
+                      MainActivity.dispatchRejectToWebView(callerNrp);
+                      if (MainActivity.activeInstance != null) {
+                          return;
+                      }
+                  } else {
+                      MyFirebaseMessagingService.stopCallRingtone();
+                      MainActivity.storePendingDecision(safeDecision, callerNrp, callerName, callType);
+                      NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm != null) nm.cancel(202);
+                      if (IncomingCallActivity.activeInstance != null) {
+                          try {
+                              IncomingCallActivity.activeInstance.finish();
+                          } catch (Exception ignored) {}
+                      }
                   }
 
                   Intent mainIntent = new Intent(context, MainActivity.class);
@@ -1265,7 +1442,7 @@ jobs:
                       Intent.FLAG_ACTIVITY_CLEAR_TOP |
                       Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                   );
-                  mainIntent.putExtra("waau_call_action", decision != null ? decision : "answer");
+                  mainIntent.putExtra("waau_call_action", safeDecision);
                   mainIntent.putExtra("callerName", callerName != null ? callerName : "");
                   mainIntent.putExtra("callerNrp", callerNrp != null ? callerNrp : "");
                   mainIntent.putExtra("callType", callType != null ? callType : "audio");
@@ -1313,6 +1490,7 @@ jobs:
           import com.google.firebase.messaging.FirebaseMessagingService;
           import com.google.firebase.messaging.RemoteMessage;
           import java.util.Map;
+          import java.util.concurrent.ConcurrentHashMap;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
               public static final String CALL_LOCK_CHANNEL_ID = "waau_lockscreen_call_v8";
@@ -1327,6 +1505,36 @@ jobs:
               private static volatile long lastHandledCallTime = 0L;
               private static volatile String lastIncomingCallKey = "";
               private static volatile long lastIncomingCallTime = 0L;
+              private static final Map<String, Long> rejectedCallers = new ConcurrentHashMap<>();
+
+              private static String normalizeDigits(String raw) {
+                  if (raw == null) return "";
+                  String stripped = raw.replaceFirst("(?i)^wau-nrp-", "");
+                  String digits = stripped.replaceAll("\\D+", "");
+                  return digits.isEmpty() ? stripped.trim() : digits;
+              }
+
+              public static synchronized void markCallerRejected(String nrp) {
+                  String clean = normalizeDigits(nrp);
+                  if (!clean.isEmpty()) {
+                      rejectedCallers.put(clean, System.currentTimeMillis());
+                  }
+                  lastHandledCallTime = System.currentTimeMillis();
+                  lastIncomingCallKey = "";
+                  stopCallRingtone();
+              }
+
+              public static boolean isCallerRejected(String nrp) {
+                  String clean = normalizeDigits(nrp);
+                  if (clean.isEmpty()) return false;
+                  Long ts = rejectedCallers.get(clean);
+                  if (ts == null) return false;
+                  if (System.currentTimeMillis() - ts > 25000L) {
+                      rejectedCallers.remove(clean);
+                      return false;
+                  }
+                  return true;
+              }
 
               @Override
               public void onNewToken(String token) {
@@ -1354,7 +1562,7 @@ jobs:
                       cancelHeldAndActiveCall(getApplicationContext());
                   } else {
                       String body = data.getOrDefault("body", data.getOrDefault("message", "Pesan taktis baru diterima"));
-                      showMessageNotification(getApplicationContext(), callerName, callerNrp, body);
+                      showMessageNotificationStatic(getApplicationContext(), callerName, callerNrp, body);
                   }
               }
 
@@ -1364,7 +1572,7 @@ jobs:
                   String safeNrp = callerNrp != null ? callerNrp.trim() : "";
                   String safeType = (callType != null && !callType.trim().isEmpty()) ? callType.trim() : "audio";
 
-                  if (MainActivity.isOutgoingCallActive(safeNrp)) {
+                  if (MainActivity.isOutgoingCallActive(safeNrp) || isCallerRejected(safeNrp)) {
                       return;
                   }
 
@@ -1382,6 +1590,14 @@ jobs:
                           ctx.startService(svc);
                       }
                   } catch (Exception ignored) {}
+
+                  // Always wake WebView PeerJS silently so it connects and invokes AndroidBridge.onCallSystemReady(...)
+                  MainActivity.notifyIncomingCallToWebView(safeName, safeNrp, safeType, true);
+
+                  // If app is already visible in foreground, React's IncomingCallModal handles the 2-stage flow directly
+                  if (MainActivity.isAppInForeground) {
+                      return;
+                  }
 
                   wakeScreen(ctx);
                   startCallRingtone(ctx);
@@ -1580,7 +1796,7 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
-              private void showMessageNotification(Context ctx, String senderName, String senderNrp, String body) {
+              public static void showMessageNotificationStatic(Context ctx, String senderName, String senderNrp, String body) {
                   NotificationManager manager = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       NotificationChannel ch = new NotificationChannel(
@@ -1597,11 +1813,13 @@ jobs:
                   openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                   PendingIntent pi = PendingIntent.getActivity(ctx, 105, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-                  String title = senderNrp.isEmpty() ? senderName : (senderName + " / " + senderNrp);
+                  String safeSender = senderName != null ? senderName : "Personel TNI AU";
+                  String safeNrp = senderNrp != null ? senderNrp : "";
+                  String title = safeNrp.isEmpty() ? safeSender : (safeSender + " / " + safeNrp);
                   NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, MSG_CHANNEL_ID)
                       .setSmallIcon(android.R.drawable.stat_notify_chat)
                       .setContentTitle(title)
-                      .setContentText(body)
+                      .setContentText(body != null ? body : "Pesan baru diterima")
                       .setAutoCancel(true)
                       .setPriority(NotificationCompat.PRIORITY_HIGH)
                       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -1614,7 +1832,7 @@ jobs:
           }
           EOF
 
-          # D. IncomingCallActivity.java
+          # D. IncomingCallActivity.java (Two-Stage: Swa Bhuwana Paksa Splash -> Auto-Ready Call Screen with TOLAK & TERIMA)
           cat << 'EOF' > "$JAVA_DIR/IncomingCallActivity.java"
           package id.mil.tniau.whatsappau;
 
@@ -1632,6 +1850,8 @@ jobs:
           import android.graphics.drawable.GradientDrawable;
           import android.os.Build;
           import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.view.Gravity;
           import android.view.View;
           import android.view.WindowManager;
@@ -1651,13 +1871,31 @@ jobs:
               private String callerNrp = "";
               private String callType = "audio";
               private boolean decisionDispatched = false;
+              private boolean stage2Shown = false;
+
+              private LinearLayout stage1Splash = null;
+              private LinearLayout stage2Panel = null;
+              private final Handler stageHandler = new Handler(Looper.getMainLooper());
+              private Runnable fallbackStage2Runnable = null;
               private final List<AnimatorSet> activeAnimators = new ArrayList<>();
+
+              public static void notifyP2PReady(final String name, final String nrp, final String type) {
+                  final IncomingCallActivity inst = activeInstance;
+                  if (inst == null) return;
+                  inst.runOnUiThread(() -> {
+                      if (name != null && !name.trim().isEmpty()) inst.callerName = name.trim();
+                      if (nrp != null && !nrp.trim().isEmpty()) inst.callerNrp = nrp.trim();
+                      if (type != null && !type.trim().isEmpty()) inst.callType = type.trim();
+                      inst.transitionToStage2();
+                  });
+              }
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
                   activeInstance = this;
                   decisionDispatched = false;
+                  stage2Shown = false;
 
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                       setShowWhenLocked(true);
@@ -1673,7 +1911,8 @@ jobs:
                   );
 
                   extractExtras(getIntent());
-                  buildTacticalLayout();
+                  buildTwoStageLayout();
+                  scheduleStage2SafetyFallback();
               }
 
               @Override
@@ -1681,8 +1920,10 @@ jobs:
                   super.onNewIntent(intent);
                   setIntent(intent);
                   decisionDispatched = false;
+                  stage2Shown = false;
                   extractExtras(intent);
-                  buildTacticalLayout();
+                  buildTwoStageLayout();
+                  scheduleStage2SafetyFallback();
               }
 
               private void extractExtras(Intent intent) {
@@ -1702,82 +1943,201 @@ jobs:
                   activeAnimators.clear();
               }
 
-              private void buildTacticalLayout() {
+              private void scheduleStage2SafetyFallback() {
+                  if (fallbackStage2Runnable != null) {
+                      stageHandler.removeCallbacks(fallbackStage2Runnable);
+                  }
+                  fallbackStage2Runnable = this::transitionToStage2;
+                  stageHandler.postDelayed(fallbackStage2Runnable, 3200L);
+              }
+
+              private synchronized void transitionToStage2() {
+                  if (stage2Shown || decisionDispatched) return;
+                  stage2Shown = true;
+                  if (fallbackStage2Runnable != null) {
+                      stageHandler.removeCallbacks(fallbackStage2Runnable);
+                      fallbackStage2Runnable = null;
+                  }
+                  if (stage1Splash != null) {
+                      stage1Splash.setVisibility(View.GONE);
+                  }
+                  if (stage2Panel != null) {
+                      stage2Panel.setAlpha(0f);
+                      stage2Panel.setVisibility(View.VISIBLE);
+                      stage2Panel.animate().alpha(1f).setDuration(220L).start();
+                  }
+              }
+
+              private void buildTwoStageLayout() {
                   clearAnimations();
 
-                  LinearLayout root = new LinearLayout(this);
-                  root.setOrientation(LinearLayout.VERTICAL);
-                  root.setGravity(Gravity.CENTER_HORIZONTAL);
-                  root.setBackgroundColor(Color.parseColor("#0A1114"));
-                  root.setPadding(44, 72, 44, 52);
+                  FrameLayout rootFrame = new FrameLayout(this);
+                  rootFrame.setBackgroundColor(Color.parseColor("#060B0E"));
 
-                  FrameLayout pulseContainer = new FrameLayout(this);
-                  int boxSize = 540;
-                  LinearLayout.LayoutParams containerParams = new LinearLayout.LayoutParams(boxSize, boxSize);
-                  containerParams.gravity = Gravity.CENTER;
+                  // =========================================================================
+                  // STAGE 1: Halaman Logo Swa Bhuwana Paksa di paling depan saat panggilan masuk
+                  // =========================================================================
+                  stage1Splash = new LinearLayout(this);
+                  stage1Splash.setOrientation(LinearLayout.VERTICAL);
+                  stage1Splash.setGravity(Gravity.CENTER_HORIZONTAL);
+                  stage1Splash.setBackgroundColor(Color.parseColor("#060B0E"));
+                  stage1Splash.setPadding(44, 72, 44, 52);
 
-                  for (int i = 0; i < 3; i++) {
+                  TextView s1Motto = new TextView(this);
+                  s1Motto.setText("WHATSAPPAU  •  SWA BHUWANA PAKSA");
+                  s1Motto.setTextColor(Color.parseColor("#5EEAD4"));
+                  s1Motto.setTextSize(12f);
+                  s1Motto.setTypeface(Typeface.DEFAULT_BOLD);
+                  s1Motto.setGravity(Gravity.CENTER);
+                  s1Motto.setPadding(0, 8, 0, 16);
+                  stage1Splash.addView(s1Motto);
+
+                  TextView s1Type = new TextView(this);
+                  s1Type.setText("video".equalsIgnoreCase(callType) ? "Panggilan Video Masuk..." : "Panggilan Suara Masuk...");
+                  s1Type.setTextColor(Color.parseColor("#CBD5E1"));
+                  s1Type.setTextSize(15f);
+                  s1Type.setGravity(Gravity.CENTER);
+                  stage1Splash.addView(s1Type);
+
+                  TextView s1Caller = new TextView(this);
+                  s1Caller.setText(callerName.toUpperCase());
+                  s1Caller.setTextColor(Color.WHITE);
+                  s1Caller.setTextSize(26f);
+                  s1Caller.setTypeface(Typeface.DEFAULT_BOLD);
+                  s1Caller.setGravity(Gravity.CENTER);
+                  s1Caller.setPadding(0, 8, 0, 4);
+                  stage1Splash.addView(s1Caller);
+
+                  if (!callerNrp.isEmpty()) {
+                      TextView s1Nrp = new TextView(this);
+                      s1Nrp.setText("NRP: " + callerNrp);
+                      s1Nrp.setTextColor(Color.parseColor("#94A3B8"));
+                      s1Nrp.setTextSize(14f);
+                      s1Nrp.setGravity(Gravity.CENTER);
+                      stage1Splash.addView(s1Nrp);
+                  }
+
+                  View s1TopSpacer = new View(this);
+                  stage1Splash.addView(s1TopSpacer, new LinearLayout.LayoutParams(1, 0, 0.7f));
+
+                  FrameLayout s1LogoBox = new FrameLayout(this);
+                  LinearLayout.LayoutParams s1BoxLp = new LinearLayout.LayoutParams(560, 560);
+                  s1BoxLp.gravity = Gravity.CENTER;
+
+                  for (int i = 0; i < 2; i++) {
                       View ring = new View(this);
-                      GradientDrawable ringDrawable = new GradientDrawable();
-                      ringDrawable.setShape(GradientDrawable.OVAL);
-                      ringDrawable.setColor(Color.TRANSPARENT);
-                      ringDrawable.setStroke(4, i == 0 ? Color.parseColor("#10B981") : Color.parseColor("#F59E0B"));
-                      ring.setBackground(ringDrawable);
+                      GradientDrawable rd = new GradientDrawable();
+                      rd.setShape(GradientDrawable.OVAL);
+                      rd.setColor(Color.TRANSPARENT);
+                      rd.setStroke(4, i == 0 ? Color.parseColor("#F59E0B") : Color.parseColor("#10B981"));
+                      ring.setBackground(rd);
+                      s1LogoBox.addView(ring, new FrameLayout.LayoutParams(300, 300, Gravity.CENTER));
 
-                      FrameLayout.LayoutParams rp = new FrameLayout.LayoutParams(280, 280, Gravity.CENTER);
-                      pulseContainer.addView(ring, rp);
-
-                      long delay = i * 420L;
-                      ObjectAnimator scaleX = ObjectAnimator.ofFloat(ring, "scaleX", 0.85f, 1.85f);
-                      ObjectAnimator scaleY = ObjectAnimator.ofFloat(ring, "scaleY", 0.85f, 1.85f);
-                      ObjectAnimator alpha = ObjectAnimator.ofFloat(ring, "alpha", 0.85f, 0.0f);
-
-                      scaleX.setRepeatCount(ValueAnimator.INFINITE);
-                      scaleY.setRepeatCount(ValueAnimator.INFINITE);
-                      alpha.setRepeatCount(ValueAnimator.INFINITE);
-
+                      ObjectAnimator sx = ObjectAnimator.ofFloat(ring, "scaleX", 0.9f, 1.75f);
+                      ObjectAnimator sy = ObjectAnimator.ofFloat(ring, "scaleY", 0.9f, 1.75f);
+                      ObjectAnimator al = ObjectAnimator.ofFloat(ring, "alpha", 0.8f, 0.0f);
+                      sx.setRepeatCount(ValueAnimator.INFINITE);
+                      sy.setRepeatCount(ValueAnimator.INFINITE);
+                      al.setRepeatCount(ValueAnimator.INFINITE);
                       AnimatorSet set = new AnimatorSet();
-                      set.playTogether(scaleX, scaleY, alpha);
-                      set.setDuration(1300L);
-                      set.setStartDelay(delay);
+                      set.playTogether(sx, sy, al);
+                      set.setDuration(1400L);
+                      set.setStartDelay(i * 500L);
                       set.setInterpolator(new DecelerateInterpolator());
                       set.start();
                       activeAnimators.add(set);
                   }
 
-                  ImageView ivLogo = new ImageView(this);
-                  int resId = getResources().getIdentifier("logo_swabhuwana", "drawable", getPackageName());
-                  if (resId != 0) {
-                      ivLogo.setImageResource(resId);
+                  ImageView s1Logo = new ImageView(this);
+                  int logoResId = getResources().getIdentifier("logo_swabhuwana", "drawable", getPackageName());
+                  if (logoResId != 0) {
+                      s1Logo.setImageResource(logoResId);
                   } else {
-                      ivLogo.setImageResource(android.R.drawable.sym_def_app_icon);
+                      s1Logo.setImageResource(android.R.drawable.sym_def_app_icon);
                   }
-                  ivLogo.setElevation(24f);
-                  FrameLayout.LayoutParams logoParams = new FrameLayout.LayoutParams(310, 310, Gravity.CENTER);
-                  pulseContainer.addView(ivLogo, logoParams);
-                  ivLogo.bringToFront();
+                  s1Logo.setElevation(24f);
+                  s1LogoBox.addView(s1Logo, new FrameLayout.LayoutParams(350, 350, Gravity.CENTER));
 
-                  ObjectAnimator logoBeatX = ObjectAnimator.ofFloat(ivLogo, "scaleX", 0.96f, 1.07f, 0.96f);
-                  ObjectAnimator logoBeatY = ObjectAnimator.ofFloat(ivLogo, "scaleY", 0.96f, 1.07f, 0.96f);
-                  logoBeatX.setRepeatCount(ValueAnimator.INFINITE);
-                  logoBeatY.setRepeatCount(ValueAnimator.INFINITE);
-                  AnimatorSet logoSet = new AnimatorSet();
-                  logoSet.playTogether(logoBeatX, logoBeatY);
-                  logoSet.setDuration(650L);
-                  logoSet.setInterpolator(new AccelerateDecelerateInterpolator());
-                  logoSet.start();
-                  activeAnimators.add(logoSet);
+                  ObjectAnimator beatX = ObjectAnimator.ofFloat(s1Logo, "scaleX", 0.96f, 1.06f, 0.96f);
+                  ObjectAnimator beatY = ObjectAnimator.ofFloat(s1Logo, "scaleY", 0.96f, 1.06f, 0.96f);
+                  beatX.setRepeatCount(ValueAnimator.INFINITE);
+                  beatY.setRepeatCount(ValueAnimator.INFINITE);
+                  AnimatorSet beatSet = new AnimatorSet();
+                  beatSet.playTogether(beatX, beatY);
+                  beatSet.setDuration(750L);
+                  beatSet.setInterpolator(new AccelerateDecelerateInterpolator());
+                  beatSet.start();
+                  activeAnimators.add(beatSet);
 
-                  root.addView(pulseContainer, containerParams);
+                  stage1Splash.addView(s1LogoBox, s1BoxLp);
 
-                  TextView tvMotto = new TextView(this);
-                  tvMotto.setText("SWA BHUWANA PAKSA  •  AES-256-GCM");
-                  tvMotto.setTextColor(Color.parseColor("#F59E0B"));
-                  tvMotto.setTextSize(12f);
-                  tvMotto.setTypeface(Typeface.DEFAULT_BOLD);
-                  tvMotto.setGravity(Gravity.CENTER);
-                  tvMotto.setPadding(0, 4, 0, 14);
-                  root.addView(tvMotto);
+                  View s1BotSpacer = new View(this);
+                  stage1Splash.addView(s1BotSpacer, new LinearLayout.LayoutParams(1, 0, 1.0f));
+
+                  TextView s1WaitPill = new TextView(this);
+                  s1WaitPill.setText("Menyiapkan jalur P2P online...");
+                  s1WaitPill.setTextColor(Color.parseColor("#FCD34D"));
+                  s1WaitPill.setTextSize(13f);
+                  s1WaitPill.setTypeface(Typeface.DEFAULT_BOLD);
+                  s1WaitPill.setGravity(Gravity.CENTER);
+                  s1WaitPill.setPadding(36, 18, 36, 18);
+                  GradientDrawable pillBg = new GradientDrawable();
+                  pillBg.setColor(Color.parseColor("#111B21"));
+                  pillBg.setStroke(2, Color.parseColor("#F59E0B"));
+                  pillBg.setCornerRadius(60f);
+                  s1WaitPill.setBackground(pillBg);
+                  LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.WRAP_CONTENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  );
+                  pillLp.gravity = Gravity.CENTER_HORIZONTAL;
+                  stage1Splash.addView(s1WaitPill, pillLp);
+
+                  TextView s1Hint = new TextView(this);
+                  s1Hint.setText("Tombol Tolak & Terima muncul otomatis saat sistem siap");
+                  s1Hint.setTextColor(Color.parseColor("#94A3B8"));
+                  s1Hint.setTextSize(11f);
+                  s1Hint.setGravity(Gravity.CENTER);
+                  s1Hint.setPadding(0, 14, 0, 12);
+                  stage1Splash.addView(s1Hint);
+
+                  // =========================================================================
+                  // STAGE 2: Sistem P2P siap -> Tombol TOLAK & TERIMA berfungsi penuh
+                  // =========================================================================
+                  stage2Panel = new LinearLayout(this);
+                  stage2Panel.setOrientation(LinearLayout.VERTICAL);
+                  stage2Panel.setGravity(Gravity.CENTER_HORIZONTAL);
+                  stage2Panel.setBackgroundColor(Color.parseColor("#0B141A"));
+                  stage2Panel.setPadding(44, 72, 44, 52);
+                  stage2Panel.setVisibility(View.GONE);
+
+                  TextView tvReadyBadge = new TextView(this);
+                  tvReadyBadge.setText("JALUR P2P ONLINE  •  AES-256-GCM");
+                  tvReadyBadge.setTextColor(Color.parseColor("#25D366"));
+                  tvReadyBadge.setTextSize(12f);
+                  tvReadyBadge.setTypeface(Typeface.DEFAULT_BOLD);
+                  tvReadyBadge.setGravity(Gravity.CENTER);
+                  tvReadyBadge.setPadding(32, 12, 32, 12);
+                  GradientDrawable readyBg = new GradientDrawable();
+                  readyBg.setColor(Color.parseColor("#0F2A22"));
+                  readyBg.setStroke(2, Color.parseColor("#00A884"));
+                  readyBg.setCornerRadius(60f);
+                  tvReadyBadge.setBackground(readyBg);
+                  LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.WRAP_CONTENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  );
+                  badgeLp.gravity = Gravity.CENTER_HORIZONTAL;
+                  badgeLp.setMargins(0, 8, 0, 20);
+                  stage2Panel.addView(tvReadyBadge, badgeLp);
+
+                  TextView tvSub = new TextView(this);
+                  tvSub.setText("video".equalsIgnoreCase(callType) ? "PANGGILAN VIDEO MASUK" : "PANGGILAN SUARA MASUK");
+                  tvSub.setTextColor(Color.parseColor("#94A3B8"));
+                  tvSub.setTextSize(13f);
+                  tvSub.setTypeface(Typeface.DEFAULT_BOLD);
+                  tvSub.setGravity(Gravity.CENTER);
+                  stage2Panel.addView(tvSub);
 
                   TextView tvCaller = new TextView(this);
                   String headerText = callerNrp.isEmpty() ? callerName.toUpperCase() : (callerName.toUpperCase() + " / " + callerNrp);
@@ -1786,21 +2146,51 @@ jobs:
                   tvCaller.setTextSize(24f);
                   tvCaller.setTypeface(Typeface.DEFAULT_BOLD);
                   tvCaller.setGravity(Gravity.CENTER);
-                  root.addView(tvCaller);
+                  tvCaller.setPadding(0, 8, 0, 14);
+                  stage2Panel.addView(tvCaller);
 
-                  TextView tvSub = new TextView(this);
-                  tvSub.setText("video".equalsIgnoreCase(callType) ? "PANGGILAN VIDEO MASUK..." : "PANGGILAN SUARA MASUK...");
-                  tvSub.setTextColor(Color.parseColor("#34D399"));
-                  tvSub.setTextSize(14f);
-                  tvSub.setTypeface(Typeface.DEFAULT_BOLD);
-                  tvSub.setGravity(Gravity.CENTER);
-                  tvSub.setPadding(0, 8, 0, 0);
-                  root.addView(tvSub);
+                  FrameLayout pulseContainer = new FrameLayout(this);
+                  LinearLayout.LayoutParams containerParams = new LinearLayout.LayoutParams(420, 420);
+                  containerParams.gravity = Gravity.CENTER;
+
+                  for (int i = 0; i < 2; i++) {
+                      View ring = new View(this);
+                      GradientDrawable ringDrawable = new GradientDrawable();
+                      ringDrawable.setShape(GradientDrawable.OVAL);
+                      ringDrawable.setColor(Color.TRANSPARENT);
+                      ringDrawable.setStroke(4, Color.parseColor("#00A884"));
+                      ring.setBackground(ringDrawable);
+                      pulseContainer.addView(ring, new FrameLayout.LayoutParams(240, 240, Gravity.CENTER));
+
+                      ObjectAnimator scaleX = ObjectAnimator.ofFloat(ring, "scaleX", 0.9f, 1.65f);
+                      ObjectAnimator scaleY = ObjectAnimator.ofFloat(ring, "scaleY", 0.9f, 1.65f);
+                      ObjectAnimator alpha = ObjectAnimator.ofFloat(ring, "alpha", 0.8f, 0.0f);
+                      scaleX.setRepeatCount(ValueAnimator.INFINITE);
+                      scaleY.setRepeatCount(ValueAnimator.INFINITE);
+                      alpha.setRepeatCount(ValueAnimator.INFINITE);
+                      AnimatorSet set = new AnimatorSet();
+                      set.playTogether(scaleX, scaleY, alpha);
+                      set.setDuration(1300L);
+                      set.setStartDelay(i * 450L);
+                      set.setInterpolator(new DecelerateInterpolator());
+                      set.start();
+                      activeAnimators.add(set);
+                  }
+
+                  ImageView ivEmblem = new ImageView(this);
+                  if (logoResId != 0) {
+                      ivEmblem.setImageResource(logoResId);
+                  } else {
+                      ivEmblem.setImageResource(android.R.drawable.sym_def_app_icon);
+                  }
+                  ivEmblem.setElevation(20f);
+                  pulseContainer.addView(ivEmblem, new FrameLayout.LayoutParams(230, 230, Gravity.CENTER));
+                  stage2Panel.addView(pulseContainer, containerParams);
 
                   LinearLayout eqRow = new LinearLayout(this);
                   eqRow.setOrientation(LinearLayout.HORIZONTAL);
                   eqRow.setGravity(Gravity.CENTER);
-                  eqRow.setPadding(0, 18, 0, 16);
+                  eqRow.setPadding(0, 12, 0, 12);
 
                   float[] maxHeights = new float[]{1.8f, 3.0f, 4.2f, 5.0f, 4.2f, 3.0f, 1.8f};
                   long[] eqDurations = new long[]{380L, 310L, 440L, 290L, 420L, 330L, 390L};
@@ -1824,10 +2214,10 @@ jobs:
                       barSet.start();
                       activeAnimators.add(barSet);
                   }
-                  root.addView(eqRow);
+                  stage2Panel.addView(eqRow);
 
                   View bottomSpacer = new View(this);
-                  root.addView(bottomSpacer, new LinearLayout.LayoutParams(1, 0, 1.0f));
+                  stage2Panel.addView(bottomSpacer, new LinearLayout.LayoutParams(1, 0, 1.0f));
 
                   LinearLayout btnRow = new LinearLayout(this);
                   btnRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1845,7 +2235,7 @@ jobs:
 
                   btnRow.addView(btnReject, bp);
                   btnRow.addView(btnAnswer, bp);
-                  root.addView(btnRow, new LinearLayout.LayoutParams(
+                  stage2Panel.addView(btnRow, new LinearLayout.LayoutParams(
                       LinearLayout.LayoutParams.MATCH_PARENT,
                       LinearLayout.LayoutParams.WRAP_CONTENT
                   ));
@@ -1856,16 +2246,25 @@ jobs:
                   tvFooter1.setTextSize(13f);
                   tvFooter1.setTypeface(Typeface.DEFAULT_BOLD);
                   tvFooter1.setGravity(Gravity.CENTER);
-                  root.addView(tvFooter1);
+                  stage2Panel.addView(tvFooter1);
 
                   TextView tvFooter2 = new TextView(this);
                   tvFooter2.setText("Secure Peer-to-Peer Communication");
                   tvFooter2.setTextColor(Color.parseColor("#475569"));
                   tvFooter2.setTextSize(11f);
                   tvFooter2.setGravity(Gravity.CENTER);
-                  root.addView(tvFooter2);
+                  stage2Panel.addView(tvFooter2);
 
-                  setContentView(root);
+                  rootFrame.addView(stage1Splash, new FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.MATCH_PARENT,
+                      FrameLayout.LayoutParams.MATCH_PARENT
+                  ));
+                  rootFrame.addView(stage2Panel, new FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.MATCH_PARENT,
+                      FrameLayout.LayoutParams.MATCH_PARENT
+                  ));
+
+                  setContentView(rootFrame);
               }
 
               private Button createUnifiedButton(String label, String hexColor) {
@@ -1886,13 +2285,27 @@ jobs:
               private void dispatchUnifiedDecision(String action) {
                   if (decisionDispatched) return;
                   decisionDispatched = true;
+                  if (fallbackStage2Runnable != null) {
+                      stageHandler.removeCallbacks(fallbackStage2Runnable);
+                      fallbackStage2Runnable = null;
+                  }
                   clearAnimations();
 
-                  MyFirebaseMessagingService.stopCallRingtone();
-                  MainActivity.storePendingDecision(action, callerNrp);
-
-                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                  if (nm != null) nm.cancel(202);
+                  if ("reject".equalsIgnoreCase(action)) {
+                      MyFirebaseMessagingService.markCallerRejected(callerNrp);
+                      MyFirebaseMessagingService.cancelHeldAndActiveCall(this);
+                      MainActivity.storePendingDecision("reject", callerNrp, callerName, callType);
+                      MainActivity.dispatchRejectToWebView(callerNrp);
+                      if (MainActivity.activeInstance != null) {
+                          finish();
+                          return;
+                      }
+                  } else {
+                      MyFirebaseMessagingService.stopCallRingtone();
+                      MainActivity.storePendingDecision(action, callerNrp, callerName, callType);
+                      NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm != null) nm.cancel(202);
+                  }
 
                   Intent mainIntent = new Intent(this, MainActivity.class);
                   mainIntent.addFlags(
@@ -1924,6 +2337,10 @@ jobs:
 
               @Override
               protected void onDestroy() {
+                  if (fallbackStage2Runnable != null) {
+                      stageHandler.removeCallbacks(fallbackStage2Runnable);
+                      fallbackStage2Runnable = null;
+                  }
                   clearAnimations();
                   super.onDestroy();
                   if (activeInstance == this) {
