@@ -110,7 +110,8 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <header
-      className={`sticky top-0 z-30 flex items-center justify-between gap-2 px-3.5 pt-2.5 pb-2.5 shadow-md transition-colors shrink-0 ${
+      style={{ paddingTop: 'max(env(safe-area-inset-top), 24px)' }}
+      className={`sticky top-0 z-30 flex items-center justify-between gap-2 px-3.5 pb-2.5 shadow-md transition-colors shrink-0 ${
         darkMode ? 'bg-[#111B21] text-[#E9EDEF]' : 'bg-[#FFFFFF] text-[#111B21]'
       }`}
     >
