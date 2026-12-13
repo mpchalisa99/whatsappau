@@ -33,7 +33,7 @@ export const Tabs: React.FC<TabsProps> = ({
 
   return (
     <nav
-      className={`flex items-center justify-around border-t transition-colors flex-shrink-0 pt-1 pb-2 ${
+      className={`shrink-0 w-full z-20 flex items-center justify-around border-t transition-colors pt-1 pb-2 ${
         darkMode ? 'bg-[#111B21] border-[#222D34] text-gray-400' : 'bg-[#FFFFFF] border-gray-200 text-gray-600'
       }`}
     >

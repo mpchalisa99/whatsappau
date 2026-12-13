@@ -1108,8 +1108,8 @@ export default function App() {
 
   return (
     <div
-      className={`h-[100dvh] w-full flex flex-col overflow-hidden select-none font-sans ${
-        darkMode ? 'dark bg-[#111B21]' : 'bg-[#FFFFFF]'
+      className={`fixed inset-0 flex flex-col w-full h-full overflow-hidden select-none font-sans ${
+        darkMode ? 'dark bg-[#0B141A]' : 'bg-[#FFFFFF]'
       }`}
     >
       {/* Real 2-Stage Incoming Call Screen Overlay: Swa Bhuwana Paksa -> Tolak & Terima */}
@@ -1150,7 +1150,7 @@ export default function App() {
       )}
 
       {/* Main Container Layout */}
-      <div className="flex-1 flex flex-col w-full max-w-md md:max-w-2xl lg:max-w-3xl mx-auto shadow-2xl overflow-hidden relative border-x border-gray-200 dark:border-[#222D34] h-full">
+      <div className="flex-1 min-h-0 flex flex-col w-full max-w-md md:max-w-2xl lg:max-w-3xl mx-auto shadow-2xl overflow-hidden relative border-x border-gray-200 dark:border-[#222D34] h-full">
         {activeChatId && activeChat ? (
           <ChatRoom
             chat={activeChat}
@@ -1326,7 +1326,7 @@ export default function App() {
             }}
           />
         ) : (
-          <div className="flex-1 flex flex-col h-full overflow-hidden">
+          <div className="flex-1 min-h-0 flex flex-col h-full overflow-hidden">
             <Header
               darkMode={darkMode}
               connectionStatus={connectionStatus}
@@ -1344,7 +1344,7 @@ export default function App() {
               hasUnreadStatus={hasUnreadStatus}
             />
 
-            <div className="flex-1 overflow-hidden">
+            <div className="flex-1 min-h-0 overflow-hidden">
               {activeTab === 'chats' && (
                 <ChatListTab
                   chats={chats}

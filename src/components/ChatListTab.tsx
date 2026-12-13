@@ -475,7 +475,7 @@ export const ChatListTab: React.FC<ChatListTabProps> = ({
         <button
           type="button"
           onClick={onOpenNewChat}
-          className="absolute bottom-11 right-4 w-[52px] h-[52px] bg-[#00A884] hover:bg-[#008f72] text-white rounded-2xl shadow-xl flex items-center justify-center transition-transform active:scale-95 z-30"
+          className="absolute bottom-20 right-4 w-[52px] h-[52px] bg-[#00A884] hover:bg-[#008f72] text-white rounded-2xl shadow-xl flex items-center justify-center transition-transform active:scale-95 z-30"
           title="Mulai Chat Baru"
         >
           <MessageSquarePlus className="w-6 h-6" />
