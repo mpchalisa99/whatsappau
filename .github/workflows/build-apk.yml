@@ -45,7 +45,7 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
 
-      - name: 5. Install Dependencies & Inject Fit-Screen + TURN + Unified Call & WA Modern Bridge
+      - name: 5. Install Dependencies & Inject Fit-Screen + TURN + Unified Call & Permission Guard
         run: |
           npm install --legacy-peer-deps || npm install
 
@@ -299,7 +299,7 @@ jobs:
               set: function(val) { _PeerRef = wrapPeerConstructor(val); }
             });
 
-            // 4. Penyatuan Eksekusi Tombol TERIMA & TOLAK (Layar Swa Bhuwana Paksa / Cold-Start / UI Web)
+            // 4. Penyatuan Eksekusi Tombol TERIMA & TOLAK
             function savePendingDecision(decision, callerNrp, callerName, callType) {
               const payload = {
                 decision: decision,
@@ -473,6 +473,39 @@ jobs:
               }, 250);
             };
 
+            // 5. Panel Cek Status Izin Layar Kunci & Anti-Tidur (1-Ketuk Langsung ke Pengaturan OS)
+            function renderSystemPermissionGuard() {
+              try {
+                if (!window.AndroidBridge || typeof window.AndroidBridge.getSystemReadiness !== 'function') return;
+                const raw = window.AndroidBridge.getSystemReadiness();
+                if (!raw) return;
+                const st = JSON.parse(raw);
+                const missing = [];
+                if (!st.notifications) missing.push({ key: 'notifications', label: 'Izinkan Notifikasi' });
+                if (!st.fullScreen) missing.push({ key: 'fullscreen', label: 'Notifikasi Layar Penuh' });
+                if (!st.overlay) missing.push({ key: 'overlay', label: 'Muncul di Atas Aplikasi' });
+                if (!st.battery) missing.push({ key: 'battery', label: 'Baterai Tanpa Pembatasan' });
+
+                const existing = document.getElementById('waau-perm-guard-banner');
+                if (missing.length === 0) {
+                  if (existing) existing.remove();
+                  return;
+                }
+
+                if (existing) existing.remove();
+                const bar = document.createElement('div');
+                bar.id = 'waau-perm-guard-banner';
+                bar.style.cssText = 'position:fixed;top:calc(env(safe-area-inset-top, 0px) + 6px);left:10px;right:10px;z-index:999999;background:#7f1d1d;color:#fff;border:1px solid #f59e0b;border-radius:12px;padding:10px 12px;font-family:sans-serif;font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,0.65);display:flex;align-items:center;justify-content:space-between;gap:8px;';
+                const nextMissing = missing[0];
+                bar.innerHTML = '<div style="line-height:1.35;"><b style="color:#fcd34d;">Izin Layar Kunci (' + (4 - missing.length) + '/4):</b><br/>Wajib aktifkan: <u>' + nextMissing.label + '</u></div>' +
+                  '<button id="waau-fix-perm-btn" style="background:#16a34a;color:#fff;border:none;border-radius:8px;padding:8px 12px;font-weight:bold;font-size:11px;white-space:nowrap;">AKTIFKAN</button>';
+                document.body.appendChild(bar);
+                document.getElementById('waau-fix-perm-btn').onclick = function() {
+                  try { window.AndroidBridge.openPermissionSetting(nextMissing.key); } catch (e) {}
+                };
+              } catch (e) {}
+            }
+
             function hydrateColdStartDecision() {
               const p = getPendingDecision();
               if (p && p.decision) {
@@ -487,14 +520,29 @@ jobs:
                   }
                 }
               } catch (e) {}
-            }
-            if (document.readyState === 'loading') {
-              document.addEventListener('DOMContentLoaded', function() { setTimeout(hydrateColdStartDecision, 300); });
-            } else {
-              setTimeout(hydrateColdStartDecision, 300);
+              renderSystemPermissionGuard();
             }
 
-            // 5. Helper Fitur Lengkap Setara WhatsApp Terkini
+            document.addEventListener('visibilitychange', function() {
+              if (!document.hidden) {
+                setTimeout(renderSystemPermissionGuard, 400);
+              }
+            });
+            window.addEventListener('focus', function() {
+              setTimeout(renderSystemPermissionGuard, 400);
+            });
+
+            if (document.readyState === 'loading') {
+              document.addEventListener('DOMContentLoaded', function() {
+                setTimeout(hydrateColdStartDecision, 300);
+                setTimeout(renderSystemPermissionGuard, 1200);
+              });
+            } else {
+              setTimeout(hydrateColdStartDecision, 300);
+              setTimeout(renderSystemPermissionGuard, 1200);
+            }
+
+            // 6. Helper Fitur Lengkap Setara WhatsApp Terkini
             window.WAAUModern = {
               setCallActive: function(active, isVideo) {
                 try {
@@ -637,11 +685,11 @@ jobs:
             done
           fi
 
-      - name: 8. Configure Gradle, Mirrors & AndroidManifest.xml (Native CallStyle + SpecialUse FGS + PiP)
+      - name: 8. Configure Gradle, Mirrors & AndroidManifest.xml (VoIP PhoneCall FGS + Lockscreen FullScreenIntent)
         run: |
           cat << 'EOF' >> android/gradle.properties
 
-          # Anti HTTP 429 Too Many Requests (Batasi burst koneksi paralel Gradle)
+          # Anti HTTP 429 Too Many Requests
           org.gradle.workers.max=2
           org.gradle.parallel=false
           org.gradle.internal.http.connectionTimeout=120000
@@ -726,9 +774,11 @@ jobs:
               "android.permission.DISABLE_KEYGUARD",
               "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
               "android.permission.SCHEDULE_EXACT_ALARM",
+              "android.permission.USE_EXACT_ALARM",
               "android.permission.RECEIVE_BOOT_COMPLETED",
+              "android.permission.MANAGE_OWN_CALLS",
               "android.permission.FOREGROUND_SERVICE",
-              "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+              "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
               "android.permission.FOREGROUND_SERVICE_DATA_SYNC"
           ]
           perm_xml = "\n".join([f'    <uses-permission android:name="{p}" />' for p in permissions if p not in mf])
@@ -775,11 +825,7 @@ jobs:
                       android:enabled="true"
                       android:exported="false"
                       android:stopWithTask="false"
-                      android:foregroundServiceType="specialUse">
-                      <property
-                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                          android:value="Tactical VoIP and incoming call standby service" />
-                  </service>
+                      android:foregroundServiceType="phoneCall|dataSync" />
 
                   <receiver
                       android:name=".BootReceiver"
@@ -800,7 +846,7 @@ jobs:
               f.write(mf)
           EOF
 
-      - name: 9. Generate Native Tactical Java Classes (Native CallStyle + Lockscreen Swa Bhuwana + Anti-Sleep)
+      - name: 9. Generate Native Tactical Java Classes (Crash-Proof Lockscreen Notification + Anti-Kill Guard)
         run: |
           JAVA_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$JAVA_DIR"
@@ -1111,6 +1157,32 @@ jobs:
                   );
               }
 
+              public void openSpecificPermissionPage(String key) {
+                  try {
+                      if ("notifications".equals(key)) {
+                          Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                          i.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+                          startActivity(i);
+                      } else if ("fullscreen".equals(key) && Build.VERSION.SDK_INT >= 34) {
+                          Intent i = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT);
+                          i.setData(Uri.parse("package:" + getPackageName()));
+                          startActivity(i);
+                      } else if ("overlay".equals(key) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                          Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
+                          startActivity(i);
+                      } else if ("battery".equals(key) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                          Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                          i.setData(Uri.parse("package:" + getPackageName()));
+                          startActivity(i);
+                      }
+                  } catch (Exception e) {
+                      try {
+                          Intent fallback = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
+                          startActivity(fallback);
+                      } catch (Exception ignored) {}
+                  }
+              }
+
               private void requestAllAuthorizationsSequentially() {
                   if (permissionStep == 0) {
                       permissionStep = 1;
@@ -1148,13 +1220,8 @@ jobs:
                       if (Build.VERSION.SDK_INT >= 34) {
                           NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                           if (nm != null && !nm.canUseFullScreenIntent()) {
-                              Toast.makeText(this, "Aktifkan 'Notifikasi layar penuh' agar panggilan muncul di layar kunci", Toast.LENGTH_LONG).show();
-                              try {
-                                  Intent fsi = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT);
-                                  fsi.setData(Uri.parse("package:" + getPackageName()));
-                                  startActivity(fsi);
-                                  return;
-                              } catch (Exception ignored) {}
+                              openSpecificPermissionPage("fullscreen");
+                              return;
                           }
                       }
                   }
@@ -1162,12 +1229,8 @@ jobs:
                   if (permissionStep <= 2) {
                       permissionStep = 3;
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
-                          Toast.makeText(this, "Aktifkan 'Muncul di atas aplikasi lain' untuk layar panggilan penuh", Toast.LENGTH_LONG).show();
-                          try {
-                              Intent ov = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
-                              startActivity(ov);
-                              return;
-                          } catch (Exception ignored) {}
+                          openSpecificPermissionPage("overlay");
+                          return;
                       }
                   }
 
@@ -1176,11 +1239,7 @@ jobs:
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                           PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
                           if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
-                              try {
-                                  Intent bat = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
-                                  bat.setData(Uri.parse("package:" + getPackageName()));
-                                  startActivity(bat);
-                              } catch (Exception ignored) {}
+                              openSpecificPermissionPage("battery");
                           }
                       }
                   }
@@ -1329,6 +1388,35 @@ jobs:
               }
 
               public class AndroidBridge {
+                  @JavascriptInterface
+                  public String getSystemReadiness() {
+                      try {
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                          boolean notifOk = nm == null || nm.areNotificationsEnabled();
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                              notifOk = notifOk && (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED);
+                          }
+                          boolean fsiOk = (Build.VERSION.SDK_INT < 34) || (nm != null && nm.canUseFullScreenIntent());
+                          boolean ovOk = (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) || Settings.canDrawOverlays(MainActivity.this);
+                          boolean batOk = (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) || (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName()));
+
+                          JSONObject j = new JSONObject();
+                          j.put("notifications", notifOk);
+                          j.put("fullScreen", fsiOk);
+                          j.put("overlay", ovOk);
+                          j.put("battery", batOk);
+                          return j.toString();
+                      } catch (Exception e) {
+                          return "";
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void openPermissionSetting(String key) {
+                      runOnUiThread(() -> openSpecificPermissionPage(key));
+                  }
+
                   @JavascriptInterface
                   public String consumePendingCallDecision() {
                       try {
@@ -1674,7 +1762,7 @@ jobs:
           }
           EOF
 
-          # C. MyFirebaseMessagingService.java (Native Android CallStyle + Lockscreen FullScreenIntent)
+          # C. MyFirebaseMessagingService.java (Bebas CallStyle Exception + Guaranteed Notify & FullScreen Launch)
           cat << 'EOF' > "$JAVA_DIR/MyFirebaseMessagingService.java"
           package id.mil.tniau.whatsappau;
 
@@ -1696,7 +1784,6 @@ jobs:
           import android.os.VibrationEffect;
           import android.os.Vibrator;
           import androidx.core.app.NotificationCompat;
-          import androidx.core.app.Person;
           import androidx.core.app.RemoteInput;
           import com.google.firebase.messaging.FirebaseMessagingService;
           import com.google.firebase.messaging.RemoteMessage;
@@ -1704,8 +1791,8 @@ jobs:
           import java.util.concurrent.ConcurrentHashMap;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              public static final String CALL_LOCK_CHANNEL_ID = "waau_call_urgent_v10";
-              public static final String MSG_CHANNEL_ID = "waau_messages_v10";
+              public static final String CALL_LOCK_CHANNEL_ID = "waau_lockscreen_call_v11";
+              public static final String MSG_CHANNEL_ID = "waau_messages_v11";
 
               private static volatile MediaPlayer activeMediaPlayer = null;
               private static volatile Vibrator activeVibrator = null;
@@ -1800,7 +1887,7 @@ jobs:
                       } else {
                           ctx.startService(svc);
                       }
-                  } catch (Exception ignored) {}
+                  } catch (Throwable ignored) {}
 
                   MainActivity.notifyIncomingCallToWebView(safeName, safeNrp, safeType, true);
 
@@ -1810,8 +1897,6 @@ jobs:
 
                   wakeScreen(ctx);
                   startCallRingtone(ctx);
-
-                  NotificationManager manager = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
 
                   Intent fullScreenIntent = new Intent(ctx, IncomingCallActivity.class);
                   fullScreenIntent.addFlags(
@@ -1825,79 +1910,73 @@ jobs:
                   fullScreenIntent.putExtra("callerNrp", safeNrp);
                   fullScreenIntent.putExtra("callType", safeType);
 
-                  PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(
-                      ctx, 202, fullScreenIntent,
-                      PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-                  );
+                  // 1. Posting Notifikasi Layar Kunci Standar CATEGORY_CALL (Tanpa CallStyle agar tidak pernah throw exception)
+                  try {
+                      NotificationManager manager = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
 
-                  Intent rejectIntent = new Intent(ctx, CallActionReceiver.class);
-                  rejectIntent.setAction(CallActionReceiver.ACTION_CALL_DECISION);
-                  rejectIntent.putExtra("waau_call_action", "reject");
-                  rejectIntent.putExtra("callerName", safeName);
-                  rejectIntent.putExtra("callerNrp", safeNrp);
-                  rejectIntent.putExtra("callType", safeType);
-                  PendingIntent rejectPendingIntent = PendingIntent.getBroadcast(
-                      ctx, 203, rejectIntent,
-                      PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-                  );
-
-                  Intent answerIntent = new Intent(ctx, CallActionReceiver.class);
-                  answerIntent.setAction(CallActionReceiver.ACTION_CALL_DECISION);
-                  answerIntent.putExtra("waau_call_action", "answer");
-                  answerIntent.putExtra("callerName", safeName);
-                  answerIntent.putExtra("callerNrp", safeNrp);
-                  answerIntent.putExtra("callType", safeType);
-                  PendingIntent answerPendingIntent = PendingIntent.getBroadcast(
-                      ctx, 204, answerIntent,
-                      PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-                  );
-
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                      NotificationChannel lockCh = new NotificationChannel(
-                          CALL_LOCK_CHANNEL_ID,
-                          "Panggilan Masuk Layar Kunci WhatsappAU",
-                          NotificationManager.IMPORTANCE_HIGH
+                      PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(
+                          ctx, 202, fullScreenIntent,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                       );
-                      lockCh.setDescription("Notifikasi panggilan layar penuh WhatsappAU");
-                      lockCh.setSound(null, null);
-                      lockCh.enableVibration(true);
-                      lockCh.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-                      lockCh.setBypassDnd(true);
-                      if (manager != null) manager.createNotificationChannel(lockCh);
-                  }
 
-                  String callerHeader = safeNrp.isEmpty() ? safeName : (safeName + " / " + safeNrp);
-                  Person callerPerson = new Person.Builder()
-                      .setName(callerHeader)
-                      .setImportant(true)
-                      .build();
+                      Intent rejectIntent = new Intent(ctx, CallActionReceiver.class);
+                      rejectIntent.setAction(CallActionReceiver.ACTION_CALL_DECISION);
+                      rejectIntent.putExtra("waau_call_action", "reject");
+                      rejectIntent.putExtra("callerName", safeName);
+                      rejectIntent.putExtra("callerNrp", safeNrp);
+                      rejectIntent.putExtra("callType", safeType);
+                      PendingIntent rejectPendingIntent = PendingIntent.getBroadcast(
+                          ctx, 203, rejectIntent,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                      );
 
-                  NotificationCompat.CallStyle callStyle = NotificationCompat.CallStyle.forIncomingCall(
-                      callerPerson,
-                      rejectPendingIntent,
-                      answerPendingIntent
-                  );
-                  if ("video".equalsIgnoreCase(safeType)) {
-                      callStyle.setIsVideo(true);
-                  }
+                      Intent answerIntent = new Intent(ctx, CallActionReceiver.class);
+                      answerIntent.setAction(CallActionReceiver.ACTION_CALL_DECISION);
+                      answerIntent.putExtra("waau_call_action", "answer");
+                      answerIntent.putExtra("callerName", safeName);
+                      answerIntent.putExtra("callerNrp", safeNrp);
+                      answerIntent.putExtra("callType", safeType);
+                      PendingIntent answerPendingIntent = PendingIntent.getBroadcast(
+                          ctx, 204, answerIntent,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                      );
 
-                  NotificationCompat.Builder lockBuilder = new NotificationCompat.Builder(ctx, CALL_LOCK_CHANNEL_ID)
-                      .setSmallIcon(android.R.drawable.sym_call_incoming)
-                      .setContentTitle(callerHeader)
-                      .setContentText("video".equalsIgnoreCase(safeType) ? "Panggilan Video Masuk • WhatsappAU" : "Panggilan Suara Masuk • WhatsappAU")
-                      .setPriority(NotificationCompat.PRIORITY_MAX)
-                      .setCategory(NotificationCompat.CATEGORY_CALL)
-                      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                      .setOngoing(true)
-                      .setAutoCancel(false)
-                      .setStyle(callStyle)
-                      .setFullScreenIntent(fullScreenPendingIntent, true)
-                      .setContentIntent(fullScreenPendingIntent);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          NotificationChannel lockCh = new NotificationChannel(
+                              CALL_LOCK_CHANNEL_ID,
+                              "Panggilan Masuk Layar Kunci WhatsappAU",
+                              NotificationManager.IMPORTANCE_HIGH
+                          );
+                          lockCh.setDescription("Notifikasi panggilan layar penuh WhatsappAU");
+                          lockCh.setSound(null, null);
+                          lockCh.enableVibration(true);
+                          lockCh.setVibrationPattern(new long[]{0, 400, 300, 400});
+                          lockCh.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                          lockCh.setBypassDnd(true);
+                          if (manager != null) manager.createNotificationChannel(lockCh);
+                      }
 
-                  if (manager != null) {
-                      manager.notify(202, lockBuilder.build());
-                  }
+                      String callerHeader = safeNrp.isEmpty() ? safeName : (safeName + " / " + safeNrp);
+                      NotificationCompat.Builder lockBuilder = new NotificationCompat.Builder(ctx, CALL_LOCK_CHANNEL_ID)
+                          .setSmallIcon(android.R.drawable.sym_call_incoming)
+                          .setContentTitle(callerHeader)
+                          .setContentText("video".equalsIgnoreCase(safeType) ? "Panggilan Video Masuk • WhatsappAU" : "Panggilan Suara Masuk • WhatsappAU")
+                          .setPriority(NotificationCompat.PRIORITY_MAX)
+                          .setCategory(NotificationCompat.CATEGORY_CALL)
+                          .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                          .setOngoing(true)
+                          .setAutoCancel(false)
+                          .addAction(android.R.drawable.ic_menu_close_clear_cancel, "TOLAK", rejectPendingIntent)
+                          .addAction(android.R.drawable.sym_action_call, "TERIMA", answerPendingIntent)
+                          .setFullScreenIntent(fullScreenPendingIntent, true)
+                          .setContentIntent(fullScreenPendingIntent);
 
+                      if (manager != null) {
+                          manager.notify(202, lockBuilder.build());
+                      }
+                  } catch (Throwable ignored) {}
+
+                  // 2. Luncurkan Langsung Layar Swa Bhuwana Paksa di Atas Layar Kunci
                   try {
                       if (Build.VERSION.SDK_INT >= 34) {
                           ActivityOptions opts = ActivityOptions.makeBasic();
@@ -1908,8 +1987,8 @@ jobs:
                       } else {
                           ctx.startActivity(fullScreenIntent);
                       }
-                  } catch (Exception e) {
-                      try { ctx.startActivity(fullScreenIntent); } catch (Exception ignored) {}
+                  } catch (Throwable e) {
+                      try { ctx.startActivity(fullScreenIntent); } catch (Throwable ignored) {}
                   }
               }
 
@@ -2020,66 +2099,68 @@ jobs:
               }
 
               public static void showMessageNotificationStatic(Context ctx, String senderName, String senderNrp, String body) {
-                  NotificationManager manager = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                      NotificationChannel ch = new NotificationChannel(
-                          MSG_CHANNEL_ID,
-                          "Pesan Taktis WhatsappAU",
-                          NotificationManager.IMPORTANCE_HIGH
-                      );
-                      ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-                      ch.enableVibration(true);
-                      if (manager != null) manager.createNotificationChannel(ch);
-                  }
+                  try {
+                      NotificationManager manager = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          NotificationChannel ch = new NotificationChannel(
+                              MSG_CHANNEL_ID,
+                              "Pesan Taktis WhatsappAU",
+                              NotificationManager.IMPORTANCE_HIGH
+                          );
+                          ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                          ch.enableVibration(true);
+                          if (manager != null) manager.createNotificationChannel(ch);
+                      }
 
-                  int notifId = (int) (System.currentTimeMillis() % 10000) + 1000;
-                  String safeSender = senderName != null ? senderName : "Personel TNI AU";
-                  String safeNrp = senderNrp != null ? senderNrp : "";
-                  String title = safeNrp.isEmpty() ? safeSender : (safeSender + " / " + safeNrp);
+                      int notifId = (int) (System.currentTimeMillis() % 10000) + 1000;
+                      String safeSender = senderName != null ? senderName : "Personel TNI AU";
+                      String safeNrp = senderNrp != null ? senderNrp : "";
+                      String title = safeNrp.isEmpty() ? safeSender : (safeSender + " / " + safeNrp);
 
-                  Intent openIntent = new Intent(ctx, MainActivity.class);
-                  openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                  PendingIntent pi = PendingIntent.getActivity(ctx, notifId, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                      Intent openIntent = new Intent(ctx, MainActivity.class);
+                      openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                      PendingIntent pi = PendingIntent.getActivity(ctx, notifId, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-                  RemoteInput remoteInput = new RemoteInput.Builder(CallActionReceiver.KEY_TEXT_REPLY)
-                      .setLabel("Balas pesan...")
-                      .build();
+                      RemoteInput remoteInput = new RemoteInput.Builder(CallActionReceiver.KEY_TEXT_REPLY)
+                          .setLabel("Balas pesan...")
+                          .build();
 
-                  Intent replyIntent = new Intent(ctx, CallActionReceiver.class);
-                  replyIntent.setAction(CallActionReceiver.ACTION_INLINE_REPLY);
-                  replyIntent.putExtra("senderName", safeSender);
-                  replyIntent.putExtra("senderNrp", safeNrp);
-                  replyIntent.putExtra("notifId", notifId);
+                      Intent replyIntent = new Intent(ctx, CallActionReceiver.class);
+                      replyIntent.setAction(CallActionReceiver.ACTION_INLINE_REPLY);
+                      replyIntent.putExtra("senderName", safeSender);
+                      replyIntent.putExtra("senderNrp", safeNrp);
+                      replyIntent.putExtra("notifId", notifId);
 
-                  int replyFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-                      ? (PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE)
-                      : PendingIntent.FLAG_UPDATE_CURRENT;
-                  PendingIntent replyPi = PendingIntent.getBroadcast(ctx, notifId + 1, replyIntent, replyFlags);
+                      int replyFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                          ? (PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE)
+                          : PendingIntent.FLAG_UPDATE_CURRENT;
+                      PendingIntent replyPi = PendingIntent.getBroadcast(ctx, notifId + 1, replyIntent, replyFlags);
 
-                  NotificationCompat.Action replyAction = new NotificationCompat.Action.Builder(
-                      android.R.drawable.ic_menu_send,
-                      "Balas",
-                      replyPi
-                  ).addRemoteInput(remoteInput).build();
+                      NotificationCompat.Action replyAction = new NotificationCompat.Action.Builder(
+                          android.R.drawable.ic_menu_send,
+                          "Balas",
+                          replyPi
+                      ).addRemoteInput(remoteInput).build();
 
-                  NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, MSG_CHANNEL_ID)
-                      .setSmallIcon(android.R.drawable.stat_notify_chat)
-                      .setContentTitle(title)
-                      .setContentText(body != null ? body : "Pesan baru diterima")
-                      .setAutoCancel(true)
-                      .setPriority(NotificationCompat.PRIORITY_HIGH)
-                      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                      .addAction(replyAction)
-                      .setContentIntent(pi);
+                      NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, MSG_CHANNEL_ID)
+                          .setSmallIcon(android.R.drawable.stat_notify_chat)
+                          .setContentTitle(title)
+                          .setContentText(body != null ? body : "Pesan baru diterima")
+                          .setAutoCancel(true)
+                          .setPriority(NotificationCompat.PRIORITY_HIGH)
+                          .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                          .addAction(replyAction)
+                          .setContentIntent(pi);
 
-                  if (manager != null) {
-                      manager.notify(notifId, b.build());
-                  }
+                      if (manager != null) {
+                          manager.notify(notifId, b.build());
+                      }
+                  } catch (Throwable ignored) {}
               }
           }
           EOF
 
-          # D. IncomingCallActivity.java (Tampil di Atas Layar Kunci Tanpa Terhalang PIN)
+          # D. IncomingCallActivity.java
           cat << 'EOF' > "$JAVA_DIR/IncomingCallActivity.java"
           package id.mil.tniau.whatsappau;
 
@@ -2419,7 +2500,7 @@ jobs:
           }
           EOF
 
-          # E. KeepAliveService.java (SpecialUse Anti-Sleep Android 14/15 + Watchdog 30 Detik)
+          # E. KeepAliveService.java (PhoneCall VoIP FGS + Doze-Exempt AlarmClock Watchdog)
           cat << 'EOF' > "$JAVA_DIR/KeepAliveService.java"
           package id.mil.tniau.whatsappau;
 
@@ -2434,7 +2515,6 @@ jobs:
           import android.content.pm.ServiceInfo;
           import android.os.Build;
           import android.os.IBinder;
-          import android.os.SystemClock;
           import androidx.core.app.NotificationCompat;
 
           public class KeepAliveService extends Service {
@@ -2466,14 +2546,18 @@ jobs:
                           .build();
 
                       if (Build.VERSION.SDK_INT >= 34) {
-                          startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                          try {
+                              startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL | ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                          } catch (Throwable t) {
+                              startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                          }
                       } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                           startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
                       } else {
                           startForeground(101, notif);
                       }
                       scheduleWatchdogAlarm();
-                  } catch (Exception ignored) {}
+                  } catch (Throwable ignored) {}
                   return START_STICKY;
               }
 
@@ -2487,13 +2571,18 @@ jobs:
                           this, 777, restartIntent,
                           PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                       );
-                      long triggerAt = SystemClock.elapsedRealtime() + 30000L;
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                          am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                      long triggerAt = System.currentTimeMillis() + 30000L;
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                          PendingIntent showIntent = PendingIntent.getActivity(
+                              this, 778, new Intent(this, MainActivity.class),
+                              PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                          );
+                          AlarmManager.AlarmClockInfo info = new AlarmManager.AlarmClockInfo(triggerAt, showIntent);
+                          am.setAlarmClock(info, pi);
                       } else {
-                          am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                          am.setExact(AlarmManager.RTC_WAKEUP, triggerAt, pi);
                       }
-                  } catch (Exception ignored) {}
+                  } catch (Throwable ignored) {}
               }
 
               @Override
@@ -2503,7 +2592,7 @@ jobs:
                       Intent broadcast = new Intent(this, BootReceiver.class);
                       broadcast.setAction("id.mil.tniau.whatsappau.RESTART_SERVICE");
                       sendBroadcast(broadcast);
-                  } catch (Exception ignored) {}
+                  } catch (Throwable ignored) {}
                   super.onTaskRemoved(rootIntent);
               }
 
@@ -2533,7 +2622,7 @@ jobs:
                       } else {
                           context.startService(svc);
                       }
-                  } catch (Exception ignored) {}
+                  } catch (Throwable ignored) {}
               }
           }
           EOF
