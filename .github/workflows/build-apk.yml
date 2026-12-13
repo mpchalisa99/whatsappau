@@ -45,7 +45,7 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
 
-      - name: 5. Install Dependencies & Inject Auto-FCM Sync + WakeCall + Lockscreen Intercept
+      - name: 5. Install Dependencies & Inject Native Bridge (Aligned with p2pManager.ts)
         run: |
           npm install --legacy-peer-deps || npm install
 
@@ -58,27 +58,6 @@ jobs:
           (function() {
             if (window.__WAAU_BRIDGE_LOADED__) return;
             window.__WAAU_BRIDGE_LOADED__ = true;
-
-            const CONFIGURED_PUSH_SERVER = "${{ secrets.WAAU_PUSH_SERVER }}".trim();
-
-            function resolvePushServerUrl() {
-              if (CONFIGURED_PUSH_SERVER && CONFIGURED_PUSH_SERVER.startsWith("http")) {
-                return CONFIGURED_PUSH_SERVER.replace(/\/+$/, "");
-              }
-              const candidates = [
-                window.__WAAU_PUSH_SERVER__,
-                window.VITE_PUSH_SERVER_URL,
-                localStorage.getItem("waau_push_server"),
-                localStorage.getItem("pushServerUrl"),
-                localStorage.getItem("serverUrl")
-              ];
-              for (const c of candidates) {
-                if (c && typeof c === "string" && c.trim().startsWith("http")) {
-                  return c.trim().replace(/\/+$/, "");
-                }
-              }
-              return "";
-            }
 
             // 1. Kunci Mutlak Layar HP (Anti Geser Atas-Bawah & Kiri-Kanan)
             function enforceViewport() {
@@ -134,474 +113,13 @@ jobs:
               enforceViewport();
             }
 
-            // 2. Konfigurasi STUN + TURN Server untuk menembus CGNAT Data Seluler
-            const FAST_ICE_SERVERS = [
-              { urls: "stun:stun.l.google.com:19302" },
-              { urls: "stun:stun1.l.google.com:19302" },
-              {
-                urls: [
-                  "turn:openrelay.metered.ca:80",
-                  "turn:openrelay.metered.ca:443",
-                  "turn:openrelay.metered.ca:443?transport=tcp"
-                ],
-                username: "openrelayproject",
-                credential: "openrelayproject"
-              },
-              {
-                urls: [
-                  "turn:a.relay.metered.ca:80",
-                  "turn:a.relay.metered.ca:443",
-                  "turn:a.relay.metered.ca:443?transport=tcp"
-                ],
-                username: "e8dd65b92f62d3e36cae2b9c",
-                credential: "2873542841625444"
-              }
-            ];
-
-            function ensureTurnServers(iceList) {
-              const hasTurn = Array.isArray(iceList) && iceList.some(s => {
-                const u = Array.isArray(s.urls) ? s.urls.join(",") : String(s.urls || s.url || "");
-                return u.includes("turn:");
-              });
-              return hasTurn ? iceList : FAST_ICE_SERVERS;
-            }
-
-            if (typeof window.RTCPeerConnection === "function") {
-              const OrigRTC = window.RTCPeerConnection;
-              window.RTCPeerConnection = function(config, constraints) {
-                const nextConfig = Object.assign({}, config || {});
-                nextConfig.iceCandidatePoolSize = 4;
-                nextConfig.iceTransportPolicy = "all";
-                nextConfig.iceServers = ensureTurnServers(nextConfig.iceServers);
-                return new OrigRTC(nextConfig, constraints);
-              };
-              window.RTCPeerConnection.prototype = OrigRTC.prototype;
-              Object.keys(OrigRTC).forEach(k => {
-                try { window.RTCPeerConnection[k] = OrigRTC[k]; } catch (e) {}
-              });
-            }
-
-            // 3. Sinkronisasi Token FCM Otomatis + Pemicu WakeCall ke Server
-            window.__WAAU_ACTIVE_PEER__ = null;
-            window.__WAAU_MY_NRP__ = "";
-            window.__WAAU_INCOMING_MEDIA_CALLS__ = [];
-            window.__WAAU_DATA_CONNECTIONS__ = new Map();
-            window.__WAAU_REJECTED_CALLERS__ = {};
-            let lastNativeTriggerTs = 0;
-            let lastWakeCallSentKey = "";
-            let lastWakeCallSentTs = 0;
-
-            function normalizeNrpDigits(val) {
-              const raw = String(val || '');
-              const noPrefix = raw.replace(/^wau-nrp-/i, '');
-              const digits = noPrefix.replace(/\D/g, '');
-              return digits || noPrefix.trim();
-            }
-
-            function detectCurrentUserIdentity() {
-              let nrp = normalizeNrpDigits(window.__WAAU_MY_NRP__);
-              let name = "";
-              try {
-                const keys = ["myNrp", "userNrp", "nrp", "waau_nrp", "currentUserNrp"];
-                for (const k of keys) {
-                  const v = localStorage.getItem(k);
-                  if (v) {
-                    const d = normalizeNrpDigits(v);
-                    if (d) { nrp = d; break; }
-                  }
-                }
-                const profileKeys = ["waau_user", "userProfile", "currentUser", "profile", "user"];
-                for (const pk of profileKeys) {
-                  const raw = localStorage.getItem(pk);
-                  if (raw && raw.startsWith("{")) {
-                    const parsed = JSON.parse(raw);
-                    if (!nrp && (parsed.nrp || parsed.id)) nrp = normalizeNrpDigits(parsed.nrp || parsed.id);
-                    if (!name && (parsed.name || parsed.nama || parsed.fullName)) {
-                      name = String(parsed.name || parsed.nama || parsed.fullName).trim();
-                    }
-                  }
-                }
-                if (!name) {
-                  name = (localStorage.getItem("myName") || localStorage.getItem("userName") || localStorage.getItem("nama") || "").trim();
-                }
-              } catch (e) {}
-              return { nrp: nrp, name: name || (nrp ? ("Personel " + nrp) : "Personel TNI AU") };
-            }
-
-            function registerDeviceTokenToServer() {
-              try {
-                const serverUrl = resolvePushServerUrl();
-                if (!serverUrl) return;
-                const token = (window.AndroidBridge && typeof window.AndroidBridge.getFcmToken === "function")
-                  ? window.AndroidBridge.getFcmToken()
-                  : (window.__WAAU_FCM_TOKEN__ || localStorage.getItem("fcm_token") || "");
-                const me = detectCurrentUserIdentity();
-                if (token && me.nrp) {
-                  fetch(serverUrl + "/api/register-token", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ nrp: me.nrp, name: me.name, token: token })
-                  }).catch(function() {});
-                }
-              } catch (e) {}
-            }
-
-            window.triggerFcmWakeCall = function(targetNrp, callerName, callerNrp, callType) {
-              try {
-                const serverUrl = resolvePushServerUrl();
-                const cleanTarget = normalizeNrpDigits(targetNrp);
-                if (!serverUrl || !cleanTarget) return;
-
-                const me = detectCurrentUserIdentity();
-                const finalCallerNrp = normalizeNrpDigits(callerNrp || me.nrp);
-                const finalCallerName = (callerName && String(callerName).trim()) ? String(callerName).trim() : me.name;
-                const finalType = callType || "audio";
-
-                const dedupKey = cleanTarget + "|" + finalType;
-                const now = Date.now();
-                if (dedupKey === lastWakeCallSentKey && (now - lastWakeCallSentTs < 4000)) return;
-                lastWakeCallSentKey = dedupKey;
-                lastWakeCallSentTs = now;
-
-                try {
-                  if (window.AndroidBridge && typeof window.AndroidBridge.setOutgoingTarget === "function") {
-                    window.AndroidBridge.setOutgoingTarget(cleanTarget);
-                  }
-                } catch (e) {}
-
-                fetch(serverUrl + "/api/notify-call", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    targetNrp: cleanTarget,
-                    callerName: finalCallerName,
-                    callerNrp: finalCallerNrp,
-                    callType: finalType,
-                    action: "call"
-                  })
-                }).catch(function() {});
-              } catch (e) {}
-            };
-
-            window.triggerFcmCancelCall = function(targetNrp) {
-              try {
-                const serverUrl = resolvePushServerUrl();
-                const cleanTarget = normalizeNrpDigits(targetNrp);
-                if (!serverUrl || !cleanTarget) return;
-                const me = detectCurrentUserIdentity();
-                fetch(serverUrl + "/api/notify-call", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    targetNrp: cleanTarget,
-                    callerName: me.name,
-                    callerNrp: me.nrp,
-                    callType: "audio",
-                    action: "cancel"
-                  })
-                }).catch(function() {});
-              } catch (e) {}
-            };
-
-            setTimeout(registerDeviceTokenToServer, 2000);
-            setTimeout(registerDeviceTokenToServer, 6000);
-            setInterval(registerDeviceTokenToServer, 45000);
-
-            function extractCallerInfoFromDom(fallbackNrp) {
-              let callerNrp = normalizeNrpDigits(fallbackNrp || '');
-              let callerName = '';
-              try {
-                const bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
-                const lines = bodyText.split('\n').map(l => l.trim()).filter(Boolean);
-                for (let i = 0; i < lines.length; i++) {
-                  const low = lines[i].toLowerCase();
-                  if (low.includes('panggilan masuk') || low.includes('incoming call') || low.includes('panggilan video') || low.includes('panggilan suara')) {
-                    if (i > 0 && lines[i - 1].length >= 3 && lines[i - 1].length <= 45) {
-                      callerName = lines[i - 1];
-                    } else if (i + 1 < lines.length && lines[i + 1].length >= 3 && lines[i + 1].length <= 45) {
-                      callerName = lines[i + 1];
-                    }
-                    break;
-                  }
-                }
-                if (!callerNrp) {
-                  const nrpMatch = bodyText.match(/\b\d{6,12}\b/);
-                  if (nrpMatch) callerNrp = nrpMatch[0];
-                }
-              } catch (e) {}
-              return {
-                callerName: callerName || (callerNrp ? ('Personel ' + callerNrp) : 'Panggilan Masuk'),
-                callerNrp: callerNrp
-              };
-            }
-
-            function triggerNativeIncomingIfLocked(callerName, callerNrp, callType) {
-              const now = Date.now();
-              if (now - lastNativeTriggerTs < 4000) return;
-              lastNativeTriggerTs = now;
-
-              const info = extractCallerInfoFromDom(callerNrp);
-              const finalName = (callerName && callerName.trim()) ? callerName.trim() : info.callerName;
-              const finalNrp = (callerNrp && callerNrp.trim()) ? normalizeNrpDigits(callerNrp) : info.callerNrp;
-              const finalType = callType || 'audio';
-
-              try {
-                if (window.AndroidBridge && typeof window.AndroidBridge.onIncomingCall === 'function') {
-                  window.AndroidBridge.onIncomingCall(finalName, finalNrp, finalType);
-                }
-              } catch (e) {}
-            }
-
-            function markRejectedCaller(nrpOrPeer) {
-              const clean = normalizeNrpDigits(nrpOrPeer);
-              if (clean) {
-                window.__WAAU_REJECTED_CALLERS__[clean] = Date.now();
-              }
-            }
-
-            function isRejectedCaller(nrpOrPeer) {
-              const clean = normalizeNrpDigits(nrpOrPeer);
-              if (!clean) return false;
-              const ts = window.__WAAU_REJECTED_CALLERS__[clean];
-              if (!ts) return false;
-              if (Date.now() - ts > 30000) {
-                delete window.__WAAU_REJECTED_CALLERS__[clean];
-                return false;
-              }
-              return true;
-            }
-
-            function registerIncomingMediaCall(callObj) {
-              if (!callObj) return;
-              if (isRejectedCaller(callObj.peer)) {
-                try { callObj.close(); } catch (e) {}
-                sendRejectSignal(callObj.peer);
-                return;
-              }
-
-              window.__WAAU_INCOMING_MEDIA_CALLS__.push(callObj);
-              callObj.on('close', function() {
-                window.__WAAU_INCOMING_MEDIA_CALLS__ = window.__WAAU_INCOMING_MEDIA_CALLS__.filter(c => c !== callObj);
-              });
-
-              const meta = callObj.metadata || {};
-              const cName = meta.callerName || meta.name || meta.senderName || '';
-              const cNrp = meta.callerNrp || meta.nrp || callObj.peer || '';
-              const cType = meta.callType || (meta.video ? 'video' : 'audio');
-              triggerNativeIncomingIfLocked(cName, cNrp, cType);
-
-              const pending = getPendingDecision();
-              if (pending && pending.decision === 'reject') {
-                markRejectedCaller(pending.callerNrp || callObj.peer);
-                try { callObj.close(); } catch (e) {}
-                sendRejectSignal(pending.callerNrp || callObj.peer);
-                clearPendingDecision();
-              } else if (pending && pending.decision === 'answer') {
-                setTimeout(function() {
-                  if (executeDecisionNow('answer', pending.callerNrp || callObj.peer, pending.callerName || '', pending.callType || '')) {
-                    clearPendingDecision();
-                  }
-                }, 150);
-              }
-            }
-
-            function sendRejectSignal(targetPeerId) {
-              const clean = normalizeNrpDigits(targetPeerId);
-              if (!clean) return;
-              const hangupPayload = { type: 'CALL_SIGNAL', action: 'HANGUP', fromNrp: '', sentAt: Date.now() };
-              window.__WAAU_DATA_CONNECTIONS__.forEach(function(conn, key) {
-                if (conn && conn.open && (normalizeNrpDigits(key) === clean || normalizeNrpDigits(conn.peer) === clean)) {
-                  try { conn.send(hangupPayload); } catch (e) {}
-                }
-              });
-            }
-
-            function monitorDataConnection(conn) {
-              if (!conn) return;
-              if (typeof conn.send === 'function' && !conn.__waauSendWrapped) {
-                const origSend = conn.send.bind(conn);
-                conn.send = function(payload) {
-                  try {
-                    const obj = (typeof payload === 'string') ? JSON.parse(payload) : payload;
-                    if (obj && typeof obj === 'object') {
-                      const t = String(obj.type || obj.event || '').toUpperCase();
-                      const act = String(obj.action || '').toUpperCase();
-                      if ((t.includes('CALL') || t.includes('RING') || act === 'INVITE' || act === 'OFFER') && act !== 'HANGUP' && act !== 'REJECT' && act !== 'END') {
-                        window.triggerFcmWakeCall(
-                          conn.peer,
-                          obj.callerName || obj.senderName || '',
-                          obj.callerNrp || obj.fromNrp || '',
-                          obj.callType || (obj.isVideo ? 'video' : 'audio')
-                        );
-                      } else if (act === 'HANGUP' || act === 'CANCEL' || act === 'END') {
-                        window.triggerFcmCancelCall(conn.peer);
-                      }
-                    }
-                  } catch (e) {}
-                  return origSend(payload);
-                };
-                conn.__waauSendWrapped = true;
-              }
-
-              if (typeof conn.on === 'function') {
-                conn.on('data', function(data) {
-                  try {
-                    const obj = (typeof data === 'string') ? JSON.parse(data) : data;
-                    if (!obj || typeof obj !== 'object') return;
-                    const t = String(obj.type || obj.event || '').toUpperCase();
-                    const act = String(obj.action || '').toUpperCase();
-                    if (
-                      t.includes('CALL') ||
-                      t.includes('RING') ||
-                      act === 'INVITE' ||
-                      act === 'OFFER' ||
-                      act === 'RINGING'
-                    ) {
-                      if (act !== 'HANGUP' && act !== 'REJECT' && act !== 'END') {
-                        triggerNativeIncomingIfLocked(
-                          obj.callerName || obj.senderName || obj.name || '',
-                          obj.callerNrp || obj.fromNrp || obj.senderNrp || conn.peer || '',
-                          obj.callType || (obj.isVideo ? 'video' : 'audio')
-                        );
-                      }
-                    }
-                  } catch (e) {}
-                });
-              }
-            }
-
-            function wrapPeerConstructor(OrigPeer) {
-              if (typeof OrigPeer !== "function" || OrigPeer.__waauWrapped) return OrigPeer;
-              const WrappedPeer = function(id, options) {
-                let peerId = id;
-                let opts = options;
-                if (typeof id === "object" && id !== null) {
-                  opts = id;
-                  peerId = undefined;
-                }
-                if (peerId) {
-                  window.__WAAU_MY_NRP__ = normalizeNrpDigits(peerId);
-                  setTimeout(registerDeviceTokenToServer, 800);
-                }
-
-                const nextOpts = Object.assign({ pingInterval: 3000 }, opts || {});
-                nextOpts.pingInterval = 3000;
-                nextOpts.config = Object.assign({}, nextOpts.config || {}, {
-                  iceCandidatePoolSize: 4,
-                  iceTransportPolicy: "all",
-                  iceServers: ensureTurnServers(nextOpts.config && nextOpts.config.iceServers)
-                });
-
-                const instance = peerId !== undefined ? new OrigPeer(peerId, nextOpts) : new OrigPeer(nextOpts);
-                window.__WAAU_ACTIVE_PEER__ = instance;
-
-                instance.on('open', function(assignedId) {
-                  if (assignedId) {
-                    window.__WAAU_MY_NRP__ = normalizeNrpDigits(assignedId);
-                    registerDeviceTokenToServer();
-                  }
-                });
-
-                instance.on('call', function(incomingCall) {
-                  registerIncomingMediaCall(incomingCall);
-                });
-
-                instance.on('connection', function(conn) {
-                  if (conn && conn.peer) {
-                    window.__WAAU_DATA_CONNECTIONS__.set(String(conn.peer), conn);
-                    monitorDataConnection(conn);
-                  }
-                });
-
-                // Otomatis tembak FCM Wake-Up saat penelepon memanggil Peer tujuan
-                const origCall = instance.call ? instance.call.bind(instance) : null;
-                if (origCall) {
-                  instance.call = function(dest, stream, callOpts) {
-                    const meta = (callOpts && callOpts.metadata) || {};
-                    const hasVideo = stream && typeof stream.getVideoTracks === 'function' && stream.getVideoTracks().length > 0;
-                    const cType = meta.callType || (hasVideo ? 'video' : 'audio');
-                    window.triggerFcmWakeCall(dest, meta.callerName || meta.name || '', meta.callerNrp || window.__WAAU_MY_NRP__, cType);
-                    return origCall(dest, stream, callOpts);
-                  };
-                }
-
-                const origConnect = instance.connect ? instance.connect.bind(instance) : null;
-                if (origConnect) {
-                  instance.connect = function(dest, connOpts) {
-                    const c = origConnect(dest, connOpts);
-                    if (c && dest) {
-                      window.__WAAU_DATA_CONNECTIONS__.set(String(dest), c);
-                      monitorDataConnection(c);
-                    }
-                    return c;
-                  };
-                }
-
-                instance.on('disconnected', function() {
-                  setTimeout(function() {
-                    try {
-                      if (!instance.destroyed && instance.disconnected) {
-                        instance.reconnect();
-                      }
-                    } catch (e) {}
-                  }, 1000);
-                });
-
-                return instance;
-              };
-              WrappedPeer.prototype = OrigPeer.prototype;
-              WrappedPeer.__waauWrapped = true;
-              return WrappedPeer;
-            }
-
-            let _PeerRef = window.Peer;
-            if (_PeerRef) {
-              window.Peer = wrapPeerConstructor(_PeerRef);
-            }
-            Object.defineProperty(window, 'Peer', {
-              configurable: true,
-              get: function() { return _PeerRef; },
-              set: function(val) { _PeerRef = wrapPeerConstructor(val); }
-            });
-
-            // Sadap Pemutaran Nada Dering JS / DOM Panggilan Masuk Saat Layar Terkunci
-            if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype.play) {
-              const origPlay = HTMLMediaElement.prototype.play;
-              HTMLMediaElement.prototype.play = function() {
-                try {
-                  if (document.hidden && !this.srcObject) {
-                    const txt = (document.body && document.body.innerText) ? document.body.innerText.toLowerCase() : '';
-                    if (txt.includes('panggilan masuk') || txt.includes('incoming') || txt.includes('terima')) {
-                      triggerNativeIncomingIfLocked('', '', txt.includes('video') ? 'video' : 'audio');
-                    }
-                  }
-                } catch (e) {}
-                return origPlay.apply(this, arguments);
-              };
-            }
-
-            const domCallObserver = new MutationObserver(function() {
-              if (!document.hidden) return;
-              try {
-                const txt = (document.body && document.body.innerText) ? document.body.innerText.toLowerCase() : '';
-                if ((txt.includes('panggilan masuk') || txt.includes('incoming call')) && (txt.includes('terima') || txt.includes('tolak'))) {
-                  triggerNativeIncomingIfLocked('', '', txt.includes('video') ? 'video' : 'audio');
-                }
-              } catch (e) {}
-            });
-            setTimeout(function() {
-              if (document.body) {
-                domCallObserver.observe(document.body, { childList: true, subtree: true });
-              }
-            }, 1000);
-
-            // 4. Penyatuan Eksekusi Tombol TERIMA & TOLAK
+            // 2. Penyatuan Eksekusi Tombol TERIMA & TOLAK dari Layar Kunci / Notifikasi
             function savePendingDecision(decision, callerNrp, callerName, callType) {
               const payload = {
                 decision: decision,
                 callerNrp: callerNrp || '',
                 callerName: callerName || '',
-                callType: callType || '',
+                callType: callType || 'voice',
                 ts: Date.now()
               };
               window.__WAAU_PENDING_CALL_DECISION__ = payload;
@@ -640,87 +158,18 @@ jobs:
               try { sessionStorage.removeItem('__waau_call_decision__'); } catch (e) {}
             }
 
-            function findAndClickButton(keywords, preferColorHint) {
-              const candidates = Array.from(document.querySelectorAll('button, [role="button"], a[role="button"]'));
-              for (const el of candidates) {
-                if (el.offsetParent === null && getComputedStyle(el).position !== 'fixed') continue;
-                const label = (
-                  (el.innerText || el.textContent || '') + ' ' +
-                  (el.getAttribute('aria-label') || '') + ' ' +
-                  (el.getAttribute('data-action') || '') + ' ' +
-                  (el.title || '')
-                ).toLowerCase().trim();
-
-                if (keywords.some(k => label.includes(k))) {
-                  el.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
-                  el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-                  el.click();
-                  el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-                  return true;
-                }
-              }
-
-              if (preferColorHint) {
-                for (const el of candidates) {
-                  if (el.offsetParent === null) continue;
-                  const cls = (el.className || '').toString().toLowerCase();
-                  const bg = (getComputedStyle(el).backgroundColor || '').toLowerCase();
-                  if (preferColorHint === 'green' && (cls.includes('green') || cls.includes('emerald') || bg.includes('22, 163, 74') || bg.includes('16, 185, 129') || bg.includes('37, 211, 102'))) {
-                    el.click();
-                    return true;
-                  }
-                  if (preferColorHint === 'red' && (cls.includes('red') || cls.includes('rose') || bg.includes('220, 38, 38') || bg.includes('239, 68, 68'))) {
-                    el.click();
-                    return true;
-                  }
-                }
-              }
-              return false;
-            }
-
             function executeDecisionNow(decision, callerNrp, callerName, callType) {
+              const normalizedType = (callType === 'video') ? 'video' : 'voice';
               if (decision === 'reject') {
-                let handled = false;
-                if (callerNrp) markRejectedCaller(callerNrp);
-                try {
-                  if (window.AndroidBridge) {
-                    if (callerNrp && typeof window.AndroidBridge.markCallRejected === 'function') {
-                      window.AndroidBridge.markCallRejected(String(callerNrp));
-                    }
-                    if (typeof window.AndroidBridge.stopRingtone === 'function') {
-                      window.AndroidBridge.stopRingtone();
-                    }
-                    if (typeof window.AndroidBridge.dismissCallNotification === 'function') {
-                      window.AndroidBridge.dismissCallNotification();
-                    }
-                  }
-                } catch (e) {}
-                if (window.__WAAU_INCOMING_MEDIA_CALLS__.length > 0) {
-                  window.__WAAU_INCOMING_MEDIA_CALLS__.forEach(c => {
-                    markRejectedCaller(c.peer);
-                    try { c.close(); } catch (e) {}
-                    sendRejectSignal(c.peer);
-                  });
-                  window.__WAAU_INCOMING_MEDIA_CALLS__ = [];
-                  handled = true;
-                }
-                if (callerNrp) sendRejectSignal(callerNrp);
                 if (typeof window.__WAAU_NATIVE_REJECT__ === 'function') {
                   window.__WAAU_NATIVE_REJECT__(callerNrp || '');
-                  handled = true;
-                }
-                if (findAndClickButton(['tolak', 'reject', 'decline', 'tutup panggilan', 'batalkan'], 'red')) {
-                  handled = true;
-                }
-                return handled;
-              }
-
-              if (decision === 'answer') {
-                if (typeof window.__WAAU_NATIVE_ANSWER__ === 'function') {
-                  window.__WAAU_NATIVE_ANSWER__(callerNrp || '', callerName || '', callType || '');
                   return true;
                 }
-                if (findAndClickButton(['terima', 'jawab', 'answer', 'accept', 'angkat'], 'green')) {
+                return false;
+              }
+              if (decision === 'answer') {
+                if (typeof window.__WAAU_NATIVE_ANSWER__ === 'function') {
+                  window.__WAAU_NATIVE_ANSWER__(callerNrp || '', callerName || '', normalizedType);
                   return true;
                 }
               }
@@ -734,42 +183,68 @@ jobs:
                 }
               } catch (e) {}
 
-              if (decision === 'reject' && callerNrp) {
-                markRejectedCaller(callerNrp);
-              }
+              const normalizedType = (callType === 'video') ? 'video' : 'voice';
+              savePendingDecision(decision, callerNrp, callerName, normalizedType);
 
-              savePendingDecision(decision, callerNrp, callerName, callType);
+              // Pastikan p2pManager bangun & menyiapkan jalur PeerJS
+              window.dispatchEvent(new Event('native-wake-reconnect'));
+
+              if (executeDecisionNow(decision, callerNrp, callerName, normalizedType)) {
+                clearPendingDecision();
+                return;
+              }
 
               window.dispatchEvent(new CustomEvent('waau-native-call-decision', {
                 detail: {
                   decision: decision,
                   callerNrp: callerNrp || '',
                   callerName: callerName || '',
-                  callType: callType || ''
+                  callType: normalizedType
                 }
               }));
 
-              if (executeDecisionNow(decision, callerNrp, callerName, callType)) {
-                clearPendingDecision();
-                return;
-              }
-
               let attempts = 0;
-              const maxAttempts = 100;
               const timer = setInterval(function() {
                 attempts++;
-                if (executeDecisionNow(decision, callerNrp, callerName, callType)) {
+                if (executeDecisionNow(decision, callerNrp, callerName, normalizedType)) {
                   clearPendingDecision();
                   clearInterval(timer);
                   return;
                 }
-                if (attempts >= maxAttempts) {
+                if (attempts >= 80) {
                   clearInterval(timer);
                 }
-              }, 250);
+              }, 200);
             };
 
-            // 5. Panel Cek Izin + Tombol Tes Layar Kunci 5 Detik
+            // 3. Sinkronisasi Token FCM ke localStorage & event 'native-fcm-token' milik p2pManager.ts
+            function syncFcmTokenToP2PManager(tok) {
+              if (!tok || typeof tok !== 'string') return;
+              const clean = tok.trim();
+              if (!clean) return;
+              window.__WAAU_FCM_TOKEN__ = clean;
+              try {
+                localStorage.setItem('wau_fcm_token', clean);
+                localStorage.setItem('fcm_token', clean);
+              } catch (e) {}
+              window.dispatchEvent(new CustomEvent('native-fcm-token', { detail: { token: clean } }));
+            }
+
+            function hydrateColdStartState() {
+              try {
+                if (window.AndroidBridge && typeof window.AndroidBridge.getFcmToken === 'function') {
+                  const tok = window.AndroidBridge.getFcmToken();
+                  if (tok) syncFcmTokenToP2PManager(tok);
+                }
+              } catch (e) {}
+
+              const p = getPendingDecision();
+              if (p && p.decision) {
+                window.__WAAU_DISPATCH_UNIFIED_CALL__(p.decision, p.callerNrp, p.callerName, p.callType);
+              }
+            }
+
+            // 4. Panel Cek 4 Izin Wajib Layar Kunci + Tombol Tes 5 Detik
             function renderSystemPermissionGuard() {
               try {
                 if (!window.AndroidBridge || typeof window.AndroidBridge.getSystemReadiness !== 'function') return;
@@ -818,40 +293,10 @@ jobs:
               } catch (e) {}
             }
 
-            function syncFcmTokenEverywhere(tok) {
-              if (!tok) return;
-              window.__WAAU_FCM_TOKEN__ = tok;
-              try {
-                localStorage.setItem('fcm_token', tok);
-                localStorage.setItem('fcmToken', tok);
-                localStorage.setItem('waau_fcm_token', tok);
-              } catch (e) {}
-              window.dispatchEvent(new CustomEvent('waau-fcm-token', { detail: { token: tok } }));
-              registerDeviceTokenToServer();
-            }
-
-            window.addEventListener('waau-fcm-token', function() {
-              registerDeviceTokenToServer();
-            });
-
-            function hydrateColdStartDecision() {
-              const p = getPendingDecision();
-              if (p && p.decision) {
-                window.__WAAU_DISPATCH_UNIFIED_CALL__(p.decision, p.callerNrp, p.callerName, p.callType);
-              }
-              try {
-                if (window.AndroidBridge && typeof window.AndroidBridge.getFcmToken === 'function') {
-                  const tok = window.AndroidBridge.getFcmToken();
-                  if (tok) syncFcmTokenEverywhere(tok);
-                }
-              } catch (e) {}
-              renderSystemPermissionGuard();
-            }
-
             document.addEventListener('visibilitychange', function() {
               if (!document.hidden) {
                 setTimeout(renderSystemPermissionGuard, 400);
-                setTimeout(registerDeviceTokenToServer, 600);
+                setTimeout(hydrateColdStartState, 300);
               }
             });
             window.addEventListener('focus', function() {
@@ -860,99 +305,13 @@ jobs:
 
             if (document.readyState === 'loading') {
               document.addEventListener('DOMContentLoaded', function() {
-                setTimeout(hydrateColdStartDecision, 300);
+                setTimeout(hydrateColdStartState, 350);
                 setTimeout(renderSystemPermissionGuard, 1200);
               });
             } else {
-              setTimeout(hydrateColdStartDecision, 300);
+              setTimeout(hydrateColdStartState, 350);
               setTimeout(renderSystemPermissionGuard, 1200);
             }
-
-            // 6. Helper Fitur Lengkap Setara WhatsApp Terkini
-            window.WAAUModern = {
-              setPushServerUrl: function(url) {
-                if (url && String(url).startsWith('http')) {
-                  localStorage.setItem('waau_push_server', String(url).trim());
-                  registerDeviceTokenToServer();
-                }
-              },
-              triggerWakeCall: function(targetNrp, callerName, callerNrp, callType) {
-                window.triggerFcmWakeCall(targetNrp, callerName, callerNrp, callType);
-              },
-              cancelWakeCall: function(targetNrp) {
-                window.triggerFcmCancelCall(targetNrp);
-              },
-              setCallActive: function(active, isVideo) {
-                try {
-                  if (window.AndroidBridge && typeof window.AndroidBridge.setCallState === 'function') {
-                    window.AndroidBridge.setCallState(Boolean(active), Boolean(isVideo));
-                  }
-                } catch (e) {}
-              },
-              setSpeakerphone: function(enabled) {
-                try {
-                  if (window.AndroidBridge && typeof window.AndroidBridge.setSpeakerphone === 'function') {
-                    window.AndroidBridge.setSpeakerphone(Boolean(enabled));
-                  }
-                } catch (e) {}
-              },
-              setBluetoothAudio: function(enabled) {
-                try {
-                  if (window.AndroidBridge && typeof window.AndroidBridge.setBluetoothAudio === 'function') {
-                    window.AndroidBridge.setBluetoothAudio(Boolean(enabled));
-                  }
-                } catch (e) {}
-              },
-              enterPiP: function() {
-                try {
-                  if (window.AndroidBridge && typeof window.AndroidBridge.enterPiPMode === 'function') {
-                    window.AndroidBridge.enterPiPMode();
-                  }
-                } catch (e) {}
-              },
-              setSecureScreen: function(enabled) {
-                try {
-                  if (window.AndroidBridge && typeof window.AndroidBridge.setSecureScreen === 'function') {
-                    window.AndroidBridge.setSecureScreen(Boolean(enabled));
-                  }
-                } catch (e) {}
-              },
-              authenticateDevice: function(title, subtitle) {
-                try {
-                  if (window.AndroidBridge && typeof window.AndroidBridge.authenticateDevice === 'function') {
-                    window.AndroidBridge.authenticateDevice(String(title || 'Kunci Chat WhatsappAU'), String(subtitle || 'Verifikasi identitas perangkat Anda'));
-                  }
-                } catch (e) {}
-              },
-              shareText: function(title, text) {
-                try {
-                  if (window.AndroidBridge && typeof window.AndroidBridge.shareText === 'function') {
-                    window.AndroidBridge.shareText(String(title || 'WhatsappAU'), String(text || ''));
-                  }
-                } catch (e) {}
-              },
-              saveBase64File: function(base64Data, fileName, mimeType) {
-                try {
-                  if (window.AndroidBridge && typeof window.AndroidBridge.saveFile === 'function') {
-                    window.AndroidBridge.saveFile(String(base64Data), String(fileName || 'file_waau'), String(mimeType || 'application/octet-stream'));
-                  } else if (window.AndroidBridge && typeof window.AndroidBridge.saveBase64File === 'function') {
-                    window.AndroidBridge.saveBase64File(String(base64Data), String(fileName || 'file_waau'), String(mimeType || 'application/octet-stream'));
-                  }
-                } catch (e) {}
-              },
-              vibrate: function(ms) {
-                try {
-                  if (navigator.vibrate) navigator.vibrate(ms || 35);
-                } catch (e) {}
-              },
-              stopRingtone: function() {
-                try {
-                  if (window.AndroidBridge && typeof window.AndroidBridge.stopRingtone === 'function') {
-                    window.AndroidBridge.stopRingtone();
-                  }
-                } catch (e) {}
-              }
-            };
           })();
           EOF
 
@@ -1196,7 +555,7 @@ jobs:
               f.write(mf)
           EOF
 
-      - name: 9. Generate Native Tactical Java Classes (Lockscreen Call + Isolated :standby FGS + JobScheduler)
+      - name: 9. Generate Native Tactical Java Classes (Aligned with p2pManager.ts Events & Isolated :standby)
         run: |
           JAVA_DIR="android/app/src/main/java/id/mil/tniau/whatsappau"
           mkdir -p "$JAVA_DIR"
@@ -1262,7 +621,7 @@ jobs:
               private static volatile String pendingCallDecision = "";
               private static volatile String pendingCallerNrp = "";
               private static volatile String pendingCallerName = "";
-              private static volatile String pendingCallType = "audio";
+              private static volatile String pendingCallType = "voice";
               private static volatile long pendingDecisionTimestamp = 0L;
 
               private int permissionStep = 0;
@@ -1286,14 +645,14 @@ jobs:
               }
 
               public static void storePendingDecision(String decision, String callerNrp) {
-                  storePendingDecision(decision, callerNrp, "", "audio");
+                  storePendingDecision(decision, callerNrp, "", "voice");
               }
 
               public static void storePendingDecision(String decision, String callerNrp, String callerName, String callType) {
                   pendingCallDecision = decision != null ? decision : "";
                   pendingCallerNrp = callerNrp != null ? callerNrp : "";
                   pendingCallerName = callerName != null ? callerName : "";
-                  pendingCallType = (callType != null && !callType.isEmpty()) ? callType : "audio";
+                  pendingCallType = (callType != null && !callType.isEmpty()) ? callType : "voice";
                   pendingDecisionTimestamp = System.currentTimeMillis();
 
                   MainActivity inst = activeInstance;
@@ -1309,7 +668,7 @@ jobs:
                       obj.put("decision", decision != null ? decision : "");
                       obj.put("callerNrp", callerNrp != null ? callerNrp : "");
                       obj.put("callerName", callerName != null ? callerName : "");
-                      obj.put("callType", (callType != null && !callType.isEmpty()) ? callType : "audio");
+                      obj.put("callType", (callType != null && !callType.isEmpty()) ? callType : "voice");
                       obj.put("ts", System.currentTimeMillis());
                       ctx.getSharedPreferences("waau_prefs", MODE_PRIVATE)
                           .edit()
@@ -1330,11 +689,13 @@ jobs:
               public static void notifyIncomingCallToWebView(final String callerName, final String callerNrp, final String callType, final boolean holdRing) {
                   final MainActivity inst = activeInstance;
                   if (inst == null) return;
+                  final boolean isVid = "video".equalsIgnoreCase(callType);
                   inst.runOnUiThread(() -> {
-                      String js = "window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:{" +
+                      String js = "window.dispatchEvent(new CustomEvent('native-fcm-incoming-call',{detail:{" +
                           "callerName:'" + escapeJs(callerName) + "'," +
                           "callerNrp:'" + escapeJs(callerNrp) + "'," +
-                          "callType:'" + escapeJs(callType) + "'," +
+                          "callType:'" + (isVid ? "video" : "audio") + "'," +
+                          "isVideo:" + (isVid ? "true" : "false") + "," +
                           "holdRing:" + (holdRing ? "true" : "false") +
                           "}}));";
                       inst.evalJs(js);
@@ -1346,7 +707,7 @@ jobs:
                   if (inst == null) return;
                   final String safeNrp = escapeJs(callerNrp);
                   inst.runOnUiThread(() -> inst.evalJs(
-                      "if(typeof window.__WAAU_DISPATCH_UNIFIED_CALL__==='function'){window.__WAAU_DISPATCH_UNIFIED_CALL__('reject','" + safeNrp + "','','');}"
+                      "if(typeof window.__WAAU_DISPATCH_UNIFIED_CALL__==='function'){window.__WAAU_DISPATCH_UNIFIED_CALL__('reject','" + safeNrp + "','','voice');}"
                   ));
               }
 
@@ -1427,9 +788,9 @@ jobs:
                                   .putString("fcm_token", clean)
                                   .apply();
                               evalJs(
-                                  "try{localStorage.setItem('fcm_token','" + escapeJs(clean) + "');localStorage.setItem('fcmToken','" + escapeJs(clean) + "');}catch(e){};" +
+                                  "try{localStorage.setItem('wau_fcm_token','" + escapeJs(clean) + "');localStorage.setItem('fcm_token','" + escapeJs(clean) + "');}catch(e){};" +
                                   "window.__WAAU_FCM_TOKEN__='" + escapeJs(clean) + "';" +
-                                  "window.dispatchEvent(new CustomEvent('waau-fcm-token',{detail:{token:'" + escapeJs(clean) + "'}}));"
+                                  "window.dispatchEvent(new CustomEvent('native-fcm-token',{detail:{token:'" + escapeJs(clean) + "'}}));"
                               );
                           }
                       });
@@ -1714,7 +1075,7 @@ jobs:
                               action = obj.optString("decision", "");
                               nrp = obj.optString("callerNrp", "");
                               name = obj.optString("callerName", "");
-                              type = obj.optString("callType", "audio");
+                              type = obj.optString("callType", "voice");
                               ts = obj.optLong("ts", 0L);
                           }
                       } catch (Exception ignored) {}
@@ -1813,7 +1174,17 @@ jobs:
                   }
 
                   @JavascriptInterface
+                  public void registerPeerId(String peerId) {
+                      // Hook dari p2pManager.ts saat PeerJS berhasil open
+                  }
+
+                  @JavascriptInterface
                   public void onCallSystemReady(String callerName, String callerNrp, String callType) {
+                      IncomingCallActivity.notifyP2PReady(callerName, callerNrp, callType);
+                  }
+
+                  @JavascriptInterface
+                  public void onCallConnectionReady(String callerName, String callerNrp, String callType) {
                       IncomingCallActivity.notifyP2PReady(callerName, callerNrp, callType);
                   }
 
@@ -1829,7 +1200,7 @@ jobs:
 
                   @JavascriptInterface
                   public void onIncomingCall(String callerName, String callerNrp) {
-                      onIncomingCall(callerName, callerNrp, "audio");
+                      onIncomingCall(callerName, callerNrp, "voice");
                   }
 
                   @JavascriptInterface
@@ -2077,7 +1448,7 @@ jobs:
                           context,
                           "TES PANGGILAN LAYAR KUNCI",
                           "000000",
-                          "audio"
+                          "voice"
                       );
                       return;
                   }
@@ -2140,7 +1511,7 @@ jobs:
                   mainIntent.putExtra("waau_call_action", safeDecision);
                   mainIntent.putExtra("callerName", callerName != null ? callerName : "");
                   mainIntent.putExtra("callerNrp", callerNrp != null ? callerNrp : "");
-                  mainIntent.putExtra("callType", callType != null ? callType : "audio");
+                  mainIntent.putExtra("callType", callType != null ? callType : "voice");
 
                   try {
                       if (Build.VERSION.SDK_INT >= 34) {
@@ -2160,7 +1531,7 @@ jobs:
           }
           EOF
 
-          # C. MyFirebaseMessagingService.java
+          # C. MyFirebaseMessagingService.java (Mendukung type: ring / call / incoming_call)
           cat << 'EOF' > "$JAVA_DIR/MyFirebaseMessagingService.java"
           package id.mil.tniau.whatsappau;
 
@@ -2189,8 +1560,8 @@ jobs:
           import java.util.concurrent.ConcurrentHashMap;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
-              public static final String CALL_LOCK_CHANNEL_ID = "waau_lockscreen_call_v13";
-              public static final String MSG_CHANNEL_ID = "waau_messages_v13";
+              public static final String CALL_LOCK_CHANNEL_ID = "waau_lockscreen_call_v14";
+              public static final String MSG_CHANNEL_ID = "waau_messages_v14";
 
               private static volatile MediaPlayer activeMediaPlayer = null;
               private static volatile Vibrator activeVibrator = null;
@@ -2245,10 +1616,10 @@ jobs:
               public void onMessageReceived(RemoteMessage remoteMessage) {
                   super.onMessageReceived(remoteMessage);
                   Map<String, String> data = remoteMessage.getData();
-                  String type = data != null ? data.getOrDefault("type", "") : "";
+                  String type = data != null ? data.getOrDefault("type", data.getOrDefault("action", "")) : "";
                   String callerName = data != null ? data.getOrDefault("callerName", data.getOrDefault("senderName", "Personel TNI AU")) : "Personel TNI AU";
                   String callerNrp = data != null ? data.getOrDefault("callerNrp", data.getOrDefault("senderNrp", "")) : "";
-                  String callType = data != null ? data.getOrDefault("callType", "audio") : "audio";
+                  String callType = data != null ? data.getOrDefault("callType", "voice") : "voice";
 
                   if (remoteMessage.getNotification() != null && type.isEmpty()) {
                       String nTitle = remoteMessage.getNotification().getTitle();
@@ -2259,9 +1630,9 @@ jobs:
                       }
                   }
 
-                  if ("call".equalsIgnoreCase(type) || "incoming_call".equalsIgnoreCase(type)) {
+                  if ("call".equalsIgnoreCase(type) || "incoming_call".equalsIgnoreCase(type) || "ring".equalsIgnoreCase(type)) {
                       presentIncomingCall(getApplicationContext(), callerName, callerNrp, callType);
-                  } else if ("cancel_call".equalsIgnoreCase(type) || "end_call".equalsIgnoreCase(type)) {
+                  } else if ("cancel_call".equalsIgnoreCase(type) || "end_call".equalsIgnoreCase(type) || "cancel".equalsIgnoreCase(type)) {
                       cancelHeldAndActiveCall(getApplicationContext());
                   } else {
                       String body = data != null ? data.getOrDefault("body", data.getOrDefault("message", "Pesan taktis baru diterima")) : "Pesan taktis baru diterima";
@@ -2273,7 +1644,7 @@ jobs:
                   long now = System.currentTimeMillis();
                   String safeName = (callerName != null && !callerName.trim().isEmpty()) ? callerName.trim() : "Panggilan Masuk";
                   String safeNrp = callerNrp != null ? callerNrp.trim() : "";
-                  String safeType = (callType != null && !callType.trim().isEmpty()) ? callType.trim() : "audio";
+                  String safeType = (callType != null && !callType.trim().isEmpty()) ? callType.trim() : "voice";
 
                   if (MainActivity.isOutgoingCallActive(safeNrp) || isCallerRejected(safeNrp)) {
                       return;
@@ -2597,7 +1968,7 @@ jobs:
               public static volatile IncomingCallActivity activeInstance = null;
               private String callerName = "Panggilan Masuk";
               private String callerNrp = "";
-              private String callType = "audio";
+              private String callType = "voice";
               private boolean decisionDispatched = false;
 
               private TextView tvStatusPill = null;
