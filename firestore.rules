@@ -1,0 +1,277 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable primitive helpers
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidNrp(nrp) {
+      return nrp is string && nrp.size() == 6 && nrp.matches('^[0-9]{6}$');
+    }
+
+    // Connection probe document for startup testConnection()
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // NRP tactical profiles, presence, and FCM token registry
+    function isValidProfile(data) {
+      return data.keys().hasAll(['nrp', 'name', 'rank', 'unit', 'showOnline', 'online', 'updatedAt'])
+        && data.keys().hasOnly([
+          'nrp', 'name', 'rank', 'unit', 'avatar', 'statusText',
+          'fcmToken', 'showOnline', 'online', 'updatedAt'
+        ])
+        && isValidNrp(data.nrp)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.rank is string && data.rank.size() <= 60
+        && data.unit is string && data.unit.size() <= 80
+        && (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 30000))
+        && (!('statusText' in data) || (data.statusText is string && data.statusText.size() <= 200))
+        && (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() <= 512))
+        && data.showOnline is bool
+        && data.online is bool
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    match /waau_profiles/{nrp} {
+      allow get: if isValidNrp(nrp);
+      allow list: if isValidNrp(resource.data.nrp);
+      allow create: if isValidNrp(nrp)
+        && isValidProfile(incoming())
+        && incoming().nrp == nrp;
+      allow update: if isValidNrp(nrp)
+        && isValidProfile(incoming())
+        && incoming().nrp == existing().nrp
+        && incoming().nrp == nrp
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'rank', 'unit', 'avatar', 'statusText',
+          'fcmToken', 'showOnline', 'online', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // WebRTC call signaling documents
+    function isValidCall(data) {
+      return data.keys().hasAll([
+          'callId', 'callerNrp', 'calleeNrp', 'callerName', 'callerRank',
+          'callType', 'status', 'offerSdp', 'offerType', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'callId', 'callerNrp', 'calleeNrp', 'callerName', 'callerRank', 'callerAvatar',
+          'callType', 'status', 'offerSdp', 'offerType', 'answerSdp', 'answerType',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.callId)
+        && isValidNrp(data.callerNrp)
+        && isValidNrp(data.calleeNrp)
+        && data.callerNrp != data.calleeNrp
+        && data.callerName is string && data.callerName.size() >= 1 && data.callerName.size() <= 100
+        && data.callerRank is string && data.callerRank.size() <= 60
+        && (!('callerAvatar' in data) || (data.callerAvatar is string && data.callerAvatar.size() <= 30000))
+        && data.callType in ['voice', 'video']
+        && data.status in ['OFFER', 'RINGING', 'ANSWERED', 'HANGUP']
+        && data.offerSdp is string && data.offerSdp.size() > 0 && data.offerSdp.size() <= 30000
+        && data.offerType == 'offer'
+        && (!('answerSdp' in data) || (data.answerSdp is string && data.answerSdp.size() <= 30000))
+        && (!('answerType' in data) || data.answerType == 'answer')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    match /waau_calls/{callId} {
+      allow get: if isValidId(callId);
+      allow list: if isValidNrp(resource.data.calleeNrp) && isValidNrp(resource.data.callerNrp);
+      allow create: if isValidId(callId)
+        && isValidCall(incoming())
+        && incoming().callId == callId
+        && incoming().status == 'OFFER'
+        && !('answerSdp' in incoming())
+        && !('answerType' in incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(callId)
+        && isValidCall(incoming())
+        && existing().status != 'HANGUP'
+        && incoming().callId == existing().callId
+        && incoming().callerNrp == existing().callerNrp
+        && incoming().calleeNrp == existing().calleeNrp
+        && incoming().callType == existing().callType
+        && incoming().createdAt == existing().createdAt
+        && (
+          // Action: Callee marks RINGING
+          (existing().status == 'OFFER'
+            && incoming().status == 'RINGING'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+          // Action: Callee sends Answer SDP
+          ((existing().status == 'OFFER' || existing().status == 'RINGING')
+            && incoming().status == 'ANSWERED'
+            && 'answerSdp' in incoming()
+            && incoming().answerSdp.size() > 0
+            && 'answerType' in incoming()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'answerSdp', 'answerType', 'updatedAt'])) ||
+          // Action: ICE restart re-offer
+          ((existing().status == 'OFFER' || existing().status == 'RINGING' || existing().status == 'ANSWERED')
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['offerSdp', 'offerType', 'updatedAt'])) ||
+          // Action: ICE restart re-answer
+          (existing().status == 'ANSWERED'
+            && incoming().status == 'ANSWERED'
+            && 'answerSdp' in incoming()
+            && 'answerType' in incoming()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['answerSdp', 'answerType', 'updatedAt'])) ||
+          // Action: Caller or Callee hangs up
+          (incoming().status == 'HANGUP'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if isValidId(callId);
+
+      function isValidCandidate(data) {
+        return data.keys().hasAll(['fromNrp', 'toNrp', 'candidate', 'createdAt'])
+          && data.keys().hasOnly(['fromNrp', 'toNrp', 'candidate', 'sdpMid', 'sdpMLineIndex', 'createdAt'])
+          && isValidNrp(data.fromNrp)
+          && isValidNrp(data.toNrp)
+          && data.fromNrp != data.toNrp
+          && data.candidate is string && data.candidate.size() >= 1 && data.candidate.size() <= 4096
+          && (!('sdpMid' in data) || data.sdpMid == null || (data.sdpMid is string && data.sdpMid.size() <= 64))
+          && (!('sdpMLineIndex' in data) || data.sdpMLineIndex == null || data.sdpMLineIndex is int)
+          && data.createdAt is timestamp
+          && data.createdAt == request.time;
+      }
+
+      match /candidates/{candidateId} {
+        allow get: if isValidId(callId) && isValidId(candidateId);
+        allow list: if isValidId(callId)
+          && isValidNrp(resource.data.toNrp)
+          && isValidNrp(resource.data.fromNrp);
+        allow create: if isValidId(callId)
+          && isValidId(candidateId)
+          && isValidCandidate(incoming())
+          && exists(/databases/$(database)/documents/waau_calls/$(callId))
+          && get(/databases/$(database)/documents/waau_calls/$(callId)).data.status != 'HANGUP'
+          && (
+            (incoming().fromNrp == get(/databases/$(database)/documents/waau_calls/$(callId)).data.callerNrp
+              && incoming().toNrp == get(/databases/$(database)/documents/waau_calls/$(callId)).data.calleeNrp) ||
+            (incoming().fromNrp == get(/databases/$(database)/documents/waau_calls/$(callId)).data.calleeNrp
+              && incoming().toNrp == get(/databases/$(database)/documents/waau_calls/$(callId)).data.callerNrp)
+          );
+        allow update: if false;
+        allow delete: if isValidId(callId) && isValidId(candidateId);
+      }
+    }
+
+    // Encrypted AES-256-GCM chat & signaling messages
+    function isValidMessage(data) {
+      return data.keys().hasAll(['msgId', 'packetType', 'fromNrp', 'toNrp', 'timestamp', 'createdAt'])
+        && data.keys().hasOnly([
+          'msgId', 'packetType', 'fromNrp', 'toNrp', 'senderName', 'rank', 'unit', 'avatar',
+          'iv', 'data', 'msgType', 'timestamp', 'createdAt', 'replyTo', 'isForwarded',
+          'expiresAt', 'mediaUrl', 'fileName', 'fileSize', 'mimeType', 'duration',
+          'location', 'contact', 'msgIds', 'emoji', 'userName', 'seconds', 'statusPayload'
+        ])
+        && isValidId(data.msgId)
+        && data.packetType in [
+          'WAU_CHAT', 'WAU_EDIT', 'WAU_DELETE', 'WAU_REACTION',
+          'WAU_READ', 'WAU_ACK', 'WAU_DISAPPEARING', 'WAU_STATUS'
+        ]
+        && isValidNrp(data.fromNrp)
+        && isValidNrp(data.toNrp)
+        && data.fromNrp != data.toNrp
+        && data.timestamp is number
+        && data.createdAt is timestamp
+        && data.createdAt == request.time
+        && (!('senderName' in data) || (data.senderName is string && data.senderName.size() <= 100))
+        && (!('rank' in data) || (data.rank is string && data.rank.size() <= 60))
+        && (!('unit' in data) || (data.unit is string && data.unit.size() <= 80))
+        && (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 30000))
+        && (!('iv' in data) || (data.iv is string && data.iv.size() <= 256))
+        && (!('data' in data) || (data.data is string && data.data.size() <= 200000))
+        && (!('msgType' in data) || (data.msgType is string && data.msgType.size() <= 32))
+        && (!('replyTo' in data) || (
+          data.replyTo is map
+          && data.replyTo.keys().hasAll(['id', 'senderName', 'text'])
+          && data.replyTo.keys().hasOnly(['id', 'senderName', 'text'])
+          && data.replyTo.id is string && data.replyTo.id.size() <= 128
+          && data.replyTo.senderName is string && data.replyTo.senderName.size() <= 100
+          && data.replyTo.text is string && data.replyTo.text.size() <= 1000
+        ))
+        && (!('isForwarded' in data) || data.isForwarded is bool)
+        && (!('expiresAt' in data) || data.expiresAt is number)
+        && (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 700000))
+        && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 200))
+        && (!('fileSize' in data) || (data.fileSize is string && data.fileSize.size() <= 40))
+        && (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 120))
+        && (!('duration' in data) || data.duration is number)
+        && (!('location' in data) || (
+          data.location is map
+          && data.location.keys().hasAll(['lat', 'lng', 'address'])
+          && data.location.keys().hasOnly(['lat', 'lng', 'address'])
+          && data.location.lat is number
+          && data.location.lng is number
+          && data.location.address is string && data.location.address.size() <= 300
+        ))
+        && (!('contact' in data) || (
+          data.contact is map
+          && data.contact.keys().hasAll(['name', 'phone', 'unit'])
+          && data.contact.keys().hasOnly(['name', 'phone', 'unit'])
+          && data.contact.name is string && data.contact.name.size() <= 100
+          && data.contact.phone is string && data.contact.phone.size() <= 40
+          && data.contact.unit is string && data.contact.unit.size() <= 80
+        ))
+        && (!('msgIds' in data) || (
+          data.msgIds is list
+          && data.msgIds.size() > 0
+          && data.msgIds.size() <= 100
+          && data.msgIds[0] is string
+        ))
+        && (!('emoji' in data) || (data.emoji is string && data.emoji.size() <= 32))
+        && (!('userName' in data) || (data.userName is string && data.userName.size() <= 100))
+        && (!('seconds' in data) || data.seconds is number)
+        && (!('statusPayload' in data) || (
+          data.statusPayload is map
+          && data.statusPayload.keys().hasAll(['id', 'userId', 'userName', 'rank', 'timestamp', 'type'])
+          && data.statusPayload.keys().hasOnly([
+            'id', 'userId', 'userName', 'rank', 'avatar', 'timestamp',
+            'mediaUrl', 'caption', 'type', 'bgColor', 'viewed'
+          ])
+          && data.statusPayload.id is string && data.statusPayload.id.size() <= 128
+          && data.statusPayload.userId is string && data.statusPayload.userId.size() <= 32
+          && data.statusPayload.userName is string && data.statusPayload.userName.size() <= 100
+          && data.statusPayload.rank is string && data.statusPayload.rank.size() <= 60
+          && data.statusPayload.timestamp is number
+          && data.statusPayload.type in ['text', 'image']
+          && (!('avatar' in data.statusPayload) || (data.statusPayload.avatar is string && data.statusPayload.avatar.size() <= 30000))
+          && (!('mediaUrl' in data.statusPayload) || (data.statusPayload.mediaUrl is string && data.statusPayload.mediaUrl.size() <= 700000))
+          && (!('caption' in data.statusPayload) || (data.statusPayload.caption is string && data.statusPayload.caption.size() <= 500))
+          && (!('bgColor' in data.statusPayload) || (data.statusPayload.bgColor is string && data.statusPayload.bgColor.size() <= 32))
+          && (!('viewed' in data.statusPayload) || data.statusPayload.viewed is bool)
+        ))
+        && (
+          (data.packetType in ['WAU_CHAT', 'WAU_EDIT'] && 'iv' in data && data.iv.size() > 0 && 'data' in data && data.data.size() > 0) ||
+          (data.packetType in ['WAU_DELETE', 'WAU_REACTION', 'WAU_READ', 'WAU_ACK', 'WAU_DISAPPEARING', 'WAU_STATUS'])
+        );
+    }
+
+    match /waau_messages/{msgDocId} {
+      allow get: if isValidId(msgDocId);
+      allow list: if isValidNrp(resource.data.toNrp) && isValidNrp(resource.data.fromNrp);
+      allow create: if isValidId(msgDocId) && isValidMessage(incoming());
+      allow update: if false;
+      allow delete: if isValidId(msgDocId);
+    }
+  }
+}

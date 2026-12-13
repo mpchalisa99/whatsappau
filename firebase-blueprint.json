@@ -1,0 +1,314 @@
+{
+  "entities": {
+    "WaauProfile": {
+      "title": "WaauProfile",
+      "description": "Tactical user profile, online presence status, and FCM push token keyed by 6-digit NRP.",
+      "type": "object",
+      "properties": {
+        "nrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6,
+          "description": "6-digit soldier NRP identifier."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "rank": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "unit": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "avatar": {
+          "type": "string",
+          "maxLength": 30000
+        },
+        "statusText": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "fcmToken": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "showOnline": {
+          "type": "boolean"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["nrp", "name", "rank", "unit", "showOnline", "online", "updatedAt"]
+    },
+    "WaauCall": {
+      "title": "WaauCall",
+      "description": "Real-time WebRTC voice/video call signaling document between caller and callee NRP.",
+      "type": "object",
+      "properties": {
+        "callId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "callerNrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "calleeNrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "callerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "callerRank": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "callerAvatar": {
+          "type": "string",
+          "maxLength": 30000
+        },
+        "callType": {
+          "type": "string",
+          "enum": ["voice", "video"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["OFFER", "RINGING", "ANSWERED", "HANGUP"]
+        },
+        "offerSdp": {
+          "type": "string",
+          "maxLength": 30000
+        },
+        "offerType": {
+          "type": "string",
+          "enum": ["offer"]
+        },
+        "answerSdp": {
+          "type": "string",
+          "maxLength": 30000
+        },
+        "answerType": {
+          "type": "string",
+          "enum": ["answer"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "callId",
+        "callerNrp",
+        "calleeNrp",
+        "callerName",
+        "callerRank",
+        "callType",
+        "status",
+        "offerSdp",
+        "offerType",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WaauCallCandidate": {
+      "title": "WaauCallCandidate",
+      "description": "Trickled WebRTC ICE candidate for an active call signaling session.",
+      "type": "object",
+      "properties": {
+        "fromNrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "toNrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "candidate": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "sdpMid": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "sdpMLineIndex": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["fromNrp", "toNrp", "candidate", "createdAt"]
+    },
+    "WaauMessage": {
+      "title": "WaauMessage",
+      "description": "AES-256-GCM encrypted chat or tactical signaling packet queued until recipient receives and deletes it.",
+      "type": "object",
+      "properties": {
+        "msgId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "packetType": {
+          "type": "string",
+          "enum": [
+            "WAU_CHAT",
+            "WAU_EDIT",
+            "WAU_DELETE",
+            "WAU_REACTION",
+            "WAU_READ",
+            "WAU_ACK",
+            "WAU_DISAPPEARING",
+            "WAU_STATUS"
+          ]
+        },
+        "fromNrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "toNrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "senderName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "rank": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "unit": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "avatar": {
+          "type": "string",
+          "maxLength": 30000
+        },
+        "iv": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "data": {
+          "type": "string",
+          "maxLength": 200000
+        },
+        "msgType": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "timestamp": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "replyTo": {
+          "type": "object"
+        },
+        "isForwarded": {
+          "type": "boolean"
+        },
+        "expiresAt": {
+          "type": "number"
+        },
+        "mediaUrl": {
+          "type": "string",
+          "maxLength": 700000
+        },
+        "fileName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "fileSize": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "duration": {
+          "type": "number"
+        },
+        "location": {
+          "type": "object"
+        },
+        "contact": {
+          "type": "object"
+        },
+        "msgIds": {
+          "type": "array"
+        },
+        "emoji": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "userName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "seconds": {
+          "type": "number"
+        },
+        "statusPayload": {
+          "type": "object"
+        }
+      },
+      "required": ["msgId", "packetType", "fromNrp", "toNrp", "timestamp", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/waau_profiles/{nrp}": {
+      "schema": { "$ref": "#/entities/WaauProfile" },
+      "description": "User NRP profiles, presence status, and FCM tokens."
+    },
+    "/waau_calls/{callId}": {
+      "schema": { "$ref": "#/entities/WaauCall" },
+      "description": "Active WebRTC call signaling documents exchanged via onSnapshot and deleted on hangup."
+    },
+    "/waau_calls/{callId}/candidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/WaauCallCandidate" },
+      "description": "Trickled ICE candidates for the parent WebRTC call session."
+    },
+    "/waau_messages/{msgDocId}": {
+      "schema": { "$ref": "#/entities/WaauMessage" },
+      "description": "Encrypted AES-256-GCM chat packets queued per recipient NRP and deleted upon receipt."
+    }
+  }
+}
