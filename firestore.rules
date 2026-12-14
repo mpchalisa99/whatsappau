@@ -50,7 +50,7 @@ service cloud.firestore {
 
     match /waau_profiles/{nrp} {
       allow get: if isValidNrp(nrp);
-      allow list: if isValidNrp(resource.data.nrp);
+      allow list: if resource.data.nrp is string;
       allow create: if isValidNrp(nrp)
         && isValidProfile(incoming())
         && incoming().nrp == nrp;
@@ -113,7 +113,7 @@ service cloud.firestore {
 
     match /waau_calls/{callId} {
       allow get: if isValidId(callId);
-      allow list: if isValidNrp(resource.data.calleeNrp) && isValidNrp(resource.data.callerNrp);
+      allow list: if resource.data.calleeNrp is string;
       allow create: if isValidId(callId)
         && isValidCall(incoming())
         && incoming().callId == callId
@@ -151,9 +151,7 @@ service cloud.firestore {
 
       match /callerCandidates/{candidateId} {
         allow get: if isValidId(callId) && isValidId(candidateId);
-        allow list: if isValidId(callId)
-          && resource.data.candidate is string
-          && exists(/databases/$(database)/documents/waau_calls/$(callId));
+        allow list: if isValidId(callId);
         allow create: if isValidId(callId)
           && isValidId(candidateId)
           && isValidCandidate(incoming())
@@ -165,9 +163,7 @@ service cloud.firestore {
 
       match /calleeCandidates/{candidateId} {
         allow get: if isValidId(callId) && isValidId(candidateId);
-        allow list: if isValidId(callId)
-          && resource.data.candidate is string
-          && exists(/databases/$(database)/documents/waau_calls/$(callId));
+        allow list: if isValidId(callId);
         allow create: if isValidId(callId)
           && isValidId(candidateId)
           && isValidCandidate(incoming())
@@ -272,7 +268,7 @@ service cloud.firestore {
 
     match /waau_messages/{msgDocId} {
       allow get: if isValidId(msgDocId);
-      allow list: if isValidNrp(resource.data.toNrp) && isValidNrp(resource.data.fromNrp);
+      allow list: if resource.data.toNrp is string;
       allow create: if isValidId(msgDocId) && isValidMessage(incoming());
       allow update: if false;
       allow delete: if isValidId(msgDocId);

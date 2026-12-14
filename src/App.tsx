@@ -737,9 +737,9 @@ export default function App() {
     if (!chatId.startsWith('group-') && currentUser) {
       const online = p2pManager.isPeerOnline(chatId);
       setOnlinePeers((prev) => ({ ...prev, [chatId]: online }));
-      if (!online) {
-        void p2pManager.connectToPeer(chatId, currentUser);
-      }
+      void p2pManager.probePeer(chatId).then((res) => {
+        setOnlinePeers((prev) => ({ ...prev, [chatId]: res.online }));
+      });
     }
   };
 
@@ -754,13 +754,26 @@ export default function App() {
     const disappearingSec = targetChat?.disappearingSeconds || 0;
     const expiresAt = disappearingSec > 0 ? Date.now() + disappearingSec * 1000 : extra.expiresAt;
 
-    const sentMsg = await p2pManager.sendMessage(
-      targetChatId,
-      text,
-      type,
-      { ...extra, expiresAt },
-      currentUser
-    );
+    const sentMsg: Message = targetChatId.startsWith('group-')
+      ? {
+          id: 'm-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
+          chatId: targetChatId,
+          senderId: 'ME',
+          senderName: 'Saya',
+          text,
+          timestamp: Date.now(),
+          type,
+          status: 'sent',
+          ...extra,
+          expiresAt,
+        }
+      : await p2pManager.sendMessage(
+          targetChatId,
+          text,
+          type,
+          { ...extra, expiresAt },
+          currentUser
+        );
 
     setMessagesMap((prev) => ({
       ...prev,
@@ -789,8 +802,11 @@ export default function App() {
     if (!activeChatId) return;
     try {
       await dispatchMessageToChat(activeChatId, text, type, extra);
-    } catch (e) {
+    } catch (e: any) {
       console.error('Failed to send real P2P message:', e);
+      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
+        window.alert(`Gagal mengirim pesan: ${e?.message || String(e)}`);
+      }
     }
   };
 
@@ -876,6 +892,9 @@ export default function App() {
   // Real Outgoing Call
   const handleStartCall = async (peerNrp: string, name: string, type: 'voice' | 'video') => {
     try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('Perangkat atau browser tidak mendukung akses mikrofon/kamera.');
+      }
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
         video: type === 'video',
@@ -899,8 +918,13 @@ export default function App() {
         localStream: stream,
         remoteStream: null,
       });
-    } catch (e) {
+    } catch (e: any) {
       console.error('Failed to access media devices for call:', e);
+      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
+        window.alert(
+          `Gagal memulai panggilan (${type === 'video' ? 'akses mikrofon & kamera' : 'akses mikrofon'} ditolak/tidak tersedia): ${e?.message || String(e)}`
+        );
+      }
     }
   };
 
@@ -965,8 +989,13 @@ export default function App() {
       });
 
       setIncomingCall(null);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to get media for answering call:', err);
+      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
+        window.alert(
+          `Gagal menjawab panggilan (akses mikrofon/kamera ditolak): ${err?.message || String(err)}`
+        );
+      }
       handleRejectIncomingCall(targetNrp);
     }
   };

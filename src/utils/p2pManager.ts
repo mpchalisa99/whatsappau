@@ -187,6 +187,8 @@ export class P2PManager {
 
   // Firestore Real-time WebRTC & Chat Signaling State
   private isFirestoreSignalingActive: boolean = false;
+  private firestoreOnlinePeers: Map<string, boolean> = new Map();
+  private firestoreAlertedScopes: Set<string> = new Set();
   private firestoreMessagesUnsub: Unsubscribe | null = null;
   private firestoreIncomingCallsUnsub: Unsubscribe | null = null;
   private firestoreActiveCallUnsub: Unsubscribe | null = null;
@@ -1041,6 +1043,15 @@ export class P2PManager {
     this.isFirestoreSignalingActive = false;
   }
 
+  private notifyUserAlertOnce(scope: string, message: string) {
+    if (typeof window === 'undefined' || typeof window.alert !== 'function') return;
+    if (this.firestoreAlertedScopes.has(scope)) return;
+    this.firestoreAlertedScopes.add(scope);
+    try {
+      window.alert(message);
+    } catch (e) {}
+  }
+
   private startFirestoreListeners() {
     if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
     this.stopFirestoreListeners();
@@ -1068,11 +1079,16 @@ export class P2PManager {
         });
       },
       (error) => {
+        const errMsg = error instanceof Error ? error.message : String(error);
         try {
           handleFirestoreError(error, OperationType.LIST, 'waau_messages');
         } catch (e) {
           console.error('Firestore waau_messages listener error:', e);
         }
+        this.notifyUserAlertOnce(
+          'listener_messages',
+          `Gagal menerima pesan dari Firestore (waau_messages): ${errMsg}`
+        );
       }
     );
 
@@ -1102,11 +1118,16 @@ export class P2PManager {
         });
       },
       (error) => {
+        const errMsg = error instanceof Error ? error.message : String(error);
         try {
           handleFirestoreError(error, OperationType.LIST, 'waau_calls');
         } catch (e) {
           console.error('Firestore waau_calls listener error:', e);
         }
+        this.notifyUserAlertOnce(
+          'listener_calls',
+          `Gagal memantau panggilan masuk dari Firestore (waau_calls): ${errMsg}`
+        );
       }
     );
   }
@@ -1335,12 +1356,17 @@ export class P2PManager {
       statusPayload?: StatusStory;
       replyMsgId?: string;
     }
-  ): Promise<boolean> {
+  ): Promise<{ ok: boolean; error?: string }> {
     const cleanTarget = normalizeNrp(targetNrp);
-    if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp) || !/^[0-9]{6}$/.test(cleanTarget)) {
-      return false;
+    if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) {
+      return { ok: false, error: 'NRP pengirim belum terdaftar (harus 6 digit angka).' };
     }
-    if (cleanTarget === this.myNrp) return false;
+    if (!/^[0-9]{6}$/.test(cleanTarget)) {
+      return { ok: false, error: `NRP tujuan tidak valid (${targetNrp}).` };
+    }
+    if (cleanTarget === this.myNrp) {
+      return { ok: false, error: 'Tidak dapat mengirim pesan ke NRP sendiri.' };
+    }
 
     const safeId = `${opts.packetType.toLowerCase()}_${opts.msgId.replace(/[^a-zA-Z0-9_-]/g, '')}_${Math.random().toString(36).slice(2, 6)}`.slice(0, 120);
     const path = `waau_messages/${safeId}`;
@@ -1350,7 +1376,7 @@ export class P2PManager {
       packetType: opts.packetType,
       fromNrp: this.myNrp,
       toNrp: cleanTarget,
-      timestamp: typeof opts.timestamp === 'number' ? opts.timestamp : Date.now(),
+      timestamp: typeof opts.timestamp === 'number' && Number.isFinite(opts.timestamp) ? opts.timestamp : Date.now(),
       createdAt: serverTimestamp(),
     };
 
@@ -1374,18 +1400,24 @@ export class P2PManager {
       };
     }
     if (typeof opts.isForwarded === 'boolean') docData.isForwarded = opts.isForwarded;
-    if (typeof opts.expiresAt === 'number') docData.expiresAt = opts.expiresAt;
+    if (typeof opts.expiresAt === 'number' && Number.isFinite(opts.expiresAt)) {
+      docData.expiresAt = opts.expiresAt;
+    }
     if (opts.mediaUrl && typeof opts.mediaUrl === 'string' && opts.mediaUrl.length <= 680000) {
       docData.mediaUrl = opts.mediaUrl;
     }
     if (opts.fileName) docData.fileName = String(opts.fileName).slice(0, 200);
     if (opts.fileSize) docData.fileSize = String(opts.fileSize).slice(0, 40);
     if (opts.mimeType) docData.mimeType = String(opts.mimeType).slice(0, 120);
-    if (typeof opts.duration === 'number') docData.duration = opts.duration;
+    if (typeof opts.duration === 'number' && Number.isFinite(opts.duration)) {
+      docData.duration = opts.duration;
+    }
     if (
       opts.location &&
       typeof opts.location.lat === 'number' &&
-      typeof opts.location.lng === 'number'
+      typeof opts.location.lng === 'number' &&
+      Number.isFinite(opts.location.lat) &&
+      Number.isFinite(opts.location.lng)
     ) {
       docData.location = {
         lat: opts.location.lat,
@@ -1405,7 +1437,9 @@ export class P2PManager {
     }
     if (opts.emoji) docData.emoji = String(opts.emoji).slice(0, 32);
     if (opts.userName) docData.userName = String(opts.userName).slice(0, 100);
-    if (typeof opts.seconds === 'number') docData.seconds = opts.seconds;
+    if (typeof opts.seconds === 'number' && Number.isFinite(opts.seconds)) {
+      docData.seconds = opts.seconds;
+    }
     if (opts.statusPayload) {
       const st = opts.statusPayload;
       const sanitizedStatus: Record<string, any> = {
@@ -1426,14 +1460,15 @@ export class P2PManager {
 
     try {
       await setDoc(doc(db, 'waau_messages', safeId), docData);
-      return true;
+      return { ok: true };
     } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
       try {
         handleFirestoreError(error, OperationType.CREATE, path);
       } catch (e) {
         console.warn('Firestore write waau_messages failed:', e);
       }
-      return false;
+      return { ok: false, error: errMsg };
     }
   }
 
@@ -1444,10 +1479,10 @@ export class P2PManager {
     const calleeNrp = normalizeNrp(data.calleeNrp || '');
     if (!callerNrp || calleeNrp !== this.myNrp) return;
 
-    // Ignore stale calls (> 90 seconds old) still sitting in ringing
+    // Ignore very stale calls (> 5 minutes old) still sitting in ringing
     if (data.createdAt instanceof Timestamp) {
       const ageMs = Date.now() - data.createdAt.toMillis();
-      if (ageMs > 90000 && data.status !== 'answered') {
+      if (ageMs > 300000 && data.status !== 'answered') {
         this.endedFirestoreCallIds.add(callId);
         void this.deleteFirestoreCall(callId);
         return;
@@ -2044,10 +2079,14 @@ export class P2PManager {
       this.incomingFirestoreCall = null;
       this.evaluateFirestorePcState(pc, incoming.callerNrp);
     } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
       try {
         handleFirestoreError(error, OperationType.UPDATE, `waau_calls/${callId}`);
       } catch (e) {
         console.error('Failed answering Firestore call:', e);
+      }
+      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
+        window.alert(`Gagal menyambungkan panggilan ke Firestore: ${errMsg}`);
       }
     }
   }
@@ -3114,6 +3153,7 @@ export class P2PManager {
         const p = snap.data();
         const visibleOnline = Boolean(p.online && p.showOnline !== false);
         firestoreOnline = visibleOnline;
+        this.firestoreOnlinePeers.set(cleanNrp, visibleOnline);
         this.onContactDiscoveredCallback?.({
           id: cleanNrp,
           name: p.name || `Prajurit (${cleanNrp})`,
@@ -3206,6 +3246,7 @@ export class P2PManager {
           if (snap.exists()) {
             const p = snap.data();
             const isOnline = Boolean(p.online && p.showOnline !== false);
+            this.firestoreOnlinePeers.set(cleanNrp, isOnline);
             this.onContactDiscoveredCallback?.({
               id: cleanNrp,
               name: p.name || `Prajurit (${cleanNrp})`,
@@ -3322,7 +3363,10 @@ export class P2PManager {
 
   public isPeerOnline(peerNrp: string): boolean {
     const cleanNrp = normalizeNrp(peerNrp);
-    return this.isDataConnHealthy(this.connections.get(cleanNrp));
+    return Boolean(
+      this.firestoreOnlinePeers.get(cleanNrp) ||
+        this.isDataConnHealthy(this.connections.get(cleanNrp))
+    );
   }
 
   public sendTypingStatus(
@@ -3596,7 +3640,8 @@ export class P2PManager {
     };
 
     // 1. Primary cross-network encrypted signaling via Firestore (waau_messages)
-    const firestoreSentPromise = this.writeFirestoreMessagePacket(cleanNrp, {
+    // Wait directly for Firestore write without blocking on PeerJS DataConnection
+    const firestoreResult = await this.writeFirestoreMessagePacket(cleanNrp, {
       msgId,
       packetType: 'WAU_CHAT',
       iv: encrypted.iv,
@@ -3639,6 +3684,14 @@ export class P2PManager {
       }
     }
 
+    if (!firestoreResult.ok) {
+      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
+        window.alert(
+          `Gagal mengirim pesan ke Firestore: ${firestoreResult.error || 'Koneksi/izin ditolak'}`
+        );
+      }
+    }
+
     if (!sentOverOpenConn) {
       // Trigger FCM push notification backup after 3s if receiver hasn't ACKed yet
       const fallbackTimer = setTimeout(() => {
@@ -3648,26 +3701,24 @@ export class P2PManager {
       this.chatFallbackTimers.set(msgId, fallbackTimer);
 
       // Only fall back to PeerJS outbox queue if Firestore write failed
-      void firestoreSentPromise.then((fsOk) => {
-        if (!fsOk) {
-          this.outboxQueue.push({
-            peerNrp: cleanNrp,
-            packet,
-            createdAt: Date.now(),
-            attempts: 0,
-          });
-          this.enqueuePendingOpenTask(() => {
-            const curConn = this.connections.get(cleanNrp);
-            if (this.isDataConnHealthy(curConn)) {
-              this.flushOutboxForPeer(cleanNrp, curConn);
-            } else if (!this.isDataConnConnecting(curConn)) {
-              this.evictDataConn(cleanNrp, curConn);
-              void this.connectToPeer(cleanNrp, myProfile);
-            }
-          });
-          this.ensureOutboxRetryLoop();
-        }
-      });
+      if (!firestoreResult.ok) {
+        this.outboxQueue.push({
+          peerNrp: cleanNrp,
+          packet,
+          createdAt: Date.now(),
+          attempts: 0,
+        });
+        this.enqueuePendingOpenTask(() => {
+          const curConn = this.connections.get(cleanNrp);
+          if (this.isDataConnHealthy(curConn)) {
+            this.flushOutboxForPeer(cleanNrp, curConn);
+          } else if (!this.isDataConnConnecting(curConn)) {
+            this.evictDataConn(cleanNrp, curConn);
+            void this.connectToPeer(cleanNrp, myProfile);
+          }
+        });
+        this.ensureOutboxRetryLoop();
+      }
     }
 
     return {
@@ -3728,7 +3779,14 @@ export class P2PManager {
     type: 'voice' | 'video'
   ) {
     if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp) || !/^[0-9]{6}$/.test(cleanNrp)) {
-      console.error('NRP pemanggil atau tujuan tidak valid (harus 6 digit).');
+      const msg = 'NRP pemanggil atau tujuan tidak valid (harus 6 digit angka).';
+      console.error(msg);
+      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
+        window.alert(msg);
+      }
+      if (!this.isEndingCall) {
+        this.handleRemoteCallTerminated(cleanNrp);
+      }
       return;
     }
 
@@ -3778,10 +3836,14 @@ export class P2PManager {
       this.subscribeToFirestoreCandidates(callId, 'caller');
       await this.flushBufferedLocalIceCandidates(callId, 'caller');
     } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
       try {
         handleFirestoreError(error, OperationType.CREATE, `waau_calls/${callId}`);
       } catch (e) {
         console.error('Failed creating Firestore call offer:', e);
+      }
+      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
+        window.alert(`Gagal mengirim panggilan ke Firestore: ${errMsg}`);
       }
       if (!this.isEndingCall) {
         this.handleRemoteCallTerminated(cleanNrp);
