@@ -116,6 +116,11 @@ export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
     username: 'openrelayproject',
     credential: 'openrelayproject',
   },
+  {
+    urls: 'turns:openrelay.metered.ca:443?transport=tcp',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
 ];
 
 export const FCM_APPS_SCRIPT_URL =
@@ -171,7 +176,7 @@ export class P2PManager {
 
   public activeCall: MediaConnection | null = null;
   public localStream: MediaStream | null = null;
-  private remoteStream: MediaStream | null = null;
+  public remoteStream: MediaStream | null = null;
   private pendingAnswerStream: MediaStream | null = null;
   private cachedFcmToken: string = '';
   private isCallConnected: boolean = false;
@@ -425,7 +430,7 @@ export class P2PManager {
     return audioEl;
   }
 
-  private attachStreamToRemoteAudioElement(stream: MediaStream | null, callType: 'voice' | 'video') {
+  private attachStreamToRemoteAudioElement(stream: MediaStream | null, _callType: 'voice' | 'video') {
     const audioEl = this.ensureRemoteAudioElement();
     if (!audioEl) return;
     if (!stream) {
@@ -439,17 +444,22 @@ export class P2PManager {
       audioEl.srcObject = stream;
     }
     audioEl.volume = 1.0;
-    audioEl.muted = callType === 'video';
-    audioEl.play().catch(() => {});
+    audioEl.muted = false;
+    (audioEl as any).playsInline = true;
+    audioEl.play().catch(console.error);
   }
 
-  private resumeRemoteAudioPlayback() {
+  public resumeRemoteAudioPlayback() {
     if (typeof document === 'undefined') return;
     const audioEl = document.getElementById(REMOTE_AUDIO_ELEMENT_ID) as HTMLAudioElement | null;
-    if (audioEl && audioEl.srcObject && this.activeFirestoreCallType === 'voice') {
+    if (audioEl && (audioEl.srcObject || this.remoteStream)) {
+      if (!audioEl.srcObject && this.remoteStream) {
+        audioEl.srcObject = this.remoteStream;
+      }
       audioEl.volume = 1.0;
       audioEl.muted = false;
-      audioEl.play().catch(() => {});
+      (audioEl as any).playsInline = true;
+      audioEl.play().catch(console.error);
     }
   }
 
@@ -1529,6 +1539,7 @@ export class P2PManager {
         try {
           this.lastAppliedRemoteSdp = offerObj.sdp;
           await this.firestorePc.setRemoteDescription(new RTCSessionDescription(offerObj));
+          await this.flushPendingRemoteIceCandidates(this.firestorePc);
           const answerDesc = await this.firestorePc.createAnswer();
           await this.firestorePc.setLocalDescription(answerDesc);
           await updateDoc(doc(db, 'waau_calls', callId), {
@@ -1840,31 +1851,27 @@ export class P2PManager {
 
     this.firestorePc = pc;
     this.activeFirestoreCallType = callType;
-    this.remoteStream = new MediaStream();
+    this.remoteStream = null;
     this.pendingRemoteIceCandidates = [];
     this.processedCandidateIds.clear();
     this.lastAppliedRemoteSdp = '';
 
-    // Attach local audio/video tracks
+    // Ensure local audio/video tracks are added to RTCPeerConnection before createOffer/createAnswer
     localStream.getTracks().forEach((track) => {
       pc.addTrack(track, localStream);
     });
 
-    // When remote track arrives -> play directly via <audio id="waau-remote-audio" autoplay playsinline> (volume 1.0) & notify connected
+    // Save event.streams[0] to global remoteStream, play audio via #waau-remote-audio (volume 1.0), and notify UI
     pc.ontrack = (event) => {
       if (this.firestorePc !== pc) return;
-      if (!this.remoteStream) {
-        this.remoteStream = new MediaStream();
-      }
-      const incomingStream = event.streams?.[0];
+      const incomingStream = event.streams && event.streams[0] ? event.streams[0] : null;
       if (incomingStream) {
-        incomingStream.getTracks().forEach((t) => {
-          if (this.remoteStream && !this.remoteStream.getTracks().some((et) => et.id === t.id)) {
-            this.remoteStream.addTrack(t);
-          }
-        });
-      } else if (event.track) {
-        if (!this.remoteStream.getTracks().some((et) => et.id === event.track.id)) {
+        this.remoteStream = incomingStream;
+      } else {
+        if (!this.remoteStream) {
+          this.remoteStream = new MediaStream();
+        }
+        if (event.track && !this.remoteStream.getTracks().some((et) => et.id === event.track.id)) {
           this.remoteStream.addTrack(event.track);
         }
       }
@@ -1873,30 +1880,25 @@ export class P2PManager {
       this.clearCallRetryTimers();
 
       this.remoteStream.getTracks().forEach((track) => {
-        track.addEventListener('ended', () => {
-          if (this.firestorePc !== pc) return;
-          const allEnded = this.remoteStream?.getTracks().every((t) => t.readyState === 'ended');
-          if (allEnded && this.isMediaActuallyConnected) {
-            setTimeout(() => {
-              if (this.firestorePc === pc && !this.isEndingCall) {
-                this.handleRemoteCallTerminated(peerNrp);
-              }
-            }, 600);
-          }
-        });
+        if (!(track as any).__waauEndedBound) {
+          (track as any).__waauEndedBound = true;
+          track.addEventListener('ended', () => {
+            if (this.firestorePc !== pc) return;
+            const allEnded = this.remoteStream?.getTracks().every((t) => t.readyState === 'ended');
+            if (allEnded && this.isMediaActuallyConnected) {
+              setTimeout(() => {
+                if (this.firestorePc === pc && !this.isEndingCall) {
+                  this.handleRemoteCallTerminated(peerNrp);
+                }
+              }, 600);
+            }
+          });
+        }
       });
 
       this.attachStreamToRemoteAudioElement(this.remoteStream, callType);
       this.onRemoteStreamCallback?.(this.remoteStream);
-
-      if (!this.isMediaActuallyConnected && this.remoteStream.getAudioTracks().length > 0) {
-        this.isCallConnected = true;
-        this.isMediaActuallyConnected = true;
-        soundManager.stopAllRingtones();
-        this.onCallMediaConnectedCallback?.(peerNrp);
-      } else {
-        this.evaluateFirestorePcState(pc, peerNrp);
-      }
+      this.evaluateFirestorePcState(pc, peerNrp);
     };
 
     pc.onicecandidate = (event) => {
@@ -2036,7 +2038,15 @@ export class P2PManager {
     if (!incoming || incoming.callId !== callId) return;
     if (this.isEndingCall) return;
 
-    this.localStream = stream;
+    let readyStream = stream;
+    if (!readyStream || readyStream.getTracks().length === 0) {
+      readyStream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: incoming.callType === 'video',
+      });
+    }
+
+    this.localStream = readyStream;
     this.callAnsweredAt = Date.now();
     this.callDocCreated = true;
     this.bufferedLocalIceCandidates = [];
@@ -2047,7 +2057,7 @@ export class P2PManager {
     const pc = this.createFirestorePeerConnection(
       callId,
       incoming.callerNrp,
-      stream,
+      readyStream,
       incoming.callType,
       'callee'
     );
@@ -3790,6 +3800,15 @@ export class P2PManager {
       return;
     }
 
+    let readyStream = stream;
+    if (!readyStream || readyStream.getTracks().length === 0) {
+      readyStream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: type === 'video',
+      });
+      this.localStream = readyStream;
+    }
+
     const callId = `call_${this.myNrp}_${cleanNrp}_${Date.now()}`.slice(0, 120);
     this.activeFirestoreCallId = callId;
     this.activeFirestoreCallType = type;
@@ -3797,7 +3816,7 @@ export class P2PManager {
     this.callDocCreated = false;
     this.bufferedLocalIceCandidates = [];
 
-    const pc = this.createFirestorePeerConnection(callId, cleanNrp, stream, type, 'caller');
+    const pc = this.createFirestorePeerConnection(callId, cleanNrp, readyStream, type, 'caller');
 
     try {
       const offerDesc = await pc.createOffer({

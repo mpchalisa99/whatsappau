@@ -10,6 +10,10 @@ import {
   Shield,
   SwitchCamera,
 } from 'lucide-react';
+import { p2pManager } from '../utils/p2pManager';
+
+const TRANSPARENT_POSTER =
+  'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
 interface CallScreenProps {
   peerNrp: string;
@@ -50,30 +54,49 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
 
+  const effectiveRemoteStream = remoteStream || p2pManager.remoteStream;
+
   const playRemoteMedia = () => {
-    if (!remoteStream) return;
+    const streamToPlay = remoteStream || p2pManager.remoteStream;
+    if (!streamToPlay) return;
+
     if (type === 'video' && remoteVideoRef.current) {
-      if (remoteVideoRef.current.srcObject !== remoteStream) {
-        remoteVideoRef.current.srcObject = remoteStream;
+      const videoElement = remoteVideoRef.current;
+      if (videoElement.srcObject !== streamToPlay) {
+        videoElement.srcObject = streamToPlay;
       }
-      remoteVideoRef.current.muted = false;
-      remoteVideoRef.current.volume = 1.0;
-      remoteVideoRef.current
+      videoElement.muted = false;
+      videoElement.volume = 1.0;
+      videoElement.playsInline = true;
+      videoElement
         .play()
         .then(() => setAudioBlocked(false))
-        .catch(() => setAudioBlocked(true));
+        .catch((err) => {
+          console.error('Remote video play error:', err);
+          setAudioBlocked(true);
+          videoElement.muted = true;
+          videoElement.play().catch(() => {});
+        });
     }
+
+    p2pManager.resumeRemoteAudioPlayback();
+
     if (remoteAudioRef.current) {
-      if (remoteAudioRef.current.srcObject !== remoteStream) {
-        remoteAudioRef.current.srcObject = remoteStream;
+      const audioElement = remoteAudioRef.current;
+      if (audioElement.srcObject !== streamToPlay) {
+        audioElement.srcObject = streamToPlay;
       }
-      remoteAudioRef.current.muted = type === 'video';
-      remoteAudioRef.current.volume = 1.0;
+      audioElement.muted = type === 'video';
+      audioElement.volume = 1.0;
+      (audioElement as any).playsInline = true;
       if (type === 'voice') {
-        remoteAudioRef.current
+        audioElement
           .play()
           .then(() => setAudioBlocked(false))
-          .catch(() => setAudioBlocked(true));
+          .catch((err) => {
+            console.error('Remote audio play error:', err);
+            setAudioBlocked(true);
+          });
       }
     }
   };
@@ -81,21 +104,25 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   useEffect(() => {
     if (localVideoRef.current && localStream) {
       localVideoRef.current.srcObject = localStream;
+      localVideoRef.current.muted = true;
+      localVideoRef.current.playsInline = true;
+      localVideoRef.current.play().catch(() => {});
     }
   }, [localStream, type]);
 
   useEffect(() => {
-    if (!remoteStream) return;
+    const streamToBind = remoteStream || p2pManager.remoteStream;
+    if (!streamToBind) return;
     playRemoteMedia();
 
     const handleAddTrack = () => {
       playRemoteMedia();
     };
-    remoteStream.addEventListener('addtrack', handleAddTrack);
+    streamToBind.addEventListener('addtrack', handleAddTrack);
     return () => {
-      remoteStream.removeEventListener('addtrack', handleAddTrack);
+      streamToBind.removeEventListener('addtrack', handleAddTrack);
     };
-  }, [remoteStream, type]);
+  }, [remoteStream, type, callStatus]);
 
   useEffect(() => {
     try {
@@ -142,6 +169,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       (window as any).AndroidBridge?.setSpeakerphone?.(next);
       (window as any).AndroidBridge?.setSpeakerphoneOn?.(next);
     } catch (e) {}
+    p2pManager.resumeRemoteAudioPlayback();
   };
 
   const handleFlipCamera = async () => {
@@ -211,12 +239,15 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       <div className="flex-1 min-h-0 flex items-center justify-center relative my-2.5 sm:my-4 overflow-hidden">
         {type === 'video' ? (
           <div className="w-full h-full max-w-md bg-black rounded-3xl overflow-hidden relative border border-[#222D34] shadow-2xl flex items-center justify-center">
-            {remoteStream ? (
+            {effectiveRemoteStream ? (
               <video
                 ref={remoteVideoRef}
                 data-waau-call-media="true"
+                poster={TRANSPARENT_POSTER}
                 autoPlay
                 playsInline
+                controls={false}
+                disablePictureInPicture
                 className="w-full h-full object-cover"
               />
             ) : (
@@ -241,9 +272,12 @@ export const CallScreen: React.FC<CallScreenProps> = ({
               <div className="absolute bottom-3 right-3 w-20 h-28 sm:w-28 sm:h-40 bg-gray-900 rounded-2xl border-2 border-white/25 overflow-hidden shadow-2xl">
                 <video
                   ref={localVideoRef}
+                  poster={TRANSPARENT_POSTER}
                   autoPlay
                   playsInline
                   muted
+                  controls={false}
+                  disablePictureInPicture
                   className={`w-full h-full object-cover ${cameraFacing === 'user' ? 'scale-x-[-1]' : ''}`}
                 />
               </div>

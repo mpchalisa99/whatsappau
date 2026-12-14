@@ -166,9 +166,30 @@ export default function App() {
     incomingCallRef.current = incomingCall;
   }, [incomingCall]);
 
+  const [remoteStreamVersion, setRemoteStreamVersion] = useState(0);
+
   useEffect(() => {
     activeCallRef.current = activeCall;
   }, [activeCall]);
+
+  useEffect(() => {
+    if (!activeCall) return;
+    const stream = activeCall.remoteStream || p2pManager.remoteStream;
+    if (!stream) return;
+
+    p2pManager.resumeRemoteAudioPlayback();
+    const videoElements = document.querySelectorAll('video[data-waau-call-media="true"]');
+    videoElements.forEach((el) => {
+      const videoElement = el as HTMLVideoElement;
+      if (videoElement.srcObject !== stream) {
+        videoElement.srcObject = stream;
+      }
+      videoElement.muted = false;
+      videoElement.volume = 1.0;
+      videoElement.playsInline = true;
+      videoElement.play().catch(console.error);
+    });
+  }, [activeCall?.peerNrp, activeCall?.type, activeCall?.remoteStream, activeCall?.callStatus, remoteStreamVersion]);
 
   useEffect(() => {
     messagesMapRef.current = messagesMap;
@@ -669,6 +690,7 @@ export default function App() {
         }
       },
       onRemoteStream: (remoteStream) => {
+        setRemoteStreamVersion((v) => v + 1);
         setActiveCall((prev) => {
           if (prev) {
             return {
@@ -1166,7 +1188,7 @@ export default function App() {
           direction={activeCall.direction}
           callStatus={activeCall.callStatus}
           localStream={activeCall.localStream}
-          remoteStream={activeCall.remoteStream}
+          remoteStream={activeCall.remoteStream || p2pManager.remoteStream}
           darkMode={darkMode}
           onSwitchCamera={async (facing) => {
             const updatedStream = await p2pManager.switchCamera(facing);
