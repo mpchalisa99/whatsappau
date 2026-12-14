@@ -65,16 +65,25 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // WebRTC call signaling documents
+    // WebRTC call signaling documents with plain JSON offer/answer maps
+    function isValidSdpMap(desc, expectedType) {
+      return desc is map
+        && desc.keys().hasAll(['type', 'sdp'])
+        && desc.keys().hasOnly(['type', 'sdp'])
+        && desc.type == expectedType
+        && desc.sdp is string
+        && desc.sdp.size() > 0
+        && desc.sdp.size() <= 30000;
+    }
+
     function isValidCall(data) {
       return data.keys().hasAll([
           'callId', 'callerNrp', 'calleeNrp', 'callerName', 'callerRank',
-          'callType', 'status', 'offerSdp', 'offerType', 'createdAt', 'updatedAt'
+          'callType', 'status', 'offer', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
           'callId', 'callerNrp', 'calleeNrp', 'callerName', 'callerRank', 'callerAvatar',
-          'callType', 'status', 'offerSdp', 'offerType', 'answerSdp', 'answerType',
-          'createdAt', 'updatedAt'
+          'callType', 'status', 'offer', 'answer', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.callId)
         && isValidNrp(data.callerNrp)
@@ -84,14 +93,22 @@ service cloud.firestore {
         && data.callerRank is string && data.callerRank.size() <= 60
         && (!('callerAvatar' in data) || (data.callerAvatar is string && data.callerAvatar.size() <= 30000))
         && data.callType in ['voice', 'video']
-        && data.status in ['OFFER', 'RINGING', 'ANSWERED', 'HANGUP']
-        && data.offerSdp is string && data.offerSdp.size() > 0 && data.offerSdp.size() <= 30000
-        && data.offerType == 'offer'
-        && (!('answerSdp' in data) || (data.answerSdp is string && data.answerSdp.size() <= 30000))
-        && (!('answerType' in data) || data.answerType == 'answer')
+        && data.status in ['ringing', 'answered', 'hangup']
+        && isValidSdpMap(data.offer, 'offer')
+        && (!('answer' in data) || isValidSdpMap(data.answer, 'answer'))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && data.updatedAt == request.time;
+    }
+
+    function isValidCandidate(data) {
+      return data.keys().hasAll(['candidate', 'createdAt'])
+        && data.keys().hasOnly(['candidate', 'sdpMid', 'sdpMLineIndex', 'createdAt'])
+        && data.candidate is string && data.candidate.size() >= 1 && data.candidate.size() <= 4096
+        && (!('sdpMid' in data) || data.sdpMid == null || (data.sdpMid is string && data.sdpMid.size() <= 64))
+        && (!('sdpMLineIndex' in data) || data.sdpMLineIndex == null || data.sdpMLineIndex is int)
+        && data.createdAt is timestamp
+        && data.createdAt == request.time;
     }
 
     match /waau_calls/{callId} {
@@ -100,75 +117,62 @@ service cloud.firestore {
       allow create: if isValidId(callId)
         && isValidCall(incoming())
         && incoming().callId == callId
-        && incoming().status == 'OFFER'
-        && !('answerSdp' in incoming())
-        && !('answerType' in incoming())
+        && incoming().status == 'ringing'
+        && !('answer' in incoming())
         && incoming().createdAt == request.time;
       allow update: if isValidId(callId)
         && isValidCall(incoming())
-        && existing().status != 'HANGUP'
+        && existing().status != 'hangup'
         && incoming().callId == existing().callId
         && incoming().callerNrp == existing().callerNrp
         && incoming().calleeNrp == existing().calleeNrp
         && incoming().callType == existing().callType
         && incoming().createdAt == existing().createdAt
         && (
-          // Action: Callee marks RINGING
-          (existing().status == 'OFFER'
-            && incoming().status == 'RINGING'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
-          // Action: Callee sends Answer SDP
-          ((existing().status == 'OFFER' || existing().status == 'RINGING')
-            && incoming().status == 'ANSWERED'
-            && 'answerSdp' in incoming()
-            && incoming().answerSdp.size() > 0
-            && 'answerType' in incoming()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'answerSdp', 'answerType', 'updatedAt'])) ||
+          // Action: Callee sends plain JSON Answer and marks answered
+          (existing().status == 'ringing'
+            && incoming().status == 'answered'
+            && 'answer' in incoming()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'answer', 'updatedAt'])) ||
           // Action: ICE restart re-offer
-          ((existing().status == 'OFFER' || existing().status == 'RINGING' || existing().status == 'ANSWERED')
+          ((existing().status == 'ringing' || existing().status == 'answered')
             && incoming().status == existing().status
-            && incoming().diff(existing()).affectedKeys().hasOnly(['offerSdp', 'offerType', 'updatedAt'])) ||
+            && incoming().diff(existing()).affectedKeys().hasOnly(['offer', 'updatedAt'])) ||
           // Action: ICE restart re-answer
-          (existing().status == 'ANSWERED'
-            && incoming().status == 'ANSWERED'
-            && 'answerSdp' in incoming()
-            && 'answerType' in incoming()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['answerSdp', 'answerType', 'updatedAt'])) ||
+          (existing().status == 'answered'
+            && incoming().status == 'answered'
+            && 'answer' in incoming()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['answer', 'updatedAt'])) ||
           // Action: Caller or Callee hangs up
-          (incoming().status == 'HANGUP'
+          (incoming().status == 'hangup'
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
         );
       allow delete: if isValidId(callId);
 
-      function isValidCandidate(data) {
-        return data.keys().hasAll(['fromNrp', 'toNrp', 'candidate', 'createdAt'])
-          && data.keys().hasOnly(['fromNrp', 'toNrp', 'candidate', 'sdpMid', 'sdpMLineIndex', 'createdAt'])
-          && isValidNrp(data.fromNrp)
-          && isValidNrp(data.toNrp)
-          && data.fromNrp != data.toNrp
-          && data.candidate is string && data.candidate.size() >= 1 && data.candidate.size() <= 4096
-          && (!('sdpMid' in data) || data.sdpMid == null || (data.sdpMid is string && data.sdpMid.size() <= 64))
-          && (!('sdpMLineIndex' in data) || data.sdpMLineIndex == null || data.sdpMLineIndex is int)
-          && data.createdAt is timestamp
-          && data.createdAt == request.time;
-      }
-
-      match /candidates/{candidateId} {
+      match /callerCandidates/{candidateId} {
         allow get: if isValidId(callId) && isValidId(candidateId);
         allow list: if isValidId(callId)
-          && isValidNrp(resource.data.toNrp)
-          && isValidNrp(resource.data.fromNrp);
+          && resource.data.candidate is string
+          && exists(/databases/$(database)/documents/waau_calls/$(callId));
         allow create: if isValidId(callId)
           && isValidId(candidateId)
           && isValidCandidate(incoming())
           && exists(/databases/$(database)/documents/waau_calls/$(callId))
-          && get(/databases/$(database)/documents/waau_calls/$(callId)).data.status != 'HANGUP'
-          && (
-            (incoming().fromNrp == get(/databases/$(database)/documents/waau_calls/$(callId)).data.callerNrp
-              && incoming().toNrp == get(/databases/$(database)/documents/waau_calls/$(callId)).data.calleeNrp) ||
-            (incoming().fromNrp == get(/databases/$(database)/documents/waau_calls/$(callId)).data.calleeNrp
-              && incoming().toNrp == get(/databases/$(database)/documents/waau_calls/$(callId)).data.callerNrp)
-          );
+          && get(/databases/$(database)/documents/waau_calls/$(callId)).data.status != 'hangup';
+        allow update: if false;
+        allow delete: if isValidId(callId) && isValidId(candidateId);
+      }
+
+      match /calleeCandidates/{candidateId} {
+        allow get: if isValidId(callId) && isValidId(candidateId);
+        allow list: if isValidId(callId)
+          && resource.data.candidate is string
+          && exists(/databases/$(database)/documents/waau_calls/$(callId));
+        allow create: if isValidId(callId)
+          && isValidId(candidateId)
+          && isValidCandidate(incoming())
+          && exists(/databases/$(database)/documents/waau_calls/$(callId))
+          && get(/databases/$(database)/documents/waau_calls/$(callId)).data.status != 'hangup';
         allow update: if false;
         allow delete: if isValidId(callId) && isValidId(candidateId);
       }

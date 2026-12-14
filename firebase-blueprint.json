@@ -9,8 +9,7 @@
           "type": "string",
           "pattern": "^[0-9]{6}$",
           "minLength": 6,
-          "maxLength": 6,
-          "description": "6-digit soldier NRP identifier."
+          "maxLength": 6
         },
         "name": {
           "type": "string",
@@ -52,7 +51,7 @@
     },
     "WaauCall": {
       "title": "WaauCall",
-      "description": "Real-time WebRTC voice/video call signaling document between caller and callee NRP.",
+      "description": "Real-time WebRTC voice/video call signaling document with plain JSON offer/answer objects.",
       "type": "object",
       "properties": {
         "callId": {
@@ -91,23 +90,15 @@
         },
         "status": {
           "type": "string",
-          "enum": ["OFFER", "RINGING", "ANSWERED", "HANGUP"]
+          "enum": ["ringing", "answered", "hangup"]
         },
-        "offerSdp": {
-          "type": "string",
-          "maxLength": 30000
+        "offer": {
+          "type": "object",
+          "description": "Plain JSON RTCSessionDescription { type, sdp }"
         },
-        "offerType": {
-          "type": "string",
-          "enum": ["offer"]
-        },
-        "answerSdp": {
-          "type": "string",
-          "maxLength": 30000
-        },
-        "answerType": {
-          "type": "string",
-          "enum": ["answer"]
+        "answer": {
+          "type": "object",
+          "description": "Plain JSON RTCSessionDescription { type, sdp }"
         },
         "createdAt": {
           "type": "string",
@@ -126,29 +117,16 @@
         "callerRank",
         "callType",
         "status",
-        "offerSdp",
-        "offerType",
+        "offer",
         "createdAt",
         "updatedAt"
       ]
     },
     "WaauCallCandidate": {
       "title": "WaauCallCandidate",
-      "description": "Trickled WebRTC ICE candidate for an active call signaling session.",
+      "description": "Plain JSON ICE candidate { candidate, sdpMid, sdpMLineIndex } in callerCandidates or calleeCandidates.",
       "type": "object",
       "properties": {
-        "fromNrp": {
-          "type": "string",
-          "pattern": "^[0-9]{6}$",
-          "minLength": 6,
-          "maxLength": 6
-        },
-        "toNrp": {
-          "type": "string",
-          "pattern": "^[0-9]{6}$",
-          "minLength": 6,
-          "maxLength": 6
-        },
         "candidate": {
           "type": "string",
           "minLength": 1,
@@ -166,7 +144,7 @@
           "format": "date-time"
         }
       },
-      "required": ["fromNrp", "toNrp", "candidate", "createdAt"]
+      "required": ["candidate", "createdAt"]
     },
     "WaauMessage": {
       "title": "WaauMessage",
@@ -203,92 +181,30 @@
           "minLength": 6,
           "maxLength": 6
         },
-        "senderName": {
-          "type": "string",
-          "maxLength": 100
-        },
-        "rank": {
-          "type": "string",
-          "maxLength": 60
-        },
-        "unit": {
-          "type": "string",
-          "maxLength": 80
-        },
-        "avatar": {
-          "type": "string",
-          "maxLength": 30000
-        },
-        "iv": {
-          "type": "string",
-          "maxLength": 256
-        },
-        "data": {
-          "type": "string",
-          "maxLength": 200000
-        },
-        "msgType": {
-          "type": "string",
-          "maxLength": 32
-        },
-        "timestamp": {
-          "type": "number"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "replyTo": {
-          "type": "object"
-        },
-        "isForwarded": {
-          "type": "boolean"
-        },
-        "expiresAt": {
-          "type": "number"
-        },
-        "mediaUrl": {
-          "type": "string",
-          "maxLength": 700000
-        },
-        "fileName": {
-          "type": "string",
-          "maxLength": 200
-        },
-        "fileSize": {
-          "type": "string",
-          "maxLength": 40
-        },
-        "mimeType": {
-          "type": "string",
-          "maxLength": 120
-        },
-        "duration": {
-          "type": "number"
-        },
-        "location": {
-          "type": "object"
-        },
-        "contact": {
-          "type": "object"
-        },
-        "msgIds": {
-          "type": "array"
-        },
-        "emoji": {
-          "type": "string",
-          "maxLength": 32
-        },
-        "userName": {
-          "type": "string",
-          "maxLength": 100
-        },
-        "seconds": {
-          "type": "number"
-        },
-        "statusPayload": {
-          "type": "object"
-        }
+        "senderName": { "type": "string", "maxLength": 100 },
+        "rank": { "type": "string", "maxLength": 60 },
+        "unit": { "type": "string", "maxLength": 80 },
+        "avatar": { "type": "string", "maxLength": 30000 },
+        "iv": { "type": "string", "maxLength": 256 },
+        "data": { "type": "string", "maxLength": 200000 },
+        "msgType": { "type": "string", "maxLength": 32 },
+        "timestamp": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "replyTo": { "type": "object" },
+        "isForwarded": { "type": "boolean" },
+        "expiresAt": { "type": "number" },
+        "mediaUrl": { "type": "string", "maxLength": 700000 },
+        "fileName": { "type": "string", "maxLength": 200 },
+        "fileSize": { "type": "string", "maxLength": 40 },
+        "mimeType": { "type": "string", "maxLength": 120 },
+        "duration": { "type": "number" },
+        "location": { "type": "object" },
+        "contact": { "type": "object" },
+        "msgIds": { "type": "array" },
+        "emoji": { "type": "string", "maxLength": 32 },
+        "userName": { "type": "string", "maxLength": 100 },
+        "seconds": { "type": "number" },
+        "statusPayload": { "type": "object" }
       },
       "required": ["msgId", "packetType", "fromNrp", "toNrp", "timestamp", "createdAt"]
     }
@@ -302,9 +218,13 @@
       "schema": { "$ref": "#/entities/WaauCall" },
       "description": "Active WebRTC call signaling documents exchanged via onSnapshot and deleted on hangup."
     },
-    "/waau_calls/{callId}/candidates/{candidateId}": {
+    "/waau_calls/{callId}/callerCandidates/{candidateId}": {
       "schema": { "$ref": "#/entities/WaauCallCandidate" },
-      "description": "Trickled ICE candidates for the parent WebRTC call session."
+      "description": "Caller trickled ICE candidates for the parent WebRTC call session."
+    },
+    "/waau_calls/{callId}/calleeCandidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/WaauCallCandidate" },
+      "description": "Callee trickled ICE candidates for the parent WebRTC call session."
     },
     "/waau_messages/{msgDocId}": {
       "schema": { "$ref": "#/entities/WaauMessage" },

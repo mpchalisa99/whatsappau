@@ -5,6 +5,7 @@ import {
   getFirestore,
   doc,
   collection,
+  addDoc,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -100,37 +101,20 @@ void testConnection();
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
-  { urls: 'stun:stun.cloudflare.com:3478' },
   {
-    urls: [
-      'turn:openrelay.metered.ca:80',
-      'turn:openrelay.metered.ca:80?transport=tcp',
-      'turn:openrelay.metered.ca:443',
-      'turn:openrelay.metered.ca:443?transport=tcp',
-      'turns:openrelay.metered.ca:443?transport=tcp',
-    ],
+    urls: 'turn:openrelay.metered.ca:80',
     username: 'openrelayproject',
     credential: 'openrelayproject',
   },
   {
-    urls: [
-      'turn:a.relay.metered.ca:80',
-      'turn:a.relay.metered.ca:80?transport=tcp',
-      'turn:a.relay.metered.ca:443',
-      'turn:a.relay.metered.ca:443?transport=tcp',
-      'turns:a.relay.metered.ca:443?transport=tcp',
-    ],
-    username: 'e8dd65b92f62d3e36cae2b9c',
-    credential: '2873542841625444',
+    urls: 'turn:openrelay.metered.ca:443',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
   },
   {
-    urls: [
-      'turn:eu-0.turn.peerjs.com:3478',
-      'turn:us-0.turn.peerjs.com:3478',
-    ],
-    username: 'peerjs',
-    credential: 'peerjsp',
+    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
   },
 ];
 
@@ -168,7 +152,7 @@ interface IncomingFirestoreCallState {
   callerRank: string;
   callerAvatar: string;
   callType: 'voice' | 'video';
-  offerSdp: string;
+  offer: { type: RTCSdpType; sdp: string };
 }
 
 export class P2PManager {
@@ -1460,17 +1444,17 @@ export class P2PManager {
     const calleeNrp = normalizeNrp(data.calleeNrp || '');
     if (!callerNrp || calleeNrp !== this.myNrp) return;
 
-    // Ignore stale calls (> 90 seconds old) still sitting in OFFER
+    // Ignore stale calls (> 90 seconds old) still sitting in ringing
     if (data.createdAt instanceof Timestamp) {
       const ageMs = Date.now() - data.createdAt.toMillis();
-      if (ageMs > 90000 && data.status !== 'ANSWERED') {
+      if (ageMs > 90000 && data.status !== 'answered') {
         this.endedFirestoreCallIds.add(callId);
         void this.deleteFirestoreCall(callId);
         return;
       }
     }
 
-    if (data.status === 'HANGUP') {
+    if (data.status === 'hangup') {
       this.endedFirestoreCallIds.add(callId);
       if (this.activeFirestoreCallId === callId || this.incomingFirestoreCall?.callId === callId) {
         this.handleRemoteCallTerminated(callerNrp);
@@ -1483,7 +1467,7 @@ export class P2PManager {
       this.endedFirestoreCallIds.add(callId);
       try {
         await updateDoc(doc(db, 'waau_calls', callId), {
-          status: 'HANGUP',
+          status: 'hangup',
           updatedAt: serverTimestamp(),
         });
       } catch (e) {}
@@ -1491,38 +1475,38 @@ export class P2PManager {
       return;
     }
 
+    const offerObj =
+      data.offer && typeof data.offer.sdp === 'string'
+        ? { type: (data.offer.type || 'offer') as RTCSdpType, sdp: data.offer.sdp }
+        : null;
+    if (!offerObj || !offerObj.sdp) return;
+
     // Check if we already handle this exact callId
     if (
       this.activeFirestoreCallId === callId ||
       this.incomingFirestoreCall?.callId === callId
     ) {
-      // Handle ICE restart re-offer if SDP changed mid-call
       if (
         this.firestorePc &&
-        data.offerSdp &&
-        data.offerSdp !== this.lastAppliedRemoteSdp &&
+        offerObj.sdp !== this.lastAppliedRemoteSdp &&
         this.firestorePc.signalingState !== 'closed'
       ) {
         try {
-          this.lastAppliedRemoteSdp = data.offerSdp;
-          await this.firestorePc.setRemoteDescription(
-            new RTCSessionDescription({ type: 'offer', sdp: data.offerSdp })
-          );
-          const answer = await this.firestorePc.createAnswer();
-          await this.firestorePc.setLocalDescription(answer);
+          this.lastAppliedRemoteSdp = offerObj.sdp;
+          await this.firestorePc.setRemoteDescription(new RTCSessionDescription(offerObj));
+          const answerDesc = await this.firestorePc.createAnswer();
+          await this.firestorePc.setLocalDescription(answerDesc);
           await updateDoc(doc(db, 'waau_calls', callId), {
-            answerSdp: answer.sdp,
-            answerType: 'answer',
+            answer: { type: answerDesc.type, sdp: answerDesc.sdp || '' },
             updatedAt: serverTimestamp(),
           });
         } catch (err) {
-          console.warn('Error handling ICE restart re-offer on callee:', err);
+          console.error('Error handling ICE restart re-offer on callee:', err);
         }
       }
       return;
     }
 
-    // Do not interrupt an already connected call
     if (this.firestorePc && this.isMediaActuallyConnected) {
       return;
     }
@@ -1539,7 +1523,7 @@ export class P2PManager {
       callerRank,
       callerAvatar,
       callType: isVideo ? 'video' : 'voice',
-      offerSdp: data.offerSdp,
+      offer: offerObj,
     };
     this.activeFirestoreCallId = callId;
     this.activeFirestoreCallType = isVideo ? 'video' : 'voice';
@@ -1562,18 +1546,8 @@ export class P2PManager {
       isOnline: true,
     });
 
-    // Subscribe directly to this call document so caller HANGUP/cancel is detected immediately
     this.subscribeToFirestoreCallDoc(callId, callerNrp, 'callee');
 
-    // Mark RINGING in Firestore if still OFFER
-    if (data.status === 'OFFER') {
-      updateDoc(doc(db, 'waau_calls', callId), {
-        status: 'RINGING',
-        updatedAt: serverTimestamp(),
-      }).catch(() => {});
-    }
-
-    // If user already tapped Answer via FCM wake screen before Firestore doc synced
     if (this.pendingAnswerStream) {
       const queued = this.pendingAnswerStream;
       this.pendingAnswerStream = null;
@@ -1619,7 +1593,7 @@ export class P2PManager {
         const data = snap.data();
         if (!data) return;
 
-        if (data.status === 'HANGUP') {
+        if (data.status === 'hangup') {
           this.endedFirestoreCallIds.add(callId);
           if (this.activeFirestoreCallId === callId && !this.isEndingCall) {
             this.handleRemoteCallTerminated(peerNrp);
@@ -1629,20 +1603,27 @@ export class P2PManager {
         }
 
         if (role === 'caller') {
-          if (data.status === 'RINGING') {
+          if (data.status === 'ringing') {
             this.hasPeerSignaledCall = true;
             this.clearCallRetryTimers();
             this.onCallSignalCallback?.(peerNrp, 'RINGING');
           }
 
-          if (data.answerSdp && data.answerSdp !== this.lastAppliedRemoteSdp) {
+          if (
+            data.status === 'answered' &&
+            data.answer &&
+            typeof data.answer.sdp === 'string' &&
+            data.answer.sdp !== this.lastAppliedRemoteSdp
+          ) {
             const pc = this.firestorePc;
             if (pc && pc.signalingState !== 'closed') {
               try {
-                this.lastAppliedRemoteSdp = data.answerSdp;
-                await pc.setRemoteDescription(
-                  new RTCSessionDescription({ type: 'answer', sdp: data.answerSdp })
-                );
+                const answerObj = {
+                  type: (data.answer.type || 'answer') as RTCSdpType,
+                  sdp: data.answer.sdp,
+                };
+                this.lastAppliedRemoteSdp = answerObj.sdp;
+                await pc.setRemoteDescription(new RTCSessionDescription(answerObj));
                 await this.flushPendingRemoteIceCandidates(pc);
 
                 this.hasPeerSignaledCall = true;
@@ -1654,32 +1635,34 @@ export class P2PManager {
                 this.onCallSignalCallback?.(peerNrp, 'ANSWERED');
                 this.evaluateFirestorePcState(pc, peerNrp);
               } catch (err) {
-                console.warn('Error setting remote answer SDP:', err);
+                console.error('Error setting remote answer SDP:', err);
               }
             }
           }
         } else if (role === 'callee') {
           if (
-            data.offerSdp &&
-            data.offerSdp !== this.lastAppliedRemoteSdp &&
+            data.offer &&
+            typeof data.offer.sdp === 'string' &&
+            data.offer.sdp !== this.lastAppliedRemoteSdp &&
             this.firestorePc &&
             this.firestorePc.signalingState !== 'closed'
           ) {
             try {
-              this.lastAppliedRemoteSdp = data.offerSdp;
-              await this.firestorePc.setRemoteDescription(
-                new RTCSessionDescription({ type: 'offer', sdp: data.offerSdp })
-              );
+              const offerObj = {
+                type: (data.offer.type || 'offer') as RTCSdpType,
+                sdp: data.offer.sdp,
+              };
+              this.lastAppliedRemoteSdp = offerObj.sdp;
+              await this.firestorePc.setRemoteDescription(new RTCSessionDescription(offerObj));
               await this.flushPendingRemoteIceCandidates(this.firestorePc);
-              const answer = await this.firestorePc.createAnswer();
-              await this.firestorePc.setLocalDescription(answer);
+              const answerDesc = await this.firestorePc.createAnswer();
+              await this.firestorePc.setLocalDescription(answerDesc);
               await updateDoc(callDocRef, {
-                answerSdp: answer.sdp,
-                answerType: 'answer',
+                answer: { type: answerDesc.type, sdp: answerDesc.sdp || '' },
                 updatedAt: serverTimestamp(),
               });
             } catch (err) {
-              console.warn('Error applying re-offer SDP on callee:', err);
+              console.error('Error applying re-offer SDP on callee:', err);
             }
           }
         }
@@ -1688,21 +1671,22 @@ export class P2PManager {
         try {
           handleFirestoreError(error, OperationType.GET, `waau_calls/${callId}`);
         } catch (e) {
-          console.warn('Firestore call doc listener error:', e);
+          console.error('Firestore call doc listener error:', e);
         }
       }
     );
   }
 
-  private subscribeToFirestoreCandidates(callId: string) {
+  private subscribeToFirestoreCandidates(callId: string, role: 'caller' | 'callee') {
     if (this.firestoreCandidatesUnsub) {
       this.firestoreCandidatesUnsub();
       this.firestoreCandidatesUnsub = null;
     }
 
+    // Caller listens to calleeCandidates; Callee listens to callerCandidates
+    const remoteSubcollection = role === 'caller' ? 'calleeCandidates' : 'callerCandidates';
     const q = query(
-      collection(db, 'waau_calls', callId, 'candidates'),
-      where('toNrp', '==', this.myNrp),
+      collection(db, 'waau_calls', callId, remoteSubcollection),
       limit(100)
     );
 
@@ -1727,7 +1711,7 @@ export class P2PManager {
           const pc = this.firestorePc;
           if (pc && pc.remoteDescription && pc.signalingState !== 'closed') {
             pc.addIceCandidate(new RTCIceCandidate(candidateInit)).catch((err) => {
-              console.warn('addIceCandidate error:', err);
+              console.error('addIceCandidate error:', err);
             });
           } else {
             this.pendingRemoteIceCandidates.push(candidateInit);
@@ -1736,8 +1720,14 @@ export class P2PManager {
       },
       (error) => {
         try {
-          handleFirestoreError(error, OperationType.LIST, `waau_calls/${callId}/candidates`);
-        } catch (e) {}
+          handleFirestoreError(
+            error,
+            OperationType.LIST,
+            `waau_calls/${callId}/${remoteSubcollection}`
+          );
+        } catch (e) {
+          console.error('Firestore ICE candidates listener error:', e);
+        }
       }
     );
   }
@@ -1750,42 +1740,46 @@ export class P2PManager {
       try {
         await pc.addIceCandidate(new RTCIceCandidate(cand));
       } catch (err) {
-        console.warn('Queued addIceCandidate error:', err);
+        console.error('Queued addIceCandidate error:', err);
       }
     }
   }
 
   private async writeFirestoreIceCandidate(
     callId: string,
-    toNrp: string,
-    candidate: RTCIceCandidateInit
+    role: 'caller' | 'callee',
+    candidate: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }
   ) {
     if (!candidate.candidate || this.endedFirestoreCallIds.has(callId)) return;
-    const candId = `ice_${this.myNrp}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`.slice(0, 120);
-    const payload: Record<string, any> = {
-      fromNrp: this.myNrp,
-      toNrp,
-      candidate: candidate.candidate.slice(0, 4096),
+    const localSubcollection = role === 'caller' ? 'callerCandidates' : 'calleeCandidates';
+    const plainCandidate = {
+      candidate: String(candidate.candidate).slice(0, 4096),
       sdpMid: candidate.sdpMid ? String(candidate.sdpMid).slice(0, 64) : null,
       sdpMLineIndex:
         typeof candidate.sdpMLineIndex === 'number' ? candidate.sdpMLineIndex : null,
       createdAt: serverTimestamp(),
     };
     try {
-      await setDoc(doc(db, 'waau_calls', callId, 'candidates', candId), payload);
+      await addDoc(collection(db, 'waau_calls', callId, localSubcollection), plainCandidate);
     } catch (error) {
-      // Call doc may have ended/deleted concurrently; ignore silently if ending
       if (!this.isEndingCall) {
-        console.warn('Failed writing ICE candidate:', error);
+        console.error(`Failed writing ICE candidate to ${localSubcollection}:`, error);
       }
     }
   }
 
-  private async flushBufferedLocalIceCandidates(callId: string, toNrp: string) {
+  private async flushBufferedLocalIceCandidates(
+    callId: string,
+    role: 'caller' | 'callee'
+  ) {
     const list = [...this.bufferedLocalIceCandidates];
     this.bufferedLocalIceCandidates = [];
     for (const cand of list) {
-      await this.writeFirestoreIceCandidate(callId, toNrp, cand);
+      await this.writeFirestoreIceCandidate(callId, role, {
+        candidate: cand.candidate || '',
+        sdpMid: cand.sdpMid ?? null,
+        sdpMLineIndex: typeof cand.sdpMLineIndex === 'number' ? cand.sdpMLineIndex : null,
+      });
     }
   }
 
@@ -1793,7 +1787,8 @@ export class P2PManager {
     callId: string,
     peerNrp: string,
     localStream: MediaStream,
-    callType: 'voice' | 'video'
+    callType: 'voice' | 'video',
+    role: 'caller' | 'callee'
   ): RTCPeerConnection {
     if (this.firestorePc) {
       try {
@@ -1820,7 +1815,7 @@ export class P2PManager {
       pc.addTrack(track, localStream);
     });
 
-    // Listen for remote tracks -> bind directly to <audio id="waau-remote-audio"> + React CallScreen
+    // When remote track arrives -> play directly via <audio id="waau-remote-audio" autoplay playsinline> (volume 1.0) & notify connected
     pc.ontrack = (event) => {
       if (this.firestorePc !== pc) return;
       if (!this.remoteStream) {
@@ -1858,16 +1853,32 @@ export class P2PManager {
 
       this.attachStreamToRemoteAudioElement(this.remoteStream, callType);
       this.onRemoteStreamCallback?.(this.remoteStream);
-      this.evaluateFirestorePcState(pc, peerNrp);
+
+      if (!this.isMediaActuallyConnected && this.remoteStream.getAudioTracks().length > 0) {
+        this.isCallConnected = true;
+        this.isMediaActuallyConnected = true;
+        soundManager.stopAllRingtones();
+        this.onCallMediaConnectedCallback?.(peerNrp);
+      } else {
+        this.evaluateFirestorePcState(pc, peerNrp);
+      }
     };
 
     pc.onicecandidate = (event) => {
       if (this.firestorePc !== pc || !event.candidate) return;
-      const candInit = event.candidate.toJSON();
+      // Convert RTCIceCandidate to pure plain JSON object before Firestore write
+      const plainCandidate = {
+        candidate: event.candidate.candidate,
+        sdpMid: event.candidate.sdpMid ?? null,
+        sdpMLineIndex:
+          typeof event.candidate.sdpMLineIndex === 'number'
+            ? event.candidate.sdpMLineIndex
+            : null,
+      };
       if (this.callDocCreated) {
-        void this.writeFirestoreIceCandidate(callId, peerNrp, candInit);
+        void this.writeFirestoreIceCandidate(callId, role, plainCandidate);
       } else {
-        this.bufferedLocalIceCandidates.push(candInit);
+        this.bufferedLocalIceCandidates.push(plainCandidate);
       }
     };
 
@@ -1951,21 +1962,42 @@ export class P2PManager {
         (pc as any).restartIce();
       }
       if (this.firestoreCallRole === 'caller') {
-        const offer = await pc.createOffer({ iceRestart: true });
-        await pc.setLocalDescription(offer);
+        const offerDesc = await pc.createOffer({ iceRestart: true });
+        await pc.setLocalDescription(offerDesc);
         await updateDoc(doc(db, 'waau_calls', this.activeFirestoreCallId), {
-          offerSdp: offer.sdp,
-          offerType: 'offer',
+          offer: { type: offerDesc.type, sdp: offerDesc.sdp || '' },
           updatedAt: serverTimestamp(),
         });
       }
     } catch (err) {
-      console.warn('Firestore WebRTC ICE restart error:', err);
+      console.error('Firestore WebRTC ICE restart error:', err);
     }
   }
 
   private async answerFirestoreCall(callId: string, stream: MediaStream) {
-    const incoming = this.incomingFirestoreCall;
+    let incoming = this.incomingFirestoreCall;
+    if (!incoming || incoming.callId !== callId) {
+      // Fallback: fetch latest call document from Firestore if needed
+      try {
+        const snap = await getDoc(doc(db, 'waau_calls', callId));
+        if (snap.exists()) {
+          const d = snap.data();
+          if (d?.offer?.sdp) {
+            incoming = {
+              callId,
+              callerNrp: normalizeNrp(d.callerNrp || ''),
+              callerName: d.callerName || 'Prajurit',
+              callerRank: d.callerRank || 'Prajurit AU',
+              callerAvatar: d.callerAvatar || '',
+              callType: d.callType === 'video' ? 'video' : 'voice',
+              offer: { type: (d.offer.type || 'offer') as RTCSdpType, sdp: d.offer.sdp },
+            };
+          }
+        }
+      } catch (err) {
+        console.error('Failed reading call offer from Firestore:', err);
+      }
+    }
     if (!incoming || incoming.callId !== callId) return;
     if (this.isEndingCall) return;
 
@@ -1981,27 +2013,31 @@ export class P2PManager {
       callId,
       incoming.callerNrp,
       stream,
-      incoming.callType
+      incoming.callType,
+      'callee'
     );
 
     this.subscribeToFirestoreCallDoc(callId, incoming.callerNrp, 'callee');
-    this.subscribeToFirestoreCandidates(callId);
+    this.subscribeToFirestoreCandidates(callId, 'callee');
 
     try {
-      this.lastAppliedRemoteSdp = incoming.offerSdp;
-      await pc.setRemoteDescription(
-        new RTCSessionDescription({ type: 'offer', sdp: incoming.offerSdp })
-      );
+      this.lastAppliedRemoteSdp = incoming.offer.sdp;
+      await pc.setRemoteDescription(new RTCSessionDescription(incoming.offer));
       await this.flushPendingRemoteIceCandidates(pc);
 
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
+      const answerDesc = await pc.createAnswer();
+      await pc.setLocalDescription(answerDesc);
+
+      // Pure JSON plain object { type, sdp }
+      const answer = {
+        type: answerDesc.type,
+        sdp: answerDesc.sdp || '',
+      };
 
       const callDocRef = doc(db, 'waau_calls', callId);
       await updateDoc(callDocRef, {
-        status: 'ANSWERED',
-        answerSdp: answer.sdp,
-        answerType: 'answer',
+        answer,
+        status: 'answered',
         updatedAt: serverTimestamp(),
       });
 
@@ -2018,14 +2054,16 @@ export class P2PManager {
 
   private async deleteFirestoreCall(callId: string): Promise<void> {
     if (!callId) return;
-    try {
-      const candSnap = await getDocs(
-        query(collection(db, 'waau_calls', callId, 'candidates'), limit(100))
-      );
-      await Promise.all(
-        candSnap.docs.map((d) => deleteDoc(d.ref).catch(() => {}))
-      );
-    } catch (e) {}
+    for (const subcol of ['callerCandidates', 'calleeCandidates']) {
+      try {
+        const candSnap = await getDocs(
+          query(collection(db, 'waau_calls', callId, subcol), limit(100))
+        );
+        await Promise.all(
+          candSnap.docs.map((d) => deleteDoc(d.ref).catch(() => {}))
+        );
+      } catch (e) {}
+    }
 
     try {
       await deleteDoc(doc(db, 'waau_calls', callId));
@@ -3231,15 +3269,10 @@ export class P2PManager {
       (!this.activeCallPeerNrp || this.activeCallPeerNrp === cleanNrp)
     ) {
       const callId = this.activeFirestoreCallId;
-      if (action === 'RINGING') {
-        updateDoc(doc(db, 'waau_calls', callId), {
-          status: 'RINGING',
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
-      } else if (action === 'HANGUP') {
+      if (action === 'HANGUP') {
         this.endedFirestoreCallIds.add(callId);
         updateDoc(doc(db, 'waau_calls', callId), {
-          status: 'HANGUP',
+          status: 'hangup',
           updatedAt: serverTimestamp(),
         })
           .catch(() => {})
@@ -3248,7 +3281,7 @@ export class P2PManager {
           });
       }
     } else if (action === 'HANGUP' && this.myNrp) {
-      // Also clean up any pending OFFER/RINGING call doc from/to this peer
+      // Also clean up any pending ringing call doc from this caller
       try {
         const q = query(
           collection(db, 'waau_calls'),
@@ -3260,7 +3293,7 @@ export class P2PManager {
           const data = d.data();
           if (normalizeNrp(data?.callerNrp || '') === cleanNrp) {
             this.endedFirestoreCallIds.add(d.id);
-            await updateDoc(d.ref, { status: 'HANGUP', updatedAt: serverTimestamp() }).catch(
+            await updateDoc(d.ref, { status: 'hangup', updatedAt: serverTimestamp() }).catch(
               () => {}
             );
             setTimeout(() => void this.deleteFirestoreCall(d.id), 800);
@@ -3695,6 +3728,7 @@ export class P2PManager {
     type: 'voice' | 'video'
   ) {
     if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp) || !/^[0-9]{6}$/.test(cleanNrp)) {
+      console.error('NRP pemanggil atau tujuan tidak valid (harus 6 digit).');
       return;
     }
 
@@ -3705,15 +3739,21 @@ export class P2PManager {
     this.callDocCreated = false;
     this.bufferedLocalIceCandidates = [];
 
-    const pc = this.createFirestorePeerConnection(callId, cleanNrp, stream, type);
+    const pc = this.createFirestorePeerConnection(callId, cleanNrp, stream, type, 'caller');
 
     try {
-      const offer = await pc.createOffer({
+      const offerDesc = await pc.createOffer({
         offerToReceiveAudio: true,
         offerToReceiveVideo: type === 'video',
       });
       if (this.firestorePc !== pc || this.isEndingCall) return;
-      await pc.setLocalDescription(offer);
+      await pc.setLocalDescription(offerDesc);
+
+      // Pure JSON plain object { type, sdp }
+      const offer = {
+        type: offerDesc.type,
+        sdp: offerDesc.sdp || '',
+      };
 
       const callPayload: Record<string, any> = {
         callId,
@@ -3722,9 +3762,8 @@ export class P2PManager {
         callerName: (this.myProfile?.name || `Prajurit (${this.myNrp})`).slice(0, 100),
         callerRank: (this.myProfile?.rank || 'Prajurit AU').slice(0, 60),
         callType: type,
-        status: 'OFFER',
-        offerSdp: (offer.sdp || '').slice(0, 30000),
-        offerType: 'offer',
+        status: 'ringing',
+        offer,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
@@ -3736,8 +3775,8 @@ export class P2PManager {
       this.callDocCreated = true;
 
       this.subscribeToFirestoreCallDoc(callId, cleanNrp, 'caller');
-      this.subscribeToFirestoreCandidates(callId);
-      await this.flushBufferedLocalIceCandidates(callId, cleanNrp);
+      this.subscribeToFirestoreCandidates(callId, 'caller');
+      await this.flushBufferedLocalIceCandidates(callId, 'caller');
     } catch (error) {
       try {
         handleFirestoreError(error, OperationType.CREATE, `waau_calls/${callId}`);
