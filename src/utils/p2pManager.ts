@@ -101,7 +101,6 @@ void testConnection();
 
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:free.expressturn.com:3478' },
   {
     urls: 'turn:free.expressturn.com:3478',
@@ -110,6 +109,16 @@ export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   },
   {
     urls: 'turn:free.expressturn.com:3478?transport=tcp',
+    username: '000000002112639321',
+    credential: 'jz4e3VoO6O/htql5ufg7yHTaU/g=',
+  },
+  {
+    urls: 'turn:relay1.expressturn.com:3478',
+    username: '000000002112639321',
+    credential: 'jz4e3VoO6O/htql5ufg7yHTaU/g=',
+  },
+  {
+    urls: 'turn:relay1.expressturn.com:3478?transport=tcp',
     username: '000000002112639321',
     credential: 'jz4e3VoO6O/htql5ufg7yHTaU/g=',
   },
@@ -219,6 +228,7 @@ export class P2PManager {
   private remoteIceReceivedCount: number = 0;
   private hasLocalRelayCandidate: boolean = false;
   private hasRemoteRelayCandidate: boolean = false;
+  private lastIceError: string = '';
 
   // Background KeepAlive (AudioContext micro-oscillator + Web Lock)
   private bgAudioCtx: AudioContext | null = null;
@@ -1996,6 +2006,7 @@ export class P2PManager {
     this.remoteIceReceivedCount = 0;
     this.hasLocalRelayCandidate = false;
     this.hasRemoteRelayCandidate = false;
+    this.lastIceError = '';
 
     // Ensure local audio/video tracks are added to RTCPeerConnection before createOffer/createAnswer
     localStream.getTracks().forEach((track) => {
@@ -2064,6 +2075,15 @@ export class P2PManager {
         void this.writeFirestoreIceCandidate(callId, role, plainCandidate);
       } else {
         this.bufferedLocalIceCandidates.push(plainCandidate);
+      }
+    };
+
+    pc.onicecandidateerror = (e: any) => {
+      if (this.firestorePc !== pc) return;
+      const errStr = `${e?.errorCode ?? ''} (${e?.url ?? ''}): ${e?.errorText ?? ''}`.trim();
+      if (errStr) {
+        this.lastIceError = errStr;
+        console.warn('WebRTC ICE candidate error:', errStr);
       }
     };
 
@@ -2220,6 +2240,7 @@ export class P2PManager {
         `Koneksi media WebRTC tertahan > 15 detik.`,
         `Relay aktif: ${relayActive ? 'Ya' : 'Tidak'}`,
         `Kandidat Terkirim: ${this.localIceSentCount} | Diterima: ${this.remoteIceReceivedCount}`,
+        `lastIceError: ${this.lastIceError || 'Tidak ada'}`,
         `Peran: ${this.firestoreCallRole === 'caller' ? 'Penelepon' : 'Penerima'}`,
         `iceConnectionState: ${pc.iceConnectionState}`,
         `connectionState: ${pc.connectionState}`,
@@ -4347,6 +4368,7 @@ export class P2PManager {
     this.remoteIceReceivedCount = 0;
     this.hasLocalRelayCandidate = false;
     this.hasRemoteRelayCandidate = false;
+    this.lastIceError = '';
     this.bufferedLocalIceCandidates = [];
     this.pendingRemoteIceCandidates = [];
     this.processedCandidateIds.clear();

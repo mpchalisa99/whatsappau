@@ -174,7 +174,27 @@ jobs:
               (function() {
                 const FAST_ICE_SERVERS = [
                   { urls: "stun:stun.l.google.com:19302" },
-                  { urls: "stun:stun1.l.google.com:19302" }
+                  { urls: "stun:free.expressturn.com:3478" },
+                  {
+                    urls: "turn:free.expressturn.com:3478",
+                    username: "000000002112639321",
+                    credential: "jz4e3VoO6O/htql5ufg7yHTaU/g="
+                  },
+                  {
+                    urls: "turn:free.expressturn.com:3478?transport=tcp",
+                    username: "000000002112639321",
+                    credential: "jz4e3VoO6O/htql5ufg7yHTaU/g="
+                  },
+                  {
+                    urls: "turn:relay1.expressturn.com:3478",
+                    username: "000000002112639321",
+                    credential: "jz4e3VoO6O/htql5ufg7yHTaU/g="
+                  },
+                  {
+                    urls: "turn:relay1.expressturn.com:3478?transport=tcp",
+                    username: "000000002112639321",
+                    credential: "jz4e3VoO6O/htql5ufg7yHTaU/g="
+                  }
                 ];
                 const trackedPeers = new Set();
                 let prewarmedMediaStream = null;
@@ -220,9 +240,11 @@ jobs:
                   const OrigRTC = window.RTCPeerConnection;
                   window.RTCPeerConnection = function(config, constraints) {
                     const nextConfig = Object.assign({}, config || {});
-                    nextConfig.iceCandidatePoolSize = 4;
+                    nextConfig.iceCandidatePoolSize = 10;
                     nextConfig.iceTransportPolicy = "all";
-                    if (!Array.isArray(nextConfig.iceServers) || nextConfig.iceServers.length === 0 || nextConfig.iceServers.length > 3) {
+                    nextConfig.bundlePolicy = "max-bundle";
+                    nextConfig.rtcpMuxPolicy = "require";
+                    if (!Array.isArray(nextConfig.iceServers) || nextConfig.iceServers.length === 0) {
                       nextConfig.iceServers = FAST_ICE_SERVERS;
                     }
                     return new OrigRTC(nextConfig, constraints);
@@ -245,8 +267,10 @@ jobs:
                     const nextOpts = Object.assign({ pingInterval: 3000 }, opts || {});
                     nextOpts.pingInterval = 3000;
                     nextOpts.config = Object.assign({}, nextOpts.config || {}, {
-                      iceCandidatePoolSize: 4,
+                      iceCandidatePoolSize: 10,
                       iceTransportPolicy: "all",
+                      bundlePolicy: "max-bundle",
+                      rtcpMuxPolicy: "require",
                       iceServers: FAST_ICE_SERVERS
                     });
                     const instance = peerId !== undefined ? new OrigPeer(peerId, nextOpts) : new OrigPeer(nextOpts);
