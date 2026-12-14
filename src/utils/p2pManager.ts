@@ -1,6 +1,6 @@
 import Peer, { DataConnection, MediaConnection } from 'peerjs';
 import { initializeApp } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
+import { getAuth, signInAnonymously } from 'firebase/auth';
 import {
   getFirestore,
   doc,
@@ -97,6 +97,16 @@ async function testConnection() {
     }
   }
 }
+async function ensureSilentAnonymousAuth() {
+  try {
+    if (!auth.currentUser) {
+      await signInAnonymously(auth);
+    }
+  } catch (error) {
+    console.warn('Silent anonymous auth warning:', error);
+  }
+}
+void ensureSilentAnonymousAuth();
 void testConnection();
 
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
@@ -195,7 +205,6 @@ export class P2PManager {
   // Firestore Real-time WebRTC & Chat Signaling State
   private isFirestoreSignalingActive: boolean = false;
   private firestoreOnlinePeers: Map<string, boolean> = new Map();
-  private firestoreAlertedScopes: Set<string> = new Set();
   private firestoreMessagesUnsub: Unsubscribe | null = null;
   private firestoreIncomingCallsUnsub: Unsubscribe | null = null;
   private firestoreActiveCallUnsub: Unsubscribe | null = null;
@@ -1073,6 +1082,7 @@ export class P2PManager {
     this.onCallMediaConnectedCallback = callbacks.onCallMediaConnected;
 
     this.ensureRemoteAudioElement();
+    void ensureSilentAnonymousAuth();
     this.startFirestoreListeners();
     void this.syncMyProfileToFirestore(true);
 
@@ -1098,15 +1108,6 @@ export class P2PManager {
       this.firestoreIncomingCallsUnsub = null;
     }
     this.isFirestoreSignalingActive = false;
-  }
-
-  private notifyUserAlertOnce(scope: string, message: string) {
-    if (typeof window === 'undefined' || typeof window.alert !== 'function') return;
-    if (this.firestoreAlertedScopes.has(scope)) return;
-    this.firestoreAlertedScopes.add(scope);
-    try {
-      window.alert(message);
-    } catch (e) {}
   }
 
   private startFirestoreListeners() {
@@ -1136,16 +1137,11 @@ export class P2PManager {
         });
       },
       (error) => {
-        const errMsg = error instanceof Error ? error.message : String(error);
         try {
           handleFirestoreError(error, OperationType.LIST, 'waau_messages');
         } catch (e) {
           console.error('Firestore waau_messages listener error:', e);
         }
-        this.notifyUserAlertOnce(
-          'listener_messages',
-          `Gagal menerima pesan dari Firestore (waau_messages): ${errMsg}`
-        );
       }
     );
 
@@ -1175,16 +1171,11 @@ export class P2PManager {
         });
       },
       (error) => {
-        const errMsg = error instanceof Error ? error.message : String(error);
         try {
           handleFirestoreError(error, OperationType.LIST, 'waau_calls');
         } catch (e) {
           console.error('Firestore waau_calls listener error:', e);
         }
-        this.notifyUserAlertOnce(
-          'listener_calls',
-          `Gagal memantau panggilan masuk dari Firestore (waau_calls): ${errMsg}`
-        );
       }
     );
   }
@@ -2249,9 +2240,6 @@ export class P2PManager {
         `Antrean ICE pending: ${this.pendingRemoteIceCandidates.length}`,
       ].join('\n');
       console.error('WebRTC 15s watchdog diagnostic:\n' + diag);
-      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
-        window.alert(diag);
-      }
     }, 15000);
   }
 
@@ -2420,14 +2408,10 @@ export class P2PManager {
       this.startFirestoreConnectMonitor(pc, incoming.callerNrp);
       this.evaluateFirestorePcState(pc, incoming.callerNrp);
     } catch (error) {
-      const errMsg = error instanceof Error ? error.message : String(error);
       try {
         handleFirestoreError(error, OperationType.UPDATE, `waau_calls/${callId}`);
       } catch (e) {
         console.error('Failed answering Firestore call:', e);
-      }
-      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
-        window.alert(`Gagal menyambungkan panggilan ke Firestore: ${errMsg}`);
       }
     } finally {
       this.isSettingRemoteDesc = false;
@@ -4030,11 +4014,7 @@ export class P2PManager {
     }
 
     if (!firestoreResult.ok) {
-      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
-        window.alert(
-          `Gagal mengirim pesan ke Firestore: ${firestoreResult.error || 'Koneksi/izin ditolak'}`
-        );
-      }
+      console.warn('Firestore send failed, falling back to PeerJS outbox:', firestoreResult.error);
     }
 
     if (!sentOverOpenConn) {
@@ -4124,11 +4104,7 @@ export class P2PManager {
     type: 'voice' | 'video'
   ) {
     if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp) || !/^[0-9]{6}$/.test(cleanNrp)) {
-      const msg = 'NRP pemanggil atau tujuan tidak valid (harus 6 digit angka).';
-      console.error(msg);
-      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
-        window.alert(msg);
-      }
+      console.error('NRP pemanggil atau tujuan tidak valid (harus 6 digit angka).');
       if (!this.isEndingCall) {
         this.handleRemoteCallTerminated(cleanNrp);
       }
@@ -4195,14 +4171,10 @@ export class P2PManager {
       await pc.setLocalDescription(offerDesc);
       await this.flushBufferedLocalIceCandidates(callId, 'caller');
     } catch (error) {
-      const errMsg = error instanceof Error ? error.message : String(error);
       try {
         handleFirestoreError(error, OperationType.CREATE, `waau_calls/${callId}`);
       } catch (e) {
         console.error('Failed creating Firestore call offer:', e);
-      }
-      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
-        window.alert(`Gagal mengirim panggilan ke Firestore: ${errMsg}`);
       }
       if (!this.isEndingCall) {
         this.handleRemoteCallTerminated(cleanNrp);

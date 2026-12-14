@@ -829,9 +829,6 @@ export default function App() {
       await dispatchMessageToChat(activeChatId, text, type, extra);
     } catch (e: any) {
       console.error('Failed to send real P2P message:', e);
-      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
-        window.alert(`Gagal mengirim pesan: ${e?.message || String(e)}`);
-      }
     }
   };
 
@@ -945,11 +942,6 @@ export default function App() {
       });
     } catch (e: any) {
       console.error('Failed to access media devices for call:', e);
-      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
-        window.alert(
-          `Gagal memulai panggilan (${type === 'video' ? 'akses mikrofon & kamera' : 'akses mikrofon'} ditolak/tidak tersedia): ${e?.message || String(e)}`
-        );
-      }
     }
   };
 
@@ -1016,11 +1008,6 @@ export default function App() {
       setIncomingCall(null);
     } catch (err: any) {
       console.error('Failed to get media for answering call:', err);
-      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
-        window.alert(
-          `Gagal menjawab panggilan (akses mikrofon/kamera ditolak): ${err?.message || String(err)}`
-        );
-      }
       handleRejectIncomingCall(targetNrp);
     }
   };
