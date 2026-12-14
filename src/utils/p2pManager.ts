@@ -102,26 +102,16 @@ void testConnection();
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:free.expressturn.com:3478' },
   {
-    urls: 'turn:openrelay.metered.ca:80',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
+    urls: 'turn:free.expressturn.com:3478',
+    username: '000000002112639321',
+    credential: 'jz4e3VoO6O/htql5ufg7yHTaU/g=',
   },
   {
-    urls: 'turn:openrelay.metered.ca:443',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
-  {
-    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
-  {
-    urls: 'turns:openrelay.metered.ca:443?transport=tcp',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
+    urls: 'turn:free.expressturn.com:3478?transport=tcp',
+    username: '000000002112639321',
+    credential: 'jz4e3VoO6O/htql5ufg7yHTaU/g=',
   },
 ];
 
@@ -227,6 +217,8 @@ export class P2PManager {
   private localIceSentCount: number = 0;
   private localIceArrayCount: number = 0;
   private remoteIceReceivedCount: number = 0;
+  private hasLocalRelayCandidate: boolean = false;
+  private hasRemoteRelayCandidate: boolean = false;
 
   // Background KeepAlive (AudioContext micro-oscillator + Web Lock)
   private bgAudioCtx: AudioContext | null = null;
@@ -450,21 +442,48 @@ export class P2PManager {
 
   private attachStreamToRemoteAudioElement(stream: MediaStream | null, _callType: 'voice' | 'video') {
     const audioEl = this.ensureRemoteAudioElement();
-    if (!audioEl) return;
-    if (!stream) {
-      try {
-        audioEl.pause();
-      } catch (e) {}
-      audioEl.srcObject = null;
-      return;
+    if (audioEl) {
+      if (!stream) {
+        try {
+          audioEl.pause();
+        } catch (e) {}
+        audioEl.srcObject = null;
+      } else {
+        if (audioEl.srcObject !== stream) {
+          audioEl.srcObject = stream;
+        }
+        audioEl.volume = 1.0;
+        audioEl.muted = false;
+        (audioEl as any).playsInline = true;
+        audioEl.setAttribute('autoplay', '');
+        audioEl.setAttribute('playsinline', '');
+        audioEl.play().catch(console.error);
+      }
     }
-    if (audioEl.srcObject !== stream) {
-      audioEl.srcObject = stream;
+
+    if (typeof document !== 'undefined') {
+      const videoElements = document.querySelectorAll('video[data-waau-call-media="true"]');
+      videoElements.forEach((el) => {
+        const videoEl = el as HTMLVideoElement;
+        if (!stream) {
+          try {
+            videoEl.pause();
+          } catch (e) {}
+          videoEl.srcObject = null;
+          return;
+        }
+        if (videoEl.srcObject !== stream) {
+          videoEl.srcObject = stream;
+        }
+        videoEl.poster =
+          'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+        videoEl.controls = false;
+        videoEl.muted = false;
+        videoEl.volume = 1.0;
+        videoEl.playsInline = true;
+        videoEl.play().catch(console.error);
+      });
     }
-    audioEl.volume = 1.0;
-    audioEl.muted = false;
-    (audioEl as any).playsInline = true;
-    audioEl.play().catch(console.error);
   }
 
   public resumeRemoteAudioPlayback() {
@@ -1803,6 +1822,9 @@ export class P2PManager {
     this.processedCandidateKeys.add(contentKey);
 
     this.remoteIceReceivedCount += 1;
+    if (rawCand.candidate.includes(' typ relay ')) {
+      this.hasRemoteRelayCandidate = true;
+    }
     const candidateInit: RTCIceCandidateInit = {
       candidate: rawCand.candidate,
       sdpMid,
@@ -1952,8 +1974,10 @@ export class P2PManager {
 
     const pc = new RTCPeerConnection({
       iceServers: DEFAULT_ICE_SERVERS,
-      iceCandidatePoolSize: 10,
       iceTransportPolicy: 'all',
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+      iceCandidatePoolSize: 10,
     });
 
     this.firestorePc = pc;
@@ -1970,6 +1994,8 @@ export class P2PManager {
     this.localIceSentCount = 0;
     this.localIceArrayCount = 0;
     this.remoteIceReceivedCount = 0;
+    this.hasLocalRelayCandidate = false;
+    this.hasRemoteRelayCandidate = false;
 
     // Ensure local audio/video tracks are added to RTCPeerConnection before createOffer/createAnswer
     localStream.getTracks().forEach((track) => {
@@ -2018,6 +2044,12 @@ export class P2PManager {
 
     pc.onicecandidate = (event) => {
       if (this.firestorePc !== pc || !event.candidate || !event.candidate.candidate) return;
+      if (
+        event.candidate.type === 'relay' ||
+        event.candidate.candidate.includes(' typ relay ')
+      ) {
+        this.hasLocalRelayCandidate = true;
+      }
       // Convert RTCIceCandidate to pure plain JSON object before Firestore write
       const plainCandidate = {
         candidate: event.candidate.candidate,
@@ -2156,7 +2188,7 @@ export class P2PManager {
     }, 5000);
 
     // 15-second diagnostic alert if still stuck connecting after answering
-    this.firestoreConnectWatchdogTimer = setTimeout(() => {
+    this.firestoreConnectWatchdogTimer = setTimeout(async () => {
       this.firestoreConnectWatchdogTimer = null;
       if (
         this.firestorePc !== pc ||
@@ -2167,9 +2199,26 @@ export class P2PManager {
         return;
       }
       this.hasAlertedCallTimeout = true;
+      let statsHasRelay = false;
+      if (typeof pc.getStats === 'function') {
+        try {
+          const stats = await pc.getStats();
+          stats.forEach((report: any) => {
+            if (
+              (report.type === 'local-candidate' || report.type === 'remote-candidate') &&
+              report.candidateType === 'relay'
+            ) {
+              statsHasRelay = true;
+            }
+          });
+        } catch (e) {}
+      }
+      const relayActive =
+        this.hasLocalRelayCandidate || this.hasRemoteRelayCandidate || statsHasRelay;
       const hasRemoteDesc = Boolean(pc.currentRemoteDescription || pc.remoteDescription);
       const diag = [
         `Koneksi media WebRTC tertahan > 15 detik.`,
+        `Relay aktif: ${relayActive ? 'Ya' : 'Tidak'}`,
         `Kandidat Terkirim: ${this.localIceSentCount} | Diterima: ${this.remoteIceReceivedCount}`,
         `Peran: ${this.firestoreCallRole === 'caller' ? 'Penelepon' : 'Penerima'}`,
         `iceConnectionState: ${pc.iceConnectionState}`,
@@ -2481,9 +2530,11 @@ export class P2PManager {
     const peer = new Peer(peerId, {
       pingInterval: 5000,
       config: {
-        iceCandidatePoolSize: 10,
-        iceTransportPolicy: 'all',
         iceServers: DEFAULT_ICE_SERVERS,
+        iceTransportPolicy: 'all',
+        bundlePolicy: 'max-bundle',
+        rtcpMuxPolicy: 'require',
+        iceCandidatePoolSize: 10,
       },
     });
     this.peerRef.current = peer;
@@ -4294,6 +4345,8 @@ export class P2PManager {
     this.localIceSentCount = 0;
     this.localIceArrayCount = 0;
     this.remoteIceReceivedCount = 0;
+    this.hasLocalRelayCandidate = false;
+    this.hasRemoteRelayCandidate = false;
     this.bufferedLocalIceCandidates = [];
     this.pendingRemoteIceCandidates = [];
     this.processedCandidateIds.clear();
