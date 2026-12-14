@@ -100,6 +100,14 @@
           "type": "object",
           "description": "Plain JSON RTCSessionDescription { type, sdp }"
         },
+        "callerIce": {
+          "type": "array",
+          "description": "Plain JSON ICE candidates gathered by the caller."
+        },
+        "calleeIce": {
+          "type": "array",
+          "description": "Plain JSON ICE candidates gathered by the callee."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

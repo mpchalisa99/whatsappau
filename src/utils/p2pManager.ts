@@ -17,6 +17,7 @@ import {
   limit,
   onSnapshot,
   serverTimestamp,
+  arrayUnion,
   Timestamp,
   Unsubscribe,
 } from 'firebase/firestore';
@@ -101,6 +102,7 @@ void testConnection();
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
   {
     urls: 'turn:openrelay.metered.ca:80',
     username: 'openrelayproject',
@@ -113,6 +115,11 @@ export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   },
   {
     urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+  {
+    urls: 'turns:openrelay.metered.ca:443?transport=tcp',
     username: 'openrelayproject',
     credential: 'openrelayproject',
   },
@@ -153,6 +160,7 @@ interface IncomingFirestoreCallState {
   callerAvatar: string;
   callType: 'voice' | 'video';
   offer: { type: RTCSdpType; sdp: string };
+  callerIce?: Array<{ candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }>;
 }
 
 export class P2PManager {
@@ -199,16 +207,26 @@ export class P2PManager {
   private firestoreCallRole: 'caller' | 'callee' | null = null;
   private incomingFirestoreCall: IncomingFirestoreCallState | null = null;
   private callDocCreated: boolean = false;
-  private bufferedLocalIceCandidates: RTCIceCandidateInit[] = [];
+  private bufferedLocalIceCandidates: Array<{
+    candidate: string;
+    sdpMid: string | null;
+    sdpMLineIndex: number | null;
+  }> = [];
   private pendingRemoteIceCandidates: RTCIceCandidateInit[] = [];
   private processedCandidateIds: Set<string> = new Set();
+  private processedCandidateKeys: Set<string> = new Set();
   private endedFirestoreCallIds: Set<string> = new Set();
   private lastAppliedRemoteSdp: string = '';
   private isRemoteDescReady: boolean = false;
   private isSettingRemoteDesc: boolean = false;
   private firestoreConnectWatchdogTimer: any = null;
+  private firestoreIceRestartTimer: any = null;
   private firestoreStatsMonitorInterval: any = null;
   private hasAlertedCallTimeout: boolean = false;
+  private hasRun5sIceRestart: boolean = false;
+  private localIceSentCount: number = 0;
+  private localIceArrayCount: number = 0;
+  private remoteIceReceivedCount: number = 0;
 
   // Background KeepAlive (AudioContext micro-oscillator + Web Lock)
   private bgAudioCtx: AudioContext | null = null;
@@ -1531,6 +1549,12 @@ export class P2PManager {
       this.activeFirestoreCallId === callId ||
       this.incomingFirestoreCall?.callId === callId
     ) {
+      if (this.incomingFirestoreCall?.callId === callId && Array.isArray(data.callerIce)) {
+        this.incomingFirestoreCall.callerIce = data.callerIce;
+      }
+      if (this.firestorePc && Array.isArray(data.callerIce)) {
+        this.ingestRemoteIceArray(this.firestorePc, data.callerIce);
+      }
       if (
         this.firestorePc &&
         offerObj.sdp !== this.lastAppliedRemoteSdp &&
@@ -1576,6 +1600,7 @@ export class P2PManager {
       callerAvatar,
       callType: isVideo ? 'video' : 'voice',
       offer: offerObj,
+      callerIce: Array.isArray(data.callerIce) ? data.callerIce : undefined,
     };
     this.activeFirestoreCallId = callId;
     this.activeFirestoreCallType = isVideo ? 'video' : 'voice';
@@ -1698,6 +1723,10 @@ export class P2PManager {
               this.isSettingRemoteDesc = false;
             }
           }
+
+          if (pc && Array.isArray(data.calleeIce)) {
+            this.ingestRemoteIceArray(pc, data.calleeIce);
+          }
         } else if (role === 'callee') {
           if (
             data.offer &&
@@ -1730,6 +1759,13 @@ export class P2PManager {
               this.isSettingRemoteDesc = false;
             }
           }
+
+          if (this.incomingFirestoreCall?.callId === callId && Array.isArray(data.callerIce)) {
+            this.incomingFirestoreCall.callerIce = data.callerIce;
+          }
+          if (this.firestorePc && Array.isArray(data.callerIce)) {
+            this.ingestRemoteIceArray(this.firestorePc, data.callerIce);
+          }
         }
       },
       (error) => {
@@ -1740,6 +1776,51 @@ export class P2PManager {
         }
       }
     );
+  }
+
+  private ingestRemoteIceArray(pc: RTCPeerConnection | null, list: any[]) {
+    for (const rawCand of list) {
+      this.processRemoteIceCandidate(pc, rawCand);
+    }
+  }
+
+  private processRemoteIceCandidate(
+    pc: RTCPeerConnection | null,
+    rawCand: any,
+    docId?: string
+  ) {
+    if (!rawCand || typeof rawCand.candidate !== 'string' || !rawCand.candidate) return;
+    if (docId) {
+      if (this.processedCandidateIds.has(docId)) return;
+      this.processedCandidateIds.add(docId);
+    }
+
+    const sdpMid = rawCand.sdpMid ?? null;
+    const sdpMLineIndex =
+      typeof rawCand.sdpMLineIndex === 'number' ? rawCand.sdpMLineIndex : null;
+    const contentKey = `${rawCand.candidate}|${sdpMid ?? ''}|${sdpMLineIndex ?? ''}`;
+    if (this.processedCandidateKeys.has(contentKey)) return;
+    this.processedCandidateKeys.add(contentKey);
+
+    this.remoteIceReceivedCount += 1;
+    const candidateInit: RTCIceCandidateInit = {
+      candidate: rawCand.candidate,
+      sdpMid,
+      sdpMLineIndex,
+    };
+
+    if (
+      pc &&
+      this.isRemoteDescReady &&
+      (pc.currentRemoteDescription || pc.remoteDescription) &&
+      pc.signalingState !== 'closed'
+    ) {
+      pc.addIceCandidate(new RTCIceCandidate(candidateInit)).catch((err) => {
+        console.error('addIceCandidate error:', err);
+      });
+    } else {
+      this.pendingRemoteIceCandidates.push(candidateInit);
+    }
   }
 
   private subscribeToFirestoreCandidates(callId: string, role: 'caller' | 'callee') {
@@ -1760,32 +1841,7 @@ export class P2PManager {
       (snapshot) => {
         snapshot.docChanges().forEach((change) => {
           if (change.type !== 'added') return;
-          const candId = change.doc.id;
-          if (this.processedCandidateIds.has(candId)) return;
-          this.processedCandidateIds.add(candId);
-
-          const data = change.doc.data();
-          if (!data || !data.candidate) return;
-
-          const candidateInit: RTCIceCandidateInit = {
-            candidate: data.candidate,
-            sdpMid: data.sdpMid ?? null,
-            sdpMLineIndex: typeof data.sdpMLineIndex === 'number' ? data.sdpMLineIndex : null,
-          };
-
-          const pc = this.firestorePc;
-          if (
-            pc &&
-            this.isRemoteDescReady &&
-            (pc.currentRemoteDescription || pc.remoteDescription) &&
-            pc.signalingState !== 'closed'
-          ) {
-            pc.addIceCandidate(new RTCIceCandidate(candidateInit)).catch((err) => {
-              console.error('addIceCandidate error:', err);
-            });
-          } else {
-            this.pendingRemoteIceCandidates.push(candidateInit);
-          }
+          this.processRemoteIceCandidate(this.firestorePc, change.doc.data(), change.doc.id);
         });
       },
       (error) => {
@@ -1824,20 +1880,45 @@ export class P2PManager {
   ) {
     if (!candidate.candidate || this.endedFirestoreCallIds.has(callId)) return;
     const localSubcollection = role === 'caller' ? 'callerCandidates' : 'calleeCandidates';
-    const plainCandidate = {
+    const arrayField = role === 'caller' ? 'callerIce' : 'calleeIce';
+
+    const plainForArray = {
       candidate: String(candidate.candidate).slice(0, 4096),
       sdpMid: candidate.sdpMid ? String(candidate.sdpMid).slice(0, 64) : null,
       sdpMLineIndex:
         typeof candidate.sdpMLineIndex === 'number' ? candidate.sdpMLineIndex : null,
+    };
+
+    const plainForSubcol = {
+      ...plainForArray,
       createdAt: serverTimestamp(),
     };
-    try {
-      await addDoc(collection(db, 'waau_calls', callId, localSubcollection), plainCandidate);
-    } catch (error) {
-      if (!this.isEndingCall) {
-        console.error(`Failed writing ICE candidate to ${localSubcollection}:`, error);
-      }
+
+    const tasks: Promise<any>[] = [
+      addDoc(collection(db, 'waau_calls', callId, localSubcollection), plainForSubcol).catch(
+        (error) => {
+          if (!this.isEndingCall) {
+            console.error(`Failed writing ICE candidate to ${localSubcollection}:`, error);
+          }
+        }
+      ),
+    ];
+
+    if (this.localIceArrayCount < 55) {
+      this.localIceArrayCount += 1;
+      tasks.push(
+        updateDoc(doc(db, 'waau_calls', callId), {
+          [arrayField]: arrayUnion(plainForArray),
+          updatedAt: serverTimestamp(),
+        }).catch((error) => {
+          if (!this.isEndingCall) {
+            console.warn(`Failed appending ICE candidate to ${arrayField}:`, error);
+          }
+        })
+      );
     }
+
+    await Promise.all(tasks);
   }
 
   private async flushBufferedLocalIceCandidates(
@@ -1880,10 +1961,15 @@ export class P2PManager {
     this.remoteStream = null;
     this.pendingRemoteIceCandidates = [];
     this.processedCandidateIds.clear();
+    this.processedCandidateKeys.clear();
     this.lastAppliedRemoteSdp = '';
     this.isRemoteDescReady = false;
     this.isSettingRemoteDesc = false;
     this.hasAlertedCallTimeout = false;
+    this.hasRun5sIceRestart = false;
+    this.localIceSentCount = 0;
+    this.localIceArrayCount = 0;
+    this.remoteIceReceivedCount = 0;
 
     // Ensure local audio/video tracks are added to RTCPeerConnection before createOffer/createAnswer
     localStream.getTracks().forEach((track) => {
@@ -1931,7 +2017,7 @@ export class P2PManager {
     };
 
     pc.onicecandidate = (event) => {
-      if (this.firestorePc !== pc || !event.candidate) return;
+      if (this.firestorePc !== pc || !event.candidate || !event.candidate.candidate) return;
       // Convert RTCIceCandidate to pure plain JSON object before Firestore write
       const plainCandidate = {
         candidate: event.candidate.candidate,
@@ -1941,6 +2027,7 @@ export class P2PManager {
             ? event.candidate.sdpMLineIndex
             : null,
       };
+      this.localIceSentCount += 1;
       if (this.callDocCreated) {
         void this.writeFirestoreIceCandidate(callId, role, plainCandidate);
       } else {
@@ -1965,6 +2052,10 @@ export class P2PManager {
     if (this.firestoreConnectWatchdogTimer) {
       clearTimeout(this.firestoreConnectWatchdogTimer);
       this.firestoreConnectWatchdogTimer = null;
+    }
+    if (this.firestoreIceRestartTimer) {
+      clearTimeout(this.firestoreIceRestartTimer);
+      this.firestoreIceRestartTimer = null;
     }
     if (this.firestoreStatsMonitorInterval) {
       clearInterval(this.firestoreStatsMonitorInterval);
@@ -2039,7 +2130,32 @@ export class P2PManager {
       }
     }, 500);
 
-    // 12-second diagnostic alert if still stuck connecting after answering
+    // 5-second automatic restartIce() if still stuck in 'checking'
+    this.firestoreIceRestartTimer = setTimeout(() => {
+      this.firestoreIceRestartTimer = null;
+      if (
+        this.firestorePc !== pc ||
+        this.isEndingCall ||
+        this.isMediaActuallyConnected ||
+        this.hasRun5sIceRestart
+      ) {
+        return;
+      }
+      if (pc.iceConnectionState === 'checking' || pc.iceConnectionState === 'new') {
+        this.hasRun5sIceRestart = true;
+        console.warn('WebRTC stuck at checking at 5s -> calling pc.restartIce()');
+        try {
+          if (typeof (pc as any).restartIce === 'function') {
+            (pc as any).restartIce();
+          }
+        } catch (e) {}
+        if (this.firestoreCallRole === 'caller' && pc.signalingState === 'stable') {
+          void this.triggerFirestoreIceRestart(pc);
+        }
+      }
+    }, 5000);
+
+    // 15-second diagnostic alert if still stuck connecting after answering
     this.firestoreConnectWatchdogTimer = setTimeout(() => {
       this.firestoreConnectWatchdogTimer = null;
       if (
@@ -2053,7 +2169,8 @@ export class P2PManager {
       this.hasAlertedCallTimeout = true;
       const hasRemoteDesc = Boolean(pc.currentRemoteDescription || pc.remoteDescription);
       const diag = [
-        `Koneksi media WebRTC tertahan > 12 detik.`,
+        `Koneksi media WebRTC tertahan > 15 detik.`,
+        `Kandidat Terkirim: ${this.localIceSentCount} | Diterima: ${this.remoteIceReceivedCount}`,
         `Peran: ${this.firestoreCallRole === 'caller' ? 'Penelepon' : 'Penerima'}`,
         `iceConnectionState: ${pc.iceConnectionState}`,
         `connectionState: ${pc.connectionState}`,
@@ -2061,11 +2178,11 @@ export class P2PManager {
         `remoteDescription: ${hasRemoteDesc ? 'Sudah terisi' : 'BELUM terisi'}`,
         `Antrean ICE pending: ${this.pendingRemoteIceCandidates.length}`,
       ].join('\n');
-      console.error('WebRTC 12s watchdog diagnostic:\n' + diag);
+      console.error('WebRTC 15s watchdog diagnostic:\n' + diag);
       if (typeof window !== 'undefined' && typeof window.alert === 'function') {
         window.alert(diag);
       }
-    }, 12000);
+    }, 15000);
   }
 
   private evaluateFirestorePcState(pc: RTCPeerConnection, peerNrp: string) {
@@ -2162,6 +2279,7 @@ export class P2PManager {
               callerAvatar: d.callerAvatar || '',
               callType: d.callType === 'video' ? 'video' : 'voice',
               offer: { type: (d.offer.type || 'offer') as RTCSdpType, sdp: d.offer.sdp },
+              callerIce: Array.isArray(d.callerIce) ? d.callerIce : undefined,
             };
           }
         }
@@ -2188,6 +2306,7 @@ export class P2PManager {
     this.activeCallPeerNrp = incoming.callerNrp;
     this.firestoreCallRole = 'callee';
 
+    // Attach pc (including onicecandidate) & Firestore listeners BEFORE setRemoteDescription / setLocalDescription
     const pc = this.createFirestorePeerConnection(
       callId,
       incoming.callerNrp,
@@ -2198,6 +2317,10 @@ export class P2PManager {
 
     this.subscribeToFirestoreCallDoc(callId, incoming.callerNrp, 'callee');
     this.subscribeToFirestoreCandidates(callId, 'callee');
+
+    if (Array.isArray(incoming.callerIce)) {
+      this.ingestRemoteIceArray(pc, incoming.callerIce);
+    }
 
     try {
       this.isSettingRemoteDesc = true;
@@ -3964,7 +4087,6 @@ export class P2PManager {
         offerToReceiveVideo: type === 'video',
       });
       if (this.firestorePc !== pc || this.isEndingCall) return;
-      await pc.setLocalDescription(offerDesc);
 
       // Pure JSON plain object { type, sdp }
       const offer = {
@@ -3981,6 +4103,8 @@ export class P2PManager {
         callType: type,
         status: 'ringing',
         offer,
+        callerIce: [],
+        calleeIce: [],
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
@@ -3988,11 +4112,15 @@ export class P2PManager {
         callPayload.callerAvatar = this.myProfile.avatar;
       }
 
+      // Create waau_calls doc and attach listeners BEFORE setLocalDescription()
       await setDoc(doc(db, 'waau_calls', callId), callPayload);
       this.callDocCreated = true;
 
       this.subscribeToFirestoreCallDoc(callId, cleanNrp, 'caller');
       this.subscribeToFirestoreCandidates(callId, 'caller');
+
+      if (this.firestorePc !== pc || this.isEndingCall) return;
+      await pc.setLocalDescription(offerDesc);
       await this.flushBufferedLocalIceCandidates(callId, 'caller');
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error);
@@ -4162,9 +4290,14 @@ export class P2PManager {
     this.isRemoteDescReady = false;
     this.isSettingRemoteDesc = false;
     this.hasAlertedCallTimeout = false;
+    this.hasRun5sIceRestart = false;
+    this.localIceSentCount = 0;
+    this.localIceArrayCount = 0;
+    this.remoteIceReceivedCount = 0;
     this.bufferedLocalIceCandidates = [];
     this.pendingRemoteIceCandidates = [];
     this.processedCandidateIds.clear();
+    this.processedCandidateKeys.clear();
     this.lastAppliedRemoteSdp = '';
     this.attachStreamToRemoteAudioElement(null, 'voice');
   }

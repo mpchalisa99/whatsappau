@@ -76,6 +76,21 @@ service cloud.firestore {
         && desc.sdp.size() <= 30000;
     }
 
+    function isValidIceArray(arr) {
+      return arr is list
+        && arr.size() <= 60
+        && (arr.size() == 0 || (
+          arr[0] is map
+          && arr[0].keys().hasAll(['candidate'])
+          && arr[0].keys().hasOnly(['candidate', 'sdpMid', 'sdpMLineIndex'])
+          && arr[0].candidate is string
+          && arr[0].candidate.size() >= 1
+          && arr[0].candidate.size() <= 4096
+          && (!('sdpMid' in arr[0]) || arr[0].sdpMid == null || (arr[0].sdpMid is string && arr[0].sdpMid.size() <= 64))
+          && (!('sdpMLineIndex' in arr[0]) || arr[0].sdpMLineIndex == null || arr[0].sdpMLineIndex is int)
+        ));
+    }
+
     function isValidCall(data) {
       return data.keys().hasAll([
           'callId', 'callerNrp', 'calleeNrp', 'callerName', 'callerRank',
@@ -83,7 +98,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'callId', 'callerNrp', 'calleeNrp', 'callerName', 'callerRank', 'callerAvatar',
-          'callType', 'status', 'offer', 'answer', 'createdAt', 'updatedAt'
+          'callType', 'status', 'offer', 'answer', 'callerIce', 'calleeIce',
+          'createdAt', 'updatedAt'
         ])
         && isValidId(data.callId)
         && isValidNrp(data.callerNrp)
@@ -96,6 +112,8 @@ service cloud.firestore {
         && data.status in ['ringing', 'answered', 'hangup']
         && isValidSdpMap(data.offer, 'offer')
         && (!('answer' in data) || isValidSdpMap(data.answer, 'answer'))
+        && (!('callerIce' in data) || isValidIceArray(data.callerIce))
+        && (!('calleeIce' in data) || isValidIceArray(data.calleeIce))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && data.updatedAt == request.time;
@@ -133,7 +151,15 @@ service cloud.firestore {
           (existing().status == 'ringing'
             && incoming().status == 'answered'
             && 'answer' in incoming()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'answer', 'updatedAt'])) ||
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'answer', 'calleeIce', 'updatedAt'])) ||
+          // Action: Caller appends ICE candidates to callerIce array
+          ((existing().status == 'ringing' || existing().status == 'answered')
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['callerIce', 'updatedAt'])) ||
+          // Action: Callee appends ICE candidates to calleeIce array
+          ((existing().status == 'ringing' || existing().status == 'answered')
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['calleeIce', 'updatedAt'])) ||
           // Action: ICE restart re-offer
           ((existing().status == 'ringing' || existing().status == 'answered')
             && incoming().status == existing().status
