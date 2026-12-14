@@ -705,6 +705,8 @@ export default function App() {
       onCallMediaConnected: (peerNrp) => {
         const cleanPeer = normalizeNrp(peerNrp);
         soundManager.stopAllRingtones();
+        p2pManager.resumeRemoteAudioPlayback();
+        setRemoteStreamVersion((v) => v + 1);
         if (!callConnectedAtRef.current) {
           callConnectedAtRef.current = Date.now();
         }
@@ -712,6 +714,7 @@ export default function App() {
           if (prev && normalizeNrp(prev.peerNrp) === cleanPeer) {
             return {
               ...prev,
+              remoteStream: prev.remoteStream || p2pManager.remoteStream,
               callStatus: 'connected',
             };
           }
