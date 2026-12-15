@@ -30,6 +30,8 @@ interface CallScreenProps {
   callStatus: 'calling' | 'ringing' | 'connecting' | 'connected';
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
+  remoteStreamsByNrp?: Record<string, MediaStream>;
+  remoteStreamVersion?: number;
   participants?: CallParticipant[];
   directoryPeers?: UserProfile[];
   currentUserNrp?: string;
@@ -44,42 +46,97 @@ const getInitial = (name: string) => (name || 'P').trim().charAt(0).toUpperCase(
 
 interface PeerMediaTileProps {
   participant: CallParticipant;
+  stream: MediaStream | null;
   callType: 'voice' | 'video';
+  streamVersion?: number;
+  playUnlockSeq?: number;
+  onAudioBlocked?: () => void;
 }
 
-const PeerMediaTile: React.FC<PeerMediaTileProps> = ({ participant, callType }) => {
+const PeerMediaTile: React.FC<PeerMediaTileProps> = ({
+  participant,
+  stream,
+  callType,
+  streamVersion = 0,
+  playUnlockSeq = 0,
+  onAudioBlocked,
+}) => {
   const tileVideoRef = useRef<HTMLVideoElement>(null);
+  const onAudioBlockedRef = useRef(onAudioBlocked);
+  onAudioBlockedRef.current = onAudioBlocked;
   const [hasVideoTrack, setHasVideoTrack] = useState(false);
 
   useEffect(() => {
-    const stream = participant.remoteStream;
+    const el = tileVideoRef.current;
     if (!stream) {
       setHasVideoTrack(false);
+      if (el && el.srcObject) {
+        el.srcObject = null;
+      }
       return;
     }
 
     const syncVideo = () => {
-      const hasVideo = stream.getVideoTracks().some((t) => t.readyState === 'live');
+      const videoTracks = stream.getVideoTracks();
+      const hasVideo = videoTracks.some((t) => t.readyState !== 'ended');
       setHasVideoTrack(hasVideo);
-      if (callType === 'video' && hasVideo && tileVideoRef.current) {
-        const el = tileVideoRef.current;
-        if (el.srcObject !== stream) {
-          el.srcObject = stream;
-        }
-        el.muted = true;
-        el.playsInline = true;
-        el.play().catch(() => {});
+
+      const videoEl = tileVideoRef.current;
+      if (!videoEl) return;
+
+      if (videoEl.srcObject !== stream) {
+        videoEl.srcObject = stream;
+      }
+      videoEl.poster = TRANSPARENT_POSTER;
+      videoEl.controls = false;
+      videoEl.playsInline = true;
+      videoEl.setAttribute('playsinline', '');
+      videoEl.setAttribute('autoplay', '');
+      videoEl.volume = 1.0;
+      videoEl.muted = false;
+
+      if (callType === 'video' || stream.getTracks().length > 0) {
+        videoEl.play().catch(() => {
+          onAudioBlockedRef.current?.();
+          videoEl.muted = true;
+          videoEl.play().catch(() => {});
+        });
       }
     };
 
     syncVideo();
-    stream.addEventListener('addtrack', syncVideo);
-    stream.addEventListener('removetrack', syncVideo);
-    return () => {
-      stream.removeEventListener('addtrack', syncVideo);
-      stream.removeEventListener('removetrack', syncVideo);
+
+    const boundTracks = new Set<MediaStreamTrack>();
+    const bindTrackEvents = () => {
+      stream.getTracks().forEach((track) => {
+        if (boundTracks.has(track)) return;
+        boundTracks.add(track);
+        track.addEventListener('unmute', syncVideo);
+        track.addEventListener('mute', syncVideo);
+        track.addEventListener('ended', syncVideo);
+      });
     };
-  }, [participant.remoteStream, callType]);
+
+    const handleTrackChange = () => {
+      bindTrackEvents();
+      syncVideo();
+    };
+
+    bindTrackEvents();
+    stream.addEventListener('addtrack', handleTrackChange);
+    stream.addEventListener('removetrack', handleTrackChange);
+    return () => {
+      stream.removeEventListener('addtrack', handleTrackChange);
+      stream.removeEventListener('removetrack', handleTrackChange);
+      boundTracks.forEach((track) => {
+        track.removeEventListener('unmute', syncVideo);
+        track.removeEventListener('mute', syncVideo);
+        track.removeEventListener('ended', syncVideo);
+      });
+    };
+  }, [stream, callType, hasVideoTrack, streamVersion, playUnlockSeq, participant.status]);
+
+  const showVideo = callType === 'video' && Boolean(stream) && hasVideoTrack;
 
   const statusText =
     participant.status === 'connected'
@@ -92,19 +149,26 @@ const PeerMediaTile: React.FC<PeerMediaTileProps> = ({ participant, callType }) 
 
   return (
     <div className="relative w-full h-full min-h-[120px] bg-[#111B21] rounded-2xl overflow-hidden border border-[#222D34] shadow-lg flex items-center justify-center">
-      {callType === 'video' && participant.remoteStream && hasVideoTrack ? (
-        <video
-          ref={tileVideoRef}
-          poster={TRANSPARENT_POSTER}
-          autoPlay
-          playsInline
-          muted
-          controls={false}
-          disablePictureInPicture
-          className="w-full h-full object-cover"
-        />
-      ) : (
-        <div className="flex flex-col items-center justify-center px-2 text-center">
+      <video
+        ref={tileVideoRef}
+        poster={TRANSPARENT_POSTER}
+        autoPlay
+        playsInline
+        controls={false}
+        disablePictureInPicture
+        onLoadedMetadata={() => {
+          tileVideoRef.current?.play().catch(() => {});
+        }}
+        onCanPlay={() => {
+          tileVideoRef.current?.play().catch(() => {});
+        }}
+        className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-150 ${
+          showVideo ? 'opacity-100' : 'opacity-0 pointer-events-none'
+        }`}
+      />
+
+      {!showVideo && (
+        <div className="relative z-10 flex flex-col items-center justify-center px-2 text-center">
           {participant.avatar ? (
             <img
               src={participant.avatar}
@@ -135,8 +199,8 @@ const PeerMediaTile: React.FC<PeerMediaTileProps> = ({ participant, callType }) 
       )}
 
       {/* Bottom label overlay when showing video */}
-      {callType === 'video' && participant.remoteStream && hasVideoTrack && (
-        <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between pointer-events-none">
+      {showVideo && (
+        <div className="absolute bottom-2 left-2 right-2 z-10 flex items-center justify-between pointer-events-none">
           <span className="bg-black/65 backdrop-blur-xs text-white text-[11px] font-medium px-2 py-0.5 rounded-lg truncate max-w-[85%]">
             {participant.peerName}
           </span>
@@ -160,6 +224,8 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   callStatus,
   localStream,
   remoteStream,
+  remoteStreamsByNrp,
+  remoteStreamVersion = 0,
   participants,
   directoryPeers = [],
   currentUserNrp = '',
@@ -176,6 +242,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   const [isSwitchingCamera, setIsSwitchingCamera] = useState(false);
   const [isUpgradingVideo, setIsUpgradingVideo] = useState(false);
   const [audioBlocked, setAudioBlocked] = useState(false);
+  const [playUnlockSeq, setPlayUnlockSeq] = useState(0);
 
   // Add-participant modal state
   const [showAddParticipant, setShowAddParticipant] = useState(false);
@@ -188,10 +255,26 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
   const prevTypeRef = useRef(type);
 
-  const effectiveRemoteStream = remoteStream || p2pManager.remoteStream;
+  const cleanPrimaryNrp = normalizeNrp(peerNrp);
+  const effectiveRemoteStream =
+    remoteStream ||
+    (cleanPrimaryNrp ? remoteStreamsByNrp?.[cleanPrimaryNrp] : undefined) ||
+    p2pManager.remoteStream;
   const effectiveRemotePeers: CallParticipant[] =
     participants && participants.length > 0
-      ? participants
+      ? participants.map((p) => {
+          const cleanP = normalizeNrp(p.peerNrp);
+          const mappedStream =
+            (cleanP ? remoteStreamsByNrp?.[cleanP] : undefined) ||
+            remoteStreamsByNrp?.[p.peerNrp] ||
+            p.remoteStream ||
+            (cleanP ? p2pManager.remoteStreamsByNrp?.[cleanP] : undefined) ||
+            null;
+          return {
+            ...p,
+            remoteStream: mappedStream,
+          };
+        })
       : [
           {
             peerNrp,
@@ -216,7 +299,8 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   }, [type]);
 
   const playRemoteMedia = () => {
-    const streamToPlay = remoteStream || p2pManager.remoteStream;
+    setPlayUnlockSeq((n) => n + 1);
+    const streamToPlay = effectiveRemoteStream;
     if (!streamToPlay) return;
 
     if (type === 'video' && !isGroupGrid && remoteVideoRef.current) {
@@ -245,10 +329,10 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       if (audioElement.srcObject !== streamToPlay) {
         audioElement.srcObject = streamToPlay;
       }
-      audioElement.muted = type === 'video' && !isGroupGrid;
+      audioElement.muted = type === 'video';
       audioElement.volume = 1.0;
       (audioElement as any).playsInline = true;
-      if (type === 'voice' || isGroupGrid) {
+      if (type === 'voice') {
         audioElement
           .play()
           .then(() => setAudioBlocked(false))
@@ -267,10 +351,10 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       localVideoRef.current.playsInline = true;
       localVideoRef.current.play().catch(() => {});
     }
-  }, [localStream, type, isGroupGrid, hasLocalVideoTrack]);
+  }, [localStream, type, isGroupGrid, hasLocalVideoTrack, isVideoOff]);
 
   useEffect(() => {
-    const streamToBind = remoteStream || p2pManager.remoteStream;
+    const streamToBind = effectiveRemoteStream;
     if (!streamToBind) return;
     playRemoteMedia();
 
@@ -281,7 +365,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     return () => {
       streamToBind.removeEventListener('addtrack', handleAddTrack);
     };
-  }, [remoteStream, type, callStatus, isGroupGrid]);
+  }, [effectiveRemoteStream, type, callStatus, isGroupGrid, remoteStreamVersion]);
 
   useEffect(() => {
     try {
@@ -495,9 +579,26 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       <div className="flex-1 min-h-0 flex items-center justify-center relative my-2.5 sm:my-4 overflow-hidden">
         {isGroupGrid ? (
           <div className="w-full h-full max-w-md grid grid-cols-2 auto-rows-fr gap-2.5">
-            {effectiveRemotePeers.slice(0, 3).map((peer) => (
-              <PeerMediaTile key={peer.peerNrp} participant={peer} callType={type} />
-            ))}
+            {effectiveRemotePeers.slice(0, 3).map((peer) => {
+              const cleanPeerNrp = normalizeNrp(peer.peerNrp);
+              const tileStream =
+                (cleanPeerNrp ? remoteStreamsByNrp?.[cleanPeerNrp] : undefined) ||
+                remoteStreamsByNrp?.[peer.peerNrp] ||
+                peer.remoteStream ||
+                (cleanPeerNrp ? p2pManager.remoteStreamsByNrp?.[cleanPeerNrp] : undefined) ||
+                null;
+              return (
+                <PeerMediaTile
+                  key={peer.peerNrp}
+                  participant={peer}
+                  stream={tileStream}
+                  callType={type}
+                  streamVersion={remoteStreamVersion}
+                  playUnlockSeq={playUnlockSeq}
+                  onAudioBlocked={() => setAudioBlocked(true)}
+                />
+              );
+            })}
 
             {/* Local participant tile in group view */}
             <div className="relative w-full h-full min-h-[120px] bg-[#111B21] rounded-2xl overflow-hidden border border-[#222D34] shadow-lg flex items-center justify-center">

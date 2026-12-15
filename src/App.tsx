@@ -142,6 +142,7 @@ export default function App() {
     remoteStream: MediaStream | null;
   } | null>(null);
   const [callParticipants, setCallParticipants] = useState<CallParticipant[]>([]);
+  const [remoteStreamsByNrp, setRemoteStreamsByNrp] = useState<Record<string, MediaStream>>({});
 
   const mergedContacts = useMemo(() => {
     const myCleanNrp = normalizeNrp(currentUser?.id || '');
@@ -873,11 +874,25 @@ export default function App() {
             setCalls((old) => [record, ...old]);
             setActiveCall(null);
             setCallParticipants([]);
+            setRemoteStreamsByNrp({});
           }
         }
       },
       onRemoteStream: (remoteStream) => {
         setRemoteStreamVersion((v) => v + 1);
+        const curPeerNrp = normalizeNrp(activeCallRef.current?.peerNrp || '');
+        if (curPeerNrp && remoteStream) {
+          setRemoteStreamsByNrp((prev) => ({
+            ...prev,
+            ...p2pManager.remoteStreamsByNrp,
+            [curPeerNrp]: remoteStream,
+          }));
+        } else if (Object.keys(p2pManager.remoteStreamsByNrp).length > 0) {
+          setRemoteStreamsByNrp((prev) => ({
+            ...prev,
+            ...p2pManager.remoteStreamsByNrp,
+          }));
+        }
         setActiveCall((prev) => {
           if (prev) {
             return {
@@ -888,6 +903,10 @@ export default function App() {
           }
           return prev;
         });
+      },
+      onRemoteStreamsChanged: (streams) => {
+        setRemoteStreamsByNrp({ ...streams });
+        setRemoteStreamVersion((v) => v + 1);
       },
       onCallMediaConnected: (peerNrp) => {
         const cleanPeer = normalizeNrp(peerNrp);
@@ -923,6 +942,29 @@ export default function App() {
       onCallPeersChanged: (peers) => {
         setRemoteStreamVersion((v) => v + 1);
         setCallParticipants(peers);
+        setRemoteStreamsByNrp((prev) => {
+          const next: Record<string, MediaStream> = {
+            ...prev,
+            ...p2pManager.remoteStreamsByNrp,
+          };
+          const firstPeerNrp = normalizeNrp(
+            peers[0]?.peerNrp || activeCallRef.current?.peerNrp || ''
+          );
+          const firstFallbackStream =
+            peers[0]?.remoteStream ||
+            activeCallRef.current?.remoteStream ||
+            p2pManager.remoteStream;
+          if (firstPeerNrp && firstFallbackStream && !next[firstPeerNrp]) {
+            next[firstPeerNrp] = firstFallbackStream;
+          }
+          peers.forEach((p) => {
+            const cleanNrp = normalizeNrp(p.peerNrp);
+            if (cleanNrp && p.remoteStream) {
+              next[cleanNrp] = p.remoteStream;
+            }
+          });
+          return next;
+        });
         if (peers.length > 0) {
           const primary = peers[0];
           setActiveCall((prev) => {
@@ -1346,6 +1388,7 @@ export default function App() {
 
       callConnectedAtRef.current = null;
       setCallParticipants([]);
+      setRemoteStreamsByNrp({});
       const contact = contactsRef.current.find((c) => c.id === peerNrp);
       p2pManager.startCall(peerNrp, stream, type);
       if (privacySettingsRef.current.soundEnabled) {
@@ -1406,6 +1449,7 @@ export default function App() {
 
       callConnectedAtRef.current = null;
       setCallParticipants([]);
+      setRemoteStreamsByNrp({});
       p2pManager.answerIncomingCall(stream);
       void p2pManager.sendCallSignal(targetNrp, 'ANSWERED');
       try {
@@ -1461,6 +1505,7 @@ export default function App() {
     }
     p2pManager.cleanupCallTracks();
     setCallParticipants([]);
+    setRemoteStreamsByNrp({});
 
     if (currentIncoming) {
       const record: CallRecord = {
@@ -1513,6 +1558,7 @@ export default function App() {
     setCalls((prev) => [record, ...prev]);
     setActiveCall(null);
     setCallParticipants([]);
+    setRemoteStreamsByNrp({});
   };
 
   // Expose native Android WebView answer/reject bridge hooks
@@ -1605,6 +1651,8 @@ export default function App() {
           callStatus={activeCall.callStatus}
           localStream={activeCall.localStream}
           remoteStream={activeCall.remoteStream || p2pManager.remoteStream}
+          remoteStreamsByNrp={remoteStreamsByNrp}
+          remoteStreamVersion={remoteStreamVersion}
           participants={callParticipants}
           directoryPeers={mergedContacts}
           currentUserNrp={currentUser.id}

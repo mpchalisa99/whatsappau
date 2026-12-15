@@ -217,6 +217,45 @@ service cloud.firestore {
         && data.createdAt == request.time;
     }
 
+    function isValidMeshPairId(pairId) {
+      return pairId is string && pairId.size() == 15 && pairId.matches('^[0-9]{6}_to_[0-9]{6}$');
+    }
+
+    function isValidMeshPeer(data) {
+      return data.keys().hasAll([
+          'pairId', 'roomId', 'fromNrp', 'toNrp', 'callerNrp', 'calleeNrp',
+          'callType', 'status', 'offer', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'pairId', 'roomId', 'fromNrp', 'toNrp', 'callerNrp', 'calleeNrp',
+          'callerName', 'callerRank', 'callerAvatar', 'participants',
+          'callType', 'status', 'renegotiateBy', 'offer', 'answer',
+          'callerIce', 'calleeIce', 'createdAt', 'updatedAt'
+        ])
+        && isValidMeshPairId(data.pairId)
+        && isValidId(data.roomId)
+        && isValidNrp(data.fromNrp)
+        && isValidNrp(data.toNrp)
+        && data.fromNrp != data.toNrp
+        && isValidNrp(data.callerNrp)
+        && isValidNrp(data.calleeNrp)
+        && data.callerNrp != data.calleeNrp
+        && (!('callerName' in data) || (data.callerName is string && data.callerName.size() >= 1 && data.callerName.size() <= 100))
+        && (!('callerRank' in data) || (data.callerRank is string && data.callerRank.size() <= 60))
+        && (!('callerAvatar' in data) || (data.callerAvatar is string && data.callerAvatar.size() <= 30000))
+        && (!('participants' in data) || isValidParticipantsArray(data.participants))
+        && data.callType in ['voice', 'video']
+        && data.status in ['ringing', 'answered', 'hangup']
+        && (!('renegotiateBy' in data) || isValidNrp(data.renegotiateBy))
+        && isValidSdpMap(data.offer, 'offer')
+        && (!('answer' in data) || isValidSdpMap(data.answer, 'answer'))
+        && (!('callerIce' in data) || isValidIceArray(data.callerIce))
+        && (!('calleeIce' in data) || isValidIceArray(data.calleeIce))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
     match /waau_calls/{callId} {
       allow get: if isValidId(callId);
       allow list: if resource.data.calleeNrp is string || resource.data.roomId is string;
@@ -289,6 +328,82 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/waau_calls/$(callId)).data.status != 'hangup';
         allow update: if false;
         allow delete: if isValidId(callId) && isValidId(candidateId);
+      }
+
+      match /peers/{pairId} {
+        allow get: if isValidId(callId) && isValidMeshPairId(pairId);
+        allow list: if resource.data.roomId is string;
+        allow create: if isValidId(callId)
+          && isValidMeshPairId(pairId)
+          && isValidMeshPeer(incoming())
+          && incoming().pairId == pairId
+          && incoming().roomId == callId
+          && incoming().status == 'ringing'
+          && !('answer' in incoming())
+          && incoming().createdAt == request.time;
+        allow update: if isValidId(callId)
+          && isValidMeshPairId(pairId)
+          && isValidMeshPeer(incoming())
+          && existing().status != 'hangup'
+          && incoming().pairId == existing().pairId
+          && incoming().roomId == existing().roomId
+          && incoming().fromNrp == existing().fromNrp
+          && incoming().toNrp == existing().toNrp
+          && incoming().callerNrp == existing().callerNrp
+          && incoming().calleeNrp == existing().calleeNrp
+          && (incoming().callType == existing().callType || (existing().callType == 'voice' && incoming().callType == 'video'))
+          && incoming().createdAt == existing().createdAt
+          && (
+            (existing().status == 'ringing'
+              && incoming().status == 'answered'
+              && 'answer' in incoming()
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'answer', 'calleeIce', 'updatedAt'])) ||
+            ((existing().status == 'ringing' || existing().status == 'answered')
+              && incoming().status == existing().status
+              && incoming().diff(existing()).affectedKeys().hasOnly(['callerIce', 'updatedAt'])) ||
+            ((existing().status == 'ringing' || existing().status == 'answered')
+              && incoming().status == existing().status
+              && incoming().diff(existing()).affectedKeys().hasOnly(['calleeIce', 'updatedAt'])) ||
+            ((existing().status == 'ringing' || existing().status == 'answered')
+              && incoming().status == existing().status
+              && incoming().diff(existing()).affectedKeys().hasOnly(['offer', 'callType', 'renegotiateBy', 'updatedAt'])) ||
+            (existing().status == 'answered'
+              && incoming().status == 'answered'
+              && 'answer' in incoming()
+              && incoming().diff(existing()).affectedKeys().hasOnly(['answer', 'callType', 'renegotiateBy', 'updatedAt'])) ||
+            ((existing().status == 'ringing' || existing().status == 'answered')
+              && incoming().status == existing().status
+              && incoming().diff(existing()).affectedKeys().hasOnly(['participants', 'updatedAt'])) ||
+            (incoming().status == 'hangup'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          );
+        allow delete: if isValidId(callId) && isValidMeshPairId(pairId);
+
+        match /callerCandidates/{candidateId} {
+          allow get: if isValidId(callId) && isValidMeshPairId(pairId) && isValidId(candidateId);
+          allow list: if isValidId(callId) && isValidMeshPairId(pairId);
+          allow create: if isValidId(callId)
+            && isValidMeshPairId(pairId)
+            && isValidId(candidateId)
+            && isValidCandidate(incoming())
+            && exists(/databases/$(database)/documents/waau_calls/$(callId)/peers/$(pairId))
+            && get(/databases/$(database)/documents/waau_calls/$(callId)/peers/$(pairId)).data.status != 'hangup';
+          allow update: if false;
+          allow delete: if isValidId(callId) && isValidMeshPairId(pairId) && isValidId(candidateId);
+        }
+
+        match /calleeCandidates/{candidateId} {
+          allow get: if isValidId(callId) && isValidMeshPairId(pairId) && isValidId(candidateId);
+          allow list: if isValidId(callId) && isValidMeshPairId(pairId);
+          allow create: if isValidId(callId)
+            && isValidMeshPairId(pairId)
+            && isValidId(candidateId)
+            && isValidCandidate(incoming())
+            && exists(/databases/$(database)/documents/waau_calls/$(callId)/peers/$(pairId))
+            && get(/databases/$(database)/documents/waau_calls/$(callId)/peers/$(pairId)).data.status != 'hangup';
+          allow update: if false;
+          allow delete: if isValidId(callId) && isValidMeshPairId(pairId) && isValidId(candidateId);
+        }
       }
     }
 

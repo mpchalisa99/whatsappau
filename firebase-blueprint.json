@@ -290,6 +290,116 @@
       },
       "required": ["candidate", "createdAt"]
     },
+    "WaauMeshPeer": {
+      "title": "WaauMeshPeer",
+      "description": "Isolated per-pair WebRTC signaling document under waau_calls/{roomId}/peers/{fromNrp}_to_{toNrp} for 3-4 participant mesh group calls.",
+      "type": "object",
+      "properties": {
+        "pairId": {
+          "type": "string",
+          "pattern": "^[0-9]{6}_to_[0-9]{6}$",
+          "minLength": 15,
+          "maxLength": 15
+        },
+        "roomId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "fromNrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "toNrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "callerNrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "calleeNrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "callerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "callerRank": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "callerAvatar": {
+          "type": "string",
+          "maxLength": 30000
+        },
+        "participants": {
+          "type": "array",
+          "description": "Bounded list of up to 4 6-digit NRPs participating in the call room."
+        },
+        "callType": {
+          "type": "string",
+          "enum": ["voice", "video"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ringing", "answered", "hangup"]
+        },
+        "renegotiateBy": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "offer": {
+          "type": "object",
+          "description": "Plain JSON RTCSessionDescription { type, sdp }"
+        },
+        "answer": {
+          "type": "object",
+          "description": "Plain JSON RTCSessionDescription { type, sdp }"
+        },
+        "callerIce": {
+          "type": "array",
+          "description": "Plain JSON ICE candidates gathered by the caller."
+        },
+        "calleeIce": {
+          "type": "array",
+          "description": "Plain JSON ICE candidates gathered by the callee."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "pairId",
+        "roomId",
+        "fromNrp",
+        "toNrp",
+        "callerNrp",
+        "calleeNrp",
+        "callType",
+        "status",
+        "offer",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "WaauMessage": {
       "title": "WaauMessage",
       "description": "AES-256-GCM encrypted chat or tactical signaling packet queued until recipient receives and deletes it.",
@@ -413,6 +523,18 @@
     "/waau_calls/{callId}/calleeCandidates/{candidateId}": {
       "schema": { "$ref": "#/entities/WaauCallCandidate" },
       "description": "Callee trickled ICE candidates for the parent WebRTC call session."
+    },
+    "/waau_calls/{callId}/peers/{pairId}": {
+      "schema": { "$ref": "#/entities/WaauMeshPeer" },
+      "description": "Isolated per-pair WebRTC mesh signaling documents ({fromNrp}_to_{toNrp}) inside a group call room."
+    },
+    "/waau_calls/{callId}/peers/{pairId}/callerCandidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/WaauCallCandidate" },
+      "description": "Caller trickled ICE candidates for a group mesh peer pair."
+    },
+    "/waau_calls/{callId}/peers/{pairId}/calleeCandidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/WaauCallCandidate" },
+      "description": "Callee trickled ICE candidates for a group mesh peer pair."
     },
     "/waau_messages/{msgDocId}": {
       "schema": { "$ref": "#/entities/WaauMessage" },
