@@ -48,6 +48,15 @@ export interface Message {
 
 export type CallAction = 'RINGING' | 'ANSWERED' | 'HANGUP';
 
+export interface CallParticipant {
+  peerNrp: string;
+  peerName: string;
+  rank: string;
+  avatar: string;
+  remoteStream: MediaStream | null;
+  status: 'calling' | 'ringing' | 'connecting' | 'connected';
+}
+
 export interface Chat {
   id: string; // peerId or groupId
   isGroup: boolean;

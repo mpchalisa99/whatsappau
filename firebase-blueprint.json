@@ -49,15 +49,113 @@
       },
       "required": ["nrp", "name", "rank", "unit", "showOnline", "online", "updatedAt"]
     },
+    "DirectoryUser": {
+      "title": "DirectoryUser",
+      "description": "Registered NRP user record in the global automatic directory.",
+      "type": "object",
+      "properties": {
+        "nrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "rank": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "unit": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "avatar": {
+          "type": "string",
+          "maxLength": 30000
+        },
+        "statusText": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "showOnline": {
+          "type": "boolean"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["nrp", "name", "updatedAt"]
+    },
+    "DeviceToken": {
+      "title": "DeviceToken",
+      "description": "Device FCM push notification token and NRP registration record.",
+      "type": "object",
+      "properties": {
+        "nrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "token": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "fcmToken": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "rank": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "unit": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "showOnline": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["nrp", "updatedAt"]
+    },
     "WaauCall": {
       "title": "WaauCall",
-      "description": "Real-time WebRTC voice/video call signaling document with plain JSON offer/answer objects.",
+      "description": "Real-time WebRTC voice/video call signaling document supporting 1-on-1, mid-call video upgrade, and up to 4-participant mesh group calls.",
       "type": "object",
       "properties": {
         "callId": {
           "type": "string",
           "pattern": "^[a-zA-Z0-9_\\-]+$",
           "maxLength": 128
+        },
+        "roomId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "participants": {
+          "type": "array",
+          "description": "Bounded list of up to 4 6-digit NRPs participating in the call room."
         },
         "callerNrp": {
           "type": "string",
@@ -91,6 +189,12 @@
         "status": {
           "type": "string",
           "enum": ["ringing", "answered", "hangup"]
+        },
+        "renegotiateBy": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
         },
         "offer": {
           "type": "object",
@@ -221,6 +325,14 @@
     "/waau_profiles/{nrp}": {
       "schema": { "$ref": "#/entities/WaauProfile" },
       "description": "User NRP profiles, presence status, and FCM tokens."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/DirectoryUser" },
+      "description": "Registered NRP user directory entries."
+    },
+    "/device_tokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/DeviceToken" },
+      "description": "Registered NRP device tokens and active presence metadata."
     },
     "/waau_calls/{callId}": {
       "schema": { "$ref": "#/entities/WaauCall" },

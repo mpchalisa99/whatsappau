@@ -9,8 +9,13 @@ import {
   VolumeX,
   Shield,
   SwitchCamera,
+  UserPlus,
+  Users,
+  Search,
+  X,
 } from 'lucide-react';
-import { p2pManager } from '../utils/p2pManager';
+import { CallParticipant, UserProfile } from '../types';
+import { p2pManager, normalizeNrp } from '../utils/p2pManager';
 
 const TRANSPARENT_POSTER =
   'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
@@ -25,10 +30,126 @@ interface CallScreenProps {
   callStatus: 'calling' | 'ringing' | 'connecting' | 'connected';
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
+  participants?: CallParticipant[];
+  directoryPeers?: UserProfile[];
+  currentUserNrp?: string;
   darkMode: boolean;
   onSwitchCamera?: (targetFacing: 'user' | 'environment') => Promise<void> | void;
+  onUpgradeToVideo?: () => Promise<void> | void;
+  onAddParticipant?: (targetNrp: string) => Promise<{ ok: boolean; error?: string }>;
   onEndCall: () => void;
 }
+
+const getInitial = (name: string) => (name || 'P').trim().charAt(0).toUpperCase();
+
+interface PeerMediaTileProps {
+  participant: CallParticipant;
+  callType: 'voice' | 'video';
+}
+
+const PeerMediaTile: React.FC<PeerMediaTileProps> = ({ participant, callType }) => {
+  const tileVideoRef = useRef<HTMLVideoElement>(null);
+  const [hasVideoTrack, setHasVideoTrack] = useState(false);
+
+  useEffect(() => {
+    const stream = participant.remoteStream;
+    if (!stream) {
+      setHasVideoTrack(false);
+      return;
+    }
+
+    const syncVideo = () => {
+      const hasVideo = stream.getVideoTracks().some((t) => t.readyState === 'live');
+      setHasVideoTrack(hasVideo);
+      if (callType === 'video' && hasVideo && tileVideoRef.current) {
+        const el = tileVideoRef.current;
+        if (el.srcObject !== stream) {
+          el.srcObject = stream;
+        }
+        el.muted = true;
+        el.playsInline = true;
+        el.play().catch(() => {});
+      }
+    };
+
+    syncVideo();
+    stream.addEventListener('addtrack', syncVideo);
+    stream.addEventListener('removetrack', syncVideo);
+    return () => {
+      stream.removeEventListener('addtrack', syncVideo);
+      stream.removeEventListener('removetrack', syncVideo);
+    };
+  }, [participant.remoteStream, callType]);
+
+  const statusText =
+    participant.status === 'connected'
+      ? 'Terhubung'
+      : participant.status === 'ringing'
+      ? 'Berdering...'
+      : participant.status === 'connecting'
+      ? 'Menghubungkan...'
+      : 'Memanggil...';
+
+  return (
+    <div className="relative w-full h-full min-h-[120px] bg-[#111B21] rounded-2xl overflow-hidden border border-[#222D34] shadow-lg flex items-center justify-center">
+      {callType === 'video' && participant.remoteStream && hasVideoTrack ? (
+        <video
+          ref={tileVideoRef}
+          poster={TRANSPARENT_POSTER}
+          autoPlay
+          playsInline
+          muted
+          controls={false}
+          disablePictureInPicture
+          className="w-full h-full object-cover"
+        />
+      ) : (
+        <div className="flex flex-col items-center justify-center px-2 text-center">
+          {participant.avatar ? (
+            <img
+              src={participant.avatar}
+              alt={participant.peerName}
+              className="w-16 h-16 sm:w-20 sm:h-20 rounded-full object-cover border-2 border-[#00A884] mb-2"
+            />
+          ) : (
+            <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-2xl sm:text-3xl mb-2">
+              {getInitial(participant.peerName)}
+            </div>
+          )}
+          <span className="text-xs font-semibold text-white truncate max-w-[140px]">
+            {participant.peerName}
+          </span>
+          <span className="text-[10px] font-mono text-gray-400 tabular-nums">
+            NRP {participant.peerNrp}
+          </span>
+          <span
+            className={`mt-1 text-[10px] font-medium px-2 py-0.5 rounded-full ${
+              participant.status === 'connected'
+                ? 'bg-[#00A884]/15 text-[#25D366]'
+                : 'bg-amber-500/15 text-amber-300'
+            }`}
+          >
+            {statusText}
+          </span>
+        </div>
+      )}
+
+      {/* Bottom label overlay when showing video */}
+      {callType === 'video' && participant.remoteStream && hasVideoTrack && (
+        <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between pointer-events-none">
+          <span className="bg-black/65 backdrop-blur-xs text-white text-[11px] font-medium px-2 py-0.5 rounded-lg truncate max-w-[85%]">
+            {participant.peerName}
+          </span>
+          <span
+            className={`w-2 h-2 rounded-full flex-shrink-0 ${
+              participant.status === 'connected' ? 'bg-[#25D366]' : 'bg-amber-400 animate-pulse'
+            }`}
+          />
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const CallScreen: React.FC<CallScreenProps> = ({
   peerNrp,
@@ -39,7 +160,12 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   callStatus,
   localStream,
   remoteStream,
+  participants,
+  directoryPeers = [],
+  currentUserNrp = '',
   onSwitchCamera,
+  onUpgradeToVideo,
+  onAddParticipant,
   onEndCall,
 }) => {
   const [durationSeconds, setDurationSeconds] = useState(0);
@@ -48,19 +174,52 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   const [isSpeakerOn, setIsSpeakerOn] = useState(type === 'video');
   const [cameraFacing, setCameraFacing] = useState<'user' | 'environment'>('user');
   const [isSwitchingCamera, setIsSwitchingCamera] = useState(false);
+  const [isUpgradingVideo, setIsUpgradingVideo] = useState(false);
   const [audioBlocked, setAudioBlocked] = useState(false);
+
+  // Add-participant modal state
+  const [showAddParticipant, setShowAddParticipant] = useState(false);
+  const [participantSearch, setParticipantSearch] = useState('');
+  const [addingTargetNrp, setAddingTargetNrp] = useState<string | null>(null);
+  const [participantNotice, setParticipantNotice] = useState<string | null>(null);
 
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
+  const prevTypeRef = useRef(type);
 
   const effectiveRemoteStream = remoteStream || p2pManager.remoteStream;
+  const effectiveRemotePeers: CallParticipant[] =
+    participants && participants.length > 0
+      ? participants
+      : [
+          {
+            peerNrp,
+            peerName,
+            rank,
+            avatar,
+            remoteStream: effectiveRemoteStream,
+            status: callStatus,
+          },
+        ];
+  const isGroupGrid = effectiveRemotePeers.length >= 2;
+  const totalParticipants = 1 + effectiveRemotePeers.length;
+  const hasLocalVideoTrack = Boolean(localStream && localStream.getVideoTracks().length > 0);
+
+  // Auto-enable speaker when upgrading from voice to video
+  useEffect(() => {
+    if (prevTypeRef.current === 'voice' && type === 'video') {
+      setIsSpeakerOn(true);
+      setIsVideoOff(false);
+    }
+    prevTypeRef.current = type;
+  }, [type]);
 
   const playRemoteMedia = () => {
     const streamToPlay = remoteStream || p2pManager.remoteStream;
     if (!streamToPlay) return;
 
-    if (type === 'video' && remoteVideoRef.current) {
+    if (type === 'video' && !isGroupGrid && remoteVideoRef.current) {
       const videoElement = remoteVideoRef.current;
       if (videoElement.srcObject !== streamToPlay) {
         videoElement.srcObject = streamToPlay;
@@ -86,10 +245,10 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       if (audioElement.srcObject !== streamToPlay) {
         audioElement.srcObject = streamToPlay;
       }
-      audioElement.muted = type === 'video';
+      audioElement.muted = type === 'video' && !isGroupGrid;
       audioElement.volume = 1.0;
       (audioElement as any).playsInline = true;
-      if (type === 'voice') {
+      if (type === 'voice' || isGroupGrid) {
         audioElement
           .play()
           .then(() => setAudioBlocked(false))
@@ -102,13 +261,13 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   };
 
   useEffect(() => {
-    if (localVideoRef.current && localStream) {
+    if (localVideoRef.current && localStream && hasLocalVideoTrack) {
       localVideoRef.current.srcObject = localStream;
       localVideoRef.current.muted = true;
       localVideoRef.current.playsInline = true;
       localVideoRef.current.play().catch(() => {});
     }
-  }, [localStream, type]);
+  }, [localStream, type, isGroupGrid, hasLocalVideoTrack]);
 
   useEffect(() => {
     const streamToBind = remoteStream || p2pManager.remoteStream;
@@ -122,7 +281,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     return () => {
       streamToBind.removeEventListener('addtrack', handleAddTrack);
     };
-  }, [remoteStream, type, callStatus]);
+  }, [remoteStream, type, callStatus, isGroupGrid]);
 
   useEffect(() => {
     try {
@@ -142,6 +301,12 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     return () => clearInterval(interval);
   }, [callStatus]);
 
+  useEffect(() => {
+    if (!participantNotice) return;
+    const t = setTimeout(() => setParticipantNotice(null), 3500);
+    return () => clearTimeout(t);
+  }, [participantNotice]);
+
   const toggleMute = () => {
     if (localStream) {
       const nextMuted = !isMuted;
@@ -152,14 +317,30 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     }
   };
 
-  const toggleVideo = () => {
-    if (localStream) {
-      const nextOff = !isVideoOff;
-      localStream.getVideoTracks().forEach((track) => {
-        track.enabled = !nextOff;
-      });
-      setIsVideoOff(nextOff);
+  const handleUpgradeVideoClick = async () => {
+    if (isUpgradingVideo || !onUpgradeToVideo) return;
+    setIsUpgradingVideo(true);
+    try {
+      await onUpgradeToVideo();
+      setIsVideoOff(false);
+      setIsSpeakerOn(true);
+    } finally {
+      setIsUpgradingVideo(false);
     }
+  };
+
+  const toggleVideo = () => {
+    if (!localStream) return;
+    const videoTracks = localStream.getVideoTracks();
+    if (videoTracks.length === 0) {
+      void handleUpgradeVideoClick();
+      return;
+    }
+    const nextOff = !isVideoOff;
+    videoTracks.forEach((track) => {
+      track.enabled = !nextOff;
+    });
+    setIsVideoOff(nextOff);
   };
 
   const toggleSpeaker = () => {
@@ -174,6 +355,10 @@ export const CallScreen: React.FC<CallScreenProps> = ({
 
   const handleFlipCamera = async () => {
     if (isSwitchingCamera || !onSwitchCamera) return;
+    if (!hasLocalVideoTrack) {
+      await handleUpgradeVideoClick();
+      return;
+    }
     const nextFacing = cameraFacing === 'user' ? 'environment' : 'user';
     setIsSwitchingCamera(true);
     try {
@@ -184,13 +369,58 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     }
   };
 
+  const handleInvitePeer = async (target: UserProfile) => {
+    if (!onAddParticipant || addingTargetNrp) return;
+    setAddingTargetNrp(target.id);
+    try {
+      const res = await onAddParticipant(target.id);
+      if (res.ok) {
+        setParticipantNotice(`Mengundang ${target.name} (${target.id})...`);
+        setShowAddParticipant(false);
+        setParticipantSearch('');
+      } else {
+        setParticipantNotice(res.error || 'Gagal menambahkan peserta.');
+      }
+    } finally {
+      setAddingTargetNrp(null);
+    }
+  };
+
   const formatDuration = (totalSecs: number) => {
     const mins = Math.floor(totalSecs / 60);
     const secs = totalSecs % 60;
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
-  const getInitial = (name: string) => (name || 'P').trim().charAt(0).toUpperCase();
+  const activeNrpSet = new Set<string>([
+    normalizeNrp(currentUserNrp),
+    ...effectiveRemotePeers.map((p) => normalizeNrp(p.peerNrp)),
+  ]);
+
+  const inviteCandidates = directoryPeers
+    .filter((p) => {
+      const cleanId = normalizeNrp(p.id);
+      if (!cleanId || activeNrpSet.has(cleanId)) return false;
+      const q = participantSearch.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        p.name.toLowerCase().includes(q) ||
+        cleanId.includes(q) ||
+        (p.unit && p.unit.toLowerCase().includes(q))
+      );
+    })
+    .sort((a, b) => {
+      if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+
+  const headerTitle = isGroupGrid
+    ? `Panggilan Grup (${totalParticipants}/4)`
+    : peerName;
+
+  const headerSubtitle = isGroupGrid
+    ? effectiveRemotePeers.map((p) => p.peerName.split(' ')[0] || p.peerNrp).join(', ')
+    : `${rank} · NRP: ${peerNrp}`;
 
   return (
     <div
@@ -207,16 +437,37 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       <audio ref={remoteAudioRef} data-waau-call-media="true" autoPlay playsInline />
 
       {/* Top Header info */}
-      <div className="flex flex-col items-center pt-1 z-20 flex-shrink-0">
-        <div className="flex items-center gap-1.5 text-[11px] sm:text-xs text-[#00A884] font-semibold bg-[#00A884]/10 px-3 py-1 rounded-full mb-2 border border-[#00A884]/20">
-          <Shield className="w-3.5 h-3.5 flex-shrink-0" />
-          <span className="whitespace-nowrap">Panggilan Terenkripsi AES-256-GCM</span>
+      <div className="flex flex-col items-center pt-1 z-20 flex-shrink-0 w-full max-w-md mx-auto">
+        <div className="w-full flex items-center justify-between gap-2 mb-2">
+          <div className="flex items-center gap-1.5 text-[11px] sm:text-xs text-[#00A884] font-semibold bg-[#00A884]/10 px-2.5 py-1 rounded-full border border-[#00A884]/20 min-w-0">
+            <Shield className="w-3.5 h-3.5 flex-shrink-0" />
+            <span className="truncate">AES-256-GCM</span>
+          </div>
+
+          {onAddParticipant && totalParticipants < 4 && (
+            <button
+              type="button"
+              onClick={() => setShowAddParticipant(true)}
+              className="flex items-center gap-1.5 text-[11px] sm:text-xs font-semibold bg-[#202C33] hover:bg-[#2A3942] text-[#00A884] px-3 py-1 rounded-full border border-[#00A884]/35 transition-colors flex-shrink-0 active:scale-95"
+              title="Tambah Peserta Panggilan (Maks 4)"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              <span>+ Peserta ({totalParticipants}/4)</span>
+            </button>
+          )}
+          {totalParticipants >= 4 && (
+            <div className="flex items-center gap-1 text-[11px] font-semibold bg-[#202C33] text-gray-300 px-2.5 py-1 rounded-full border border-[#222D34] flex-shrink-0">
+              <Users className="w-3.5 h-3.5 text-[#00A884]" />
+              <span>4/4 Penuh</span>
+            </div>
+          )}
         </div>
+
         <h2 className="text-xl sm:text-2xl font-bold text-center tracking-tight truncate max-w-full px-2">
-          {peerName}
+          {headerTitle}
         </h2>
-        <p className="text-xs text-gray-400 mt-0.5 tabular-nums">
-          {rank} · NRP: {peerNrp}
+        <p className="text-xs text-gray-400 mt-0.5 tabular-nums truncate max-w-full px-2">
+          {headerSubtitle}
         </p>
         <p className="text-sm font-medium text-gray-200 mt-1 tabular-nums">
           {callStatus === 'calling' && 'Memanggil...'}
@@ -224,6 +475,11 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           {callStatus === 'connecting' && 'Menghubungkan audio P2P...'}
           {callStatus === 'connected' && formatDuration(durationSeconds)}
         </p>
+        {participantNotice && (
+          <span className="mt-1.5 text-[11px] font-medium text-[#25D366] bg-[#00A884]/15 border border-[#00A884]/30 px-3 py-0.5 rounded-full">
+            {participantNotice}
+          </span>
+        )}
         {audioBlocked && (
           <button
             type="button"
@@ -235,9 +491,44 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         )}
       </div>
 
-      {/* Center avatar or real video feed */}
+      {/* Center avatar / 1-on-1 video / multi-participant grid */}
       <div className="flex-1 min-h-0 flex items-center justify-center relative my-2.5 sm:my-4 overflow-hidden">
-        {type === 'video' ? (
+        {isGroupGrid ? (
+          <div className="w-full h-full max-w-md grid grid-cols-2 auto-rows-fr gap-2.5">
+            {effectiveRemotePeers.slice(0, 3).map((peer) => (
+              <PeerMediaTile key={peer.peerNrp} participant={peer} callType={type} />
+            ))}
+
+            {/* Local participant tile in group view */}
+            <div className="relative w-full h-full min-h-[120px] bg-[#111B21] rounded-2xl overflow-hidden border border-[#222D34] shadow-lg flex items-center justify-center">
+              {type === 'video' && !isVideoOff && localStream && hasLocalVideoTrack ? (
+                <video
+                  ref={localVideoRef}
+                  poster={TRANSPARENT_POSTER}
+                  autoPlay
+                  playsInline
+                  muted
+                  controls={false}
+                  disablePictureInPicture
+                  className={`w-full h-full object-cover ${cameraFacing === 'user' ? 'scale-x-[-1]' : ''}`}
+                />
+              ) : (
+                <div className="flex flex-col items-center justify-center px-2 text-center">
+                  <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-[#005C4B] text-white font-bold flex items-center justify-center text-xl mb-2 border-2 border-[#00A884]">
+                    Anda
+                  </div>
+                  <span className="text-xs font-semibold text-white">Saya</span>
+                  <span className="text-[10px] font-mono text-gray-400 tabular-nums">
+                    {currentUserNrp ? `NRP ${currentUserNrp}` : 'Lokal'}
+                  </span>
+                </div>
+              )}
+              <span className="absolute bottom-2 left-2 bg-black/65 text-white text-[11px] font-medium px-2 py-0.5 rounded-lg">
+                Anda
+              </span>
+            </div>
+          </div>
+        ) : type === 'video' ? (
           <div className="w-full h-full max-w-md bg-black rounded-3xl overflow-hidden relative border border-[#222D34] shadow-2xl flex items-center justify-center">
             {effectiveRemoteStream ? (
               <video
@@ -268,7 +559,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             )}
 
             {/* Picture-in-picture local camera stream */}
-            {!isVideoOff && localStream && (
+            {!isVideoOff && localStream && hasLocalVideoTrack && (
               <div className="absolute bottom-3 right-3 w-20 h-28 sm:w-28 sm:h-40 bg-gray-900 rounded-2xl border-2 border-white/25 overflow-hidden shadow-2xl">
                 <video
                   ref={localVideoRef}
@@ -317,7 +608,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       <div className="w-full max-w-md mx-auto bg-[#111B21]/95 border border-[#222D34] rounded-3xl px-3 sm:px-4 py-3.5 sm:py-4 flex flex-col items-center gap-3.5 z-20 flex-shrink-0 shadow-2xl">
         <div
           className={`w-full ${
-            type === 'video' ? 'grid grid-cols-4 gap-1.5' : 'grid grid-cols-2 gap-6 max-w-[220px] mx-auto'
+            type === 'video' ? 'grid grid-cols-4 gap-1.5' : 'grid grid-cols-3 gap-4 max-w-[280px] mx-auto'
           }`}
         >
           {/* Speaker */}
@@ -355,22 +646,42 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             </button>
           )}
 
-          {/* Video Call Only: Kamera On/Off */}
-          {type === 'video' && (
+          {/* Voice Call: Upgrade ke Video | Video Call: Kamera On/Off */}
+          {type === 'voice' ? (
+            <button
+              type="button"
+              onClick={handleUpgradeVideoClick}
+              disabled={isUpgradingVideo || !onUpgradeToVideo}
+              className="flex flex-col items-center gap-1 min-w-0 group disabled:opacity-60"
+              title="Aktifkan Video"
+            >
+              <span className="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-[#202C33] text-white hover:bg-[#2A3942] flex items-center justify-center transition-all shadow-md active:scale-95">
+                <Video className="w-5 h-5 sm:w-6 sm:h-6" />
+              </span>
+              <span className="text-[11px] font-medium text-gray-300 truncate max-w-full">
+                {isUpgradingVideo ? 'Memuat...' : 'Kamera'}
+              </span>
+            </button>
+          ) : (
             <button
               type="button"
               onClick={toggleVideo}
-              className="flex flex-col items-center gap-1 min-w-0 group"
-              title={isVideoOff ? 'Nyalakan Kamera' : 'Matikan Kamera'}
+              disabled={isUpgradingVideo}
+              className="flex flex-col items-center gap-1 min-w-0 group disabled:opacity-60"
+              title={!hasLocalVideoTrack || isVideoOff ? 'Nyalakan Kamera' : 'Matikan Kamera'}
             >
               <span
                 className={`w-12 h-12 sm:w-14 sm:h-14 rounded-full flex items-center justify-center transition-all shadow-md active:scale-95 ${
-                  isVideoOff
+                  !hasLocalVideoTrack || isVideoOff
                     ? 'bg-white text-[#111B21]'
                     : 'bg-[#202C33] text-white hover:bg-[#2A3942]'
                 }`}
               >
-                {isVideoOff ? <VideoOff className="w-5 h-5 sm:w-6 sm:h-6" /> : <Video className="w-5 h-5 sm:w-6 sm:h-6" />}
+                {!hasLocalVideoTrack || isVideoOff ? (
+                  <VideoOff className="w-5 h-5 sm:w-6 sm:h-6" />
+                ) : (
+                  <Video className="w-5 h-5 sm:w-6 sm:h-6" />
+                )}
               </span>
               <span className="text-[11px] font-medium text-gray-300 truncate max-w-full">Kamera</span>
             </button>
@@ -409,6 +720,108 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           <span>Akhiri Panggilan</span>
         </button>
       </div>
+
+      {/* Add Participant Picker Modal (from Registered NRP Directory) */}
+      {showAddParticipant && (
+        <div
+          className="fixed inset-0 z-[100] bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setShowAddParticipant(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-[#111B21] border border-[#222D34] rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[80dvh]"
+          >
+            <div className="px-4 py-3 bg-[#202C33] border-b border-[#222D34] flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-white">Tambah Peserta Panggilan</h3>
+                <p className="text-[11px] text-gray-400">
+                  Pilih rekan dari direktori NRP (maksimal 4 orang)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddParticipant(false)}
+                className="p-1.5 rounded-full hover:bg-[#2A3942] text-gray-300"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3 border-b border-[#222D34]">
+              <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-[#202C33] border border-[#374248]">
+                <Search className="w-4 h-4 text-gray-400 flex-shrink-0" />
+                <input
+                  type="text"
+                  placeholder="Cari nama atau 6 digit NRP..."
+                  value={participantSearch}
+                  onChange={(e) => setParticipantSearch(e.target.value)}
+                  className="bg-transparent text-sm text-white w-full focus:outline-none placeholder-gray-400"
+                />
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-[#222D34]">
+              {inviteCandidates.length === 0 ? (
+                <div className="py-10 px-4 text-center text-xs text-gray-400">
+                  Tidak ada rekan lain di direktori NRP yang tersedia untuk ditambahkan.
+                </div>
+              ) : (
+                inviteCandidates.map((peer) => (
+                  <button
+                    key={peer.id}
+                    type="button"
+                    disabled={addingTargetNrp === peer.id}
+                    onClick={() => handleInvitePeer(peer)}
+                    className="w-full flex items-center justify-between gap-3 px-4 py-3 hover:bg-[#202C33] transition-colors text-left disabled:opacity-60"
+                  >
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <div className="relative flex-shrink-0">
+                        {peer.avatar ? (
+                          <img
+                            src={peer.avatar}
+                            alt={peer.name}
+                            className="w-10 h-10 rounded-full object-cover border border-gray-700"
+                          />
+                        ) : (
+                          <div className="w-10 h-10 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-sm">
+                            {getInitial(peer.name)}
+                          </div>
+                        )}
+                        <span
+                          className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-[#111B21] ${
+                            peer.isOnline ? 'bg-[#25D366]' : 'bg-gray-500'
+                          }`}
+                        />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-semibold text-white truncate">
+                            {peer.name}
+                          </span>
+                          <span
+                            className={`text-[10px] font-semibold flex-shrink-0 ${
+                              peer.isOnline ? 'text-[#25D366]' : 'text-gray-400'
+                            }`}
+                          >
+                            {peer.isOnline ? 'Online' : 'Offline'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-gray-400 font-mono truncate">
+                          NRP {peer.id} · {peer.unit || peer.rank || 'TNI AU'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <span className="px-3 py-1.5 rounded-full bg-[#00A884] text-white text-xs font-semibold flex-shrink-0">
+                      {addingTargetNrp === peer.id ? 'Memanggil...' : 'Undang'}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

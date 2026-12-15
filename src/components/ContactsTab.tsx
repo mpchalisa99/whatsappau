@@ -34,7 +34,12 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
   const effectiveQuery = (externalSearchQuery || searchQuery).toLowerCase().trim();
 
   const filteredContacts = [...contacts]
-    .sort((a, b) => a.name.localeCompare(b.name))
+    .sort((a, b) => {
+      const aOn = onlinePeers[a.id] ?? a.isOnline ?? false;
+      const bOn = onlinePeers[b.id] ?? b.isOnline ?? false;
+      if (aOn !== bOn) return aOn ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    })
     .filter((c) => {
       if (!effectiveQuery) return true;
       return (
@@ -136,7 +141,7 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
               : 'bg-gray-50 border-gray-100 text-gray-500'
           }`}
         >
-          Kontak di WhatsappAU ({filteredContacts.length})
+          Direktori &amp; Kontak WhatsappAU ({filteredContacts.length})
         </div>
 
         {/* Contacts List */}
@@ -144,10 +149,10 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
           <div className="flex flex-col items-center justify-center py-14 px-6 text-center text-gray-400">
             <Users className="w-11 h-11 text-gray-600 mb-3" />
             <p className="text-sm font-medium text-gray-300">
-              {searchQuery ? 'Kontak tidak ditemukan' : 'Belum ada kontak tersimpan'}
+              {searchQuery ? 'NRP atau kontak tidak ditemukan' : 'Memuat direktori NRP terdaftar...'}
             </p>
             <p className="text-xs mt-1 text-gray-500">
-              Tambahkan rekan melalui 6 digit NRP atau pindai QR Code.
+              Semua pengguna NRP terdaftar muncul otomatis atau tambahkan rekan via NRP / QR Code.
             </p>
           </div>
         ) : (
@@ -175,19 +180,35 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
                           {getInitial(c.name)}
                         </div>
                       )}
-                      {isOnline && (
-                        <span className="absolute bottom-0 right-0 w-3.5 h-3.5 bg-[#25D366] border-2 border-white dark:border-[#111B21] rounded-full" />
-                      )}
+                      <span
+                        className={`absolute bottom-0 right-0 w-3.5 h-3.5 border-2 border-white dark:border-[#111B21] rounded-full ${
+                          isOnline ? 'bg-[#25D366]' : 'bg-gray-500'
+                        }`}
+                      />
                     </div>
 
                     <div className="min-w-0 flex-1">
-                      <h4
-                        className={`text-[15px] font-semibold truncate ${
-                          darkMode ? 'text-[#E9EDEF]' : 'text-[#111B21]'
-                        }`}
-                      >
-                        {c.name}
-                      </h4>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <h4
+                          className={`text-[15px] font-semibold truncate ${
+                            darkMode ? 'text-[#E9EDEF]' : 'text-[#111B21]'
+                          }`}
+                        >
+                          {c.name}
+                        </h4>
+                        <span
+                          className={`inline-flex items-center gap-1 text-[10px] font-semibold flex-shrink-0 ${
+                            isOnline ? 'text-[#25D366]' : 'text-gray-400'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              isOnline ? 'bg-[#25D366]' : 'bg-gray-500'
+                            }`}
+                          />
+                          {isOnline ? 'Online' : 'Offline'}
+                        </span>
+                      </div>
                       <div className="flex items-center gap-1.5 text-xs text-gray-400 mt-0.5 truncate">
                         <span className="font-mono tabular-nums text-[#00A884]">NRP {c.id}</span>
                         <span aria-hidden="true">·</span>

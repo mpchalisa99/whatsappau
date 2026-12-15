@@ -33,6 +33,7 @@ import {
   Ban,
   ChevronUp,
   ChevronDown,
+  Share2,
 } from 'lucide-react';
 
 interface ChatRoomProps {
@@ -571,30 +572,56 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     setIsRecording(false);
   };
 
+  const inferMimeType = (fileName: string, mimeType?: string): string => {
+    if (mimeType && mimeType.trim() && mimeType !== 'application/octet-stream') {
+      return mimeType.trim();
+    }
+    const ext = (fileName.split('.').pop() || '').toLowerCase();
+    const map: Record<string, string> = {
+      pdf: 'application/pdf',
+      doc: 'application/msword',
+      docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      xls: 'application/vnd.ms-excel',
+      xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      ppt: 'application/vnd.ms-powerpoint',
+      pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      txt: 'text/plain',
+      csv: 'text/csv',
+      zip: 'application/zip',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      png: 'image/png',
+      webp: 'image/webp',
+      mp3: 'audio/mpeg',
+      m4a: 'audio/mp4',
+      ogg: 'audio/ogg',
+      webm: 'audio/webm',
+    };
+    return map[ext] || mimeType || 'application/octet-stream';
+  };
+
+  const resolveBase64Payload = async (dataUrl: string): Promise<string> => {
+    if (dataUrl.startsWith('data:')) return dataUrl;
+    const resp = await fetch(dataUrl);
+    const blob = await resp.blob();
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as string);
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+  };
+
   // Enhanced Download / Save file helper for AndroidBridge.saveFile / saveBase64File
   const handleDownloadFile = async (dataUrl?: string, fileName?: string, mimeType?: string) => {
     if (!dataUrl) return;
     const name = fileName || 'whatsappau_file';
-    const type = mimeType || 'application/octet-stream';
+    const type = inferMimeType(name, mimeType);
     const bridge = (window as any).AndroidBridge;
 
     if (bridge && (typeof bridge.saveFile === 'function' || typeof bridge.saveBase64File === 'function')) {
       try {
-        let base64Data = dataUrl;
-        if (!base64Data.startsWith('data:')) {
-          try {
-            const resp = await fetch(dataUrl);
-            const blob = await resp.blob();
-            base64Data = await new Promise<string>((resolve, reject) => {
-              const reader = new FileReader();
-              reader.onload = () => resolve(reader.result as string);
-              reader.onerror = reject;
-              reader.readAsDataURL(blob);
-            });
-          } catch (e) {
-            console.warn('Failed converting file URL to base64 for AndroidBridge:', e);
-          }
-        }
+        const base64Data = await resolveBase64Payload(dataUrl).catch(() => dataUrl);
         if (typeof bridge.saveFile === 'function') {
           bridge.saveFile(base64Data, name, type);
         } else {
@@ -612,6 +639,71 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+  };
+
+  // Native Android Open File via FileProvider + Intent.ACTION_VIEW
+  const handleOpenFile = async (dataUrl?: string, fileName?: string, mimeType?: string) => {
+    if (!dataUrl) return;
+    const name = fileName || 'whatsappau_dokumen';
+    const type = inferMimeType(name, mimeType);
+    const bridge = (window as any).AndroidBridge;
+
+    if (bridge && typeof bridge.openFileFromBase64 === 'function') {
+      try {
+        const base64Data = await resolveBase64Payload(dataUrl).catch(() => dataUrl);
+        bridge.openFileFromBase64(base64Data, name, type);
+        return;
+      } catch (err) {
+        console.warn('AndroidBridge openFileFromBase64 error:', err);
+      }
+    }
+
+    try {
+      const resp = await fetch(dataUrl);
+      const blob = await resp.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const opened = window.open(blobUrl, '_blank', 'noopener,noreferrer');
+      if (!opened) {
+        await handleDownloadFile(dataUrl, name, type);
+      }
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    } catch {
+      await handleDownloadFile(dataUrl, name, type);
+    }
+  };
+
+  // Native Android Share File via FileProvider + Intent.ACTION_SEND
+  const handleShareFile = async (dataUrl?: string, fileName?: string, mimeType?: string) => {
+    if (!dataUrl) return;
+    const name = fileName || 'whatsappau_file';
+    const type = inferMimeType(name, mimeType);
+    const bridge = (window as any).AndroidBridge;
+
+    if (bridge && typeof bridge.shareFileFromBase64 === 'function') {
+      try {
+        const base64Data = await resolveBase64Payload(dataUrl).catch(() => dataUrl);
+        bridge.shareFileFromBase64(base64Data, name, type);
+        return;
+      } catch (err) {
+        console.warn('AndroidBridge shareFileFromBase64 error:', err);
+      }
+    }
+
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        const resp = await fetch(dataUrl);
+        const blob = await resp.blob();
+        const file = new File([blob], name, { type });
+        if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+          await navigator.share({ title: name, files: [file] });
+          return;
+        }
+      } catch (err) {
+        console.warn('Web Share API error:', err);
+      }
+    }
+
+    await handleDownloadFile(dataUrl, name, type);
   };
 
   const reactionEmojis = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🫡'];
@@ -1349,6 +1441,22 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               )}
               <button
                 type="button"
+                data-waau-file-action="share"
+                onClick={() =>
+                  handleShareFile(
+                    previewImageMsg.mediaUrl,
+                    previewImageMsg.fileName || `foto_${previewImageMsg.id}.jpg`,
+                    previewImageMsg.mimeType || 'image/jpeg'
+                  )
+                }
+                className="min-w-[44px] min-h-[44px] rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center"
+                title="Bagikan ke Aplikasi Lain"
+              >
+                <Share2 className="w-5 h-5" />
+              </button>
+              <button
+                type="button"
+                data-waau-file-action="save"
                 onClick={() =>
                   handleDownloadFile(previewImageMsg.mediaUrl, previewImageMsg.fileName, previewImageMsg.mimeType)
                 }
@@ -1502,46 +1610,114 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                             }}
                           />
                         </div>
-                        <div className="flex items-center justify-between pt-1">
+                        <div className="flex items-center justify-between gap-2 pt-1">
                           <span className="text-[11px] text-gray-400 font-mono">{msg.fileSize || ''}</span>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDownloadFile(msg.mediaUrl, msg.fileName, msg.mimeType);
-                            }}
-                            className="flex items-center gap-1 text-[11px] text-[#00A884] hover:underline font-semibold"
-                            title="Simpan / Unduh ke HP"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                            <span>Simpan Foto</span>
-                          </button>
+                          <div className="flex items-center gap-3">
+                            <button
+                              type="button"
+                              data-waau-file-action="open"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleOpenFile(
+                                  msg.mediaUrl,
+                                  msg.fileName || `foto_${msg.id}.jpg`,
+                                  msg.mimeType || 'image/jpeg'
+                                );
+                              }}
+                              className="flex items-center gap-1 text-[11px] text-[#00A884] hover:underline font-semibold"
+                              title="Buka di Aplikasi Lain"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>Buka</span>
+                            </button>
+                            <button
+                              type="button"
+                              data-waau-file-action="share"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleShareFile(
+                                  msg.mediaUrl,
+                                  msg.fileName || `foto_${msg.id}.jpg`,
+                                  msg.mimeType || 'image/jpeg'
+                                );
+                              }}
+                              className="flex items-center gap-1 text-[11px] text-[#00A884] hover:underline font-semibold"
+                              title="Bagikan Foto"
+                            >
+                              <Share2 className="w-3.5 h-3.5" />
+                              <span>Bagikan</span>
+                            </button>
+                            <button
+                              type="button"
+                              data-waau-file-action="save"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleDownloadFile(msg.mediaUrl, msg.fileName, msg.mimeType);
+                              }}
+                              className="flex items-center gap-1 text-[11px] text-[#00A884] hover:underline font-semibold"
+                              title="Simpan / Unduh ke HP"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Simpan</span>
+                            </button>
+                          </div>
                         </div>
                       </div>
                     ) : null}
 
-                    {/* 2. Real Document Type */}
+                    {/* 2. Real Document Type (Tap card to open natively, Share & Save buttons alongside) */}
                     {msg.type === 'document' ? (
-                      <div className="flex items-center gap-3 p-2.5 rounded-xl bg-black/10 dark:bg-white/5 my-1 border border-black/5 dark:border-white/5">
-                        <div className="w-10 h-10 rounded-xl bg-purple-600 text-white flex items-center justify-center flex-shrink-0">
-                          <FileText className="w-5 h-5" />
-                        </div>
-                        <div className="flex-1 min-w-0 pr-2">
-                          <h4 className="font-bold text-xs truncate">{msg.fileName || msg.text}</h4>
-                          <p className="text-[10px] text-gray-400 font-mono mt-0.5">{msg.fileSize || 'Dokumen'}</p>
+                      <div className="flex items-center gap-2 p-2.5 rounded-xl bg-black/10 dark:bg-white/5 my-1 border border-black/5 dark:border-white/5">
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          data-waau-file-action="open"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (msg.mediaUrl) {
+                              void handleOpenFile(msg.mediaUrl, msg.fileName || msg.text, msg.mimeType);
+                            }
+                          }}
+                          className="flex items-center gap-3 flex-1 min-w-0 cursor-pointer active:opacity-80"
+                          title="Ketuk untuk membuka dokumen"
+                        >
+                          <div className="w-10 h-10 rounded-xl bg-purple-600 text-white flex items-center justify-center flex-shrink-0">
+                            <FileText className="w-5 h-5" />
+                          </div>
+                          <div className="flex-1 min-w-0 pr-1">
+                            <h4 className="font-bold text-xs truncate">{msg.fileName || msg.text}</h4>
+                            <p className="text-[10px] text-gray-400 font-mono mt-0.5 truncate">
+                              {msg.fileSize || 'Dokumen'} · Ketuk buka
+                            </p>
+                          </div>
                         </div>
                         {msg.mediaUrl && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDownloadFile(msg.mediaUrl, msg.fileName, msg.mimeType);
-                            }}
-                            className="p-2 rounded-full bg-[#00A884] text-white hover:bg-[#008f72] flex-shrink-0 shadow"
-                            title="Unduh Dokumen ke HP"
-                          >
-                            <Download className="w-4 h-4" />
-                          </button>
+                          <div className="flex items-center gap-1.5 flex-shrink-0">
+                            <button
+                              type="button"
+                              data-waau-file-action="share"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleShareFile(msg.mediaUrl, msg.fileName || msg.text, msg.mimeType);
+                              }}
+                              className="p-2 rounded-full bg-[#202C33] text-[#00A884] hover:bg-[#2A3942] border border-[#00A884]/30 flex-shrink-0 shadow"
+                              title="Bagikan Dokumen ke Aplikasi Lain"
+                            >
+                              <Share2 className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              data-waau-file-action="save"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleDownloadFile(msg.mediaUrl, msg.fileName || msg.text, msg.mimeType);
+                              }}
+                              className="p-2 rounded-full bg-[#00A884] text-white hover:bg-[#008f72] flex-shrink-0 shadow"
+                              title="Unduh Dokumen ke HP"
+                            >
+                              <Download className="w-4 h-4" />
+                            </button>
+                          </div>
                         )}
                       </div>
                     ) : null}
@@ -1568,14 +1744,34 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       </div>
                     ) : null}
 
-                    {/* 4. Real Voice Note Type (Custom WhatsApp Player) */}
+                    {/* 4. Real Voice Note Type (Custom WhatsApp Player + Share) */}
                     {msg.type === 'voice' && (
-                      <VoiceNotePlayer
-                        mediaUrl={msg.mediaUrl}
-                        duration={msg.duration}
-                        isMe={isMe}
-                        darkMode={darkMode}
-                      />
+                      <div className="flex items-center gap-2">
+                        <VoiceNotePlayer
+                          mediaUrl={msg.mediaUrl}
+                          duration={msg.duration}
+                          isMe={isMe}
+                          darkMode={darkMode}
+                        />
+                        {msg.mediaUrl && (
+                          <button
+                            type="button"
+                            data-waau-file-action="share"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleShareFile(
+                                msg.mediaUrl,
+                                msg.fileName || `pesan_suara_${msg.id}.webm`,
+                                msg.mimeType || 'audio/webm'
+                              );
+                            }}
+                            className="w-7 h-7 rounded-full flex items-center justify-center text-[#00A884] hover:bg-black/10 dark:hover:bg-white/10 flex-shrink-0"
+                            title="Bagikan Audio"
+                          >
+                            <Share2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                     )}
 
                     {/* 5. Plain Text Message */}

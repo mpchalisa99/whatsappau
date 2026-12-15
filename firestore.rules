@@ -65,6 +65,76 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Global NRP user directory collection
+    function isValidDirectoryUser(data) {
+      return data.keys().hasAll(['nrp', 'name', 'updatedAt'])
+        && data.keys().hasOnly([
+          'nrp', 'name', 'rank', 'unit', 'avatar', 'statusText',
+          'showOnline', 'online', 'updatedAt'
+        ])
+        && isValidNrp(data.nrp)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && (!('rank' in data) || (data.rank is string && data.rank.size() <= 60))
+        && (!('unit' in data) || (data.unit is string && data.unit.size() <= 80))
+        && (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 30000))
+        && (!('statusText' in data) || (data.statusText is string && data.statusText.size() <= 200))
+        && (!('showOnline' in data) || data.showOnline is bool)
+        && (!('online' in data) || data.online is bool)
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if resource.data.keys().size() > 0;
+      allow create: if isValidNrp(userId)
+        && isValidDirectoryUser(incoming())
+        && incoming().nrp == userId;
+      allow update: if isValidNrp(userId)
+        && isValidDirectoryUser(incoming())
+        && incoming().nrp == userId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'nrp', 'name', 'rank', 'unit', 'avatar', 'statusText',
+          'showOnline', 'online', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Device tokens & NRP presence collection
+    function isValidDeviceToken(data) {
+      return data.keys().hasAll(['nrp', 'updatedAt'])
+        && data.keys().hasOnly([
+          'nrp', 'token', 'fcmToken', 'name', 'rank', 'unit',
+          'online', 'showOnline', 'updatedAt'
+        ])
+        && isValidNrp(data.nrp)
+        && (!('token' in data) || (data.token is string && data.token.size() <= 512))
+        && (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() <= 512))
+        && (!('name' in data) || (data.name is string && data.name.size() <= 100))
+        && (!('rank' in data) || (data.rank is string && data.rank.size() <= 60))
+        && (!('unit' in data) || (data.unit is string && data.unit.size() <= 80))
+        && (!('online' in data) || data.online is bool)
+        && (!('showOnline' in data) || data.showOnline is bool)
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    match /device_tokens/{tokenId} {
+      allow get: if isValidId(tokenId);
+      allow list: if resource.data.keys().size() > 0;
+      allow create: if isValidNrp(tokenId)
+        && isValidDeviceToken(incoming())
+        && incoming().nrp == tokenId;
+      allow update: if isValidNrp(tokenId)
+        && isValidDeviceToken(incoming())
+        && incoming().nrp == tokenId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'nrp', 'token', 'fcmToken', 'name', 'rank', 'unit',
+          'online', 'showOnline', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
     // WebRTC call signaling documents with plain JSON offer/answer maps
     function isValidSdpMap(desc, expectedType) {
       return desc is map
@@ -91,17 +161,27 @@ service cloud.firestore {
         ));
     }
 
+    function isValidParticipantsArray(arr) {
+      return arr is list
+        && arr.size() >= 2
+        && arr.size() <= 4
+        && isValidNrp(arr[0]);
+    }
+
     function isValidCall(data) {
       return data.keys().hasAll([
           'callId', 'callerNrp', 'calleeNrp', 'callerName', 'callerRank',
           'callType', 'status', 'offer', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'callId', 'callerNrp', 'calleeNrp', 'callerName', 'callerRank', 'callerAvatar',
-          'callType', 'status', 'offer', 'answer', 'callerIce', 'calleeIce',
+          'callId', 'roomId', 'participants', 'callerNrp', 'calleeNrp',
+          'callerName', 'callerRank', 'callerAvatar', 'callType', 'status',
+          'renegotiateBy', 'offer', 'answer', 'callerIce', 'calleeIce',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.callId)
+        && (!('roomId' in data) || isValidId(data.roomId))
+        && (!('participants' in data) || isValidParticipantsArray(data.participants))
         && isValidNrp(data.callerNrp)
         && isValidNrp(data.calleeNrp)
         && data.callerNrp != data.calleeNrp
@@ -110,6 +190,7 @@ service cloud.firestore {
         && (!('callerAvatar' in data) || (data.callerAvatar is string && data.callerAvatar.size() <= 30000))
         && data.callType in ['voice', 'video']
         && data.status in ['ringing', 'answered', 'hangup']
+        && (!('renegotiateBy' in data) || isValidNrp(data.renegotiateBy))
         && isValidSdpMap(data.offer, 'offer')
         && (!('answer' in data) || isValidSdpMap(data.answer, 'answer'))
         && (!('callerIce' in data) || isValidIceArray(data.callerIce))
@@ -131,7 +212,7 @@ service cloud.firestore {
 
     match /waau_calls/{callId} {
       allow get: if isValidId(callId);
-      allow list: if resource.data.calleeNrp is string;
+      allow list: if resource.data.calleeNrp is string || resource.data.roomId is string;
       allow create: if isValidId(callId)
         && isValidCall(incoming())
         && incoming().callId == callId
@@ -144,7 +225,7 @@ service cloud.firestore {
         && incoming().callId == existing().callId
         && incoming().callerNrp == existing().callerNrp
         && incoming().calleeNrp == existing().calleeNrp
-        && incoming().callType == existing().callType
+        && (incoming().callType == existing().callType || (existing().callType == 'voice' && incoming().callType == 'video'))
         && incoming().createdAt == existing().createdAt
         && (
           // Action: Callee sends plain JSON Answer and marks answered
@@ -160,15 +241,19 @@ service cloud.firestore {
           ((existing().status == 'ringing' || existing().status == 'answered')
             && incoming().status == existing().status
             && incoming().diff(existing()).affectedKeys().hasOnly(['calleeIce', 'updatedAt'])) ||
-          // Action: ICE restart re-offer
+          // Action: ICE restart or mid-call voice-to-video upgrade re-offer
           ((existing().status == 'ringing' || existing().status == 'answered')
             && incoming().status == existing().status
-            && incoming().diff(existing()).affectedKeys().hasOnly(['offer', 'updatedAt'])) ||
-          // Action: ICE restart re-answer
+            && incoming().diff(existing()).affectedKeys().hasOnly(['offer', 'callType', 'renegotiateBy', 'updatedAt'])) ||
+          // Action: Renegotiation / ICE restart re-answer
           (existing().status == 'answered'
             && incoming().status == 'answered'
             && 'answer' in incoming()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['answer', 'updatedAt'])) ||
+            && incoming().diff(existing()).affectedKeys().hasOnly(['answer', 'callType', 'renegotiateBy', 'updatedAt'])) ||
+          // Action: Update mesh group room participants list (max 4)
+          ((existing().status == 'ringing' || existing().status == 'answered')
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['roomId', 'participants', 'updatedAt'])) ||
           // Action: Caller or Callee hangs up
           (incoming().status == 'hangup'
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))

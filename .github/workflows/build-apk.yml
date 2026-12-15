@@ -1150,6 +1150,10 @@ jobs:
                     }
                   }
 
+                  if (e.target && e.target.closest && e.target.closest("[data-waau-file-action]")) {
+                    return;
+                  }
+
                   const docCard = e.target.closest("button, [role=button], a, div");
                   if (docCard && window.AndroidBridge && typeof window.AndroidBridge.saveFile === "function") {
                     const rawCardText = (docCard.innerText || "").trim();
@@ -1350,6 +1354,17 @@ jobs:
           </resources>
           EOF
 
+          mkdir -p android/app/src/main/res/xml
+          cat << 'EOF' > android/app/src/main/res/xml/file_paths.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths xmlns:android="http://schemas.android.com/apk/res/android">
+              <cache-path name="cache" path="." />
+              <external-cache-path name="external_cache" path="." />
+              <files-path name="files" path="." />
+              <external-files-path name="external_files" path="." />
+          </paths>
+          EOF
+
           python3 - << 'EOF'
           import xml.etree.ElementTree as ET
 
@@ -1442,6 +1457,44 @@ jobs:
                   tc_filter = ET.SubElement(tc_srv, "intent-filter")
                   tc_action = ET.SubElement(tc_filter, "action")
                   tc_action.set(ns + "name", "android.telecom.ConnectionService")
+
+              fp_name = "androidx.core.content.FileProvider"
+              fp_el = None
+              for prov in app.findall("provider"):
+                  if prov.get(ns + "name") == fp_name:
+                      fp_el = prov
+                      break
+              if fp_el is None:
+                  fp_el = ET.SubElement(app, "provider")
+                  fp_el.set(ns + "name", fp_name)
+              fp_el.set(ns + "authorities", "${applicationId}.fileprovider")
+              fp_el.set(ns + "exported", "false")
+              fp_el.set(ns + "grantUriPermissions", "true")
+              meta_el = None
+              for md in fp_el.findall("meta-data"):
+                  if md.get(ns + "name") == "android.support.FILE_PROVIDER_PATHS":
+                      meta_el = md
+                      break
+              if meta_el is None:
+                  meta_el = ET.SubElement(fp_el, "meta-data")
+                  meta_el.set(ns + "name", "android.support.FILE_PROVIDER_PATHS")
+              meta_el.set(ns + "resource", "@xml/file_paths")
+
+          queries = root.find("queries")
+          if queries is None:
+              queries = ET.SubElement(root, "queries")
+          existing_query_actions = {
+              act.get(ns + "name")
+              for intent_el in queries.findall("intent")
+              for act in intent_el.findall("action")
+          }
+          for q_action in ["android.intent.action.VIEW", "android.intent.action.SEND"]:
+              if q_action not in existing_query_actions:
+                  q_intent = ET.SubElement(queries, "intent")
+                  q_act = ET.SubElement(q_intent, "action")
+                  q_act.set(ns + "name", q_action)
+                  q_data = ET.SubElement(q_intent, "data")
+                  q_data.set(ns + "mimeType", "*/*")
 
           ET.indent(tree, space="    ")
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
@@ -2342,6 +2395,7 @@ jobs:
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
           import android.app.PendingIntent;
+          import android.content.ActivityNotFoundException;
           import android.content.ContentResolver;
           import android.content.ContentValues;
           import android.content.Context;
@@ -2367,6 +2421,7 @@ jobs:
           import android.webkit.DownloadListener;
           import android.webkit.GeolocationPermissions;
           import android.webkit.JavascriptInterface;
+          import android.webkit.MimeTypeMap;
           import android.webkit.PermissionRequest;
           import android.webkit.URLUtil;
           import android.webkit.WebSettings;
@@ -2378,6 +2433,7 @@ jobs:
           import androidx.core.app.ActivityCompat;
           import androidx.core.app.NotificationCompat;
           import androidx.core.content.ContextCompat;
+          import androidx.core.content.FileProvider;
           import androidx.core.view.WindowCompat;
           import androidx.core.view.WindowInsetsControllerCompat;
           import com.getcapacitor.BridgeActivity;
@@ -3145,6 +3201,164 @@ jobs:
                           final String errMsg = e.getMessage();
                           runOnUiThread(() ->
                               Toast.makeText(MainActivity.this, "Gagal simpan dokumen: " + errMsg, Toast.LENGTH_LONG).show()
+                          );
+                          return "ERROR:" + errMsg;
+                      }
+                  }
+
+                  private String sanitizeBridgeFileName(String fileName) {
+                      StringBuilder sb = new StringBuilder();
+                      if (fileName != null) {
+                          for (int i = 0; i < fileName.length(); i++) {
+                              char ch = fileName.charAt(i);
+                              boolean forbidden = (ch == '/') || (ch == ':') || (ch == '*') || (ch == '?') || (ch == '<') || (ch == '>') || (ch == '|') || ((int) ch == 92) || ((int) ch == 34);
+                              if (forbidden) {
+                                  sb.append('_');
+                              } else {
+                                  sb.append(ch);
+                              }
+                          }
+                      }
+                      String safeName = sb.toString().trim();
+                      if (safeName.isEmpty()) {
+                          safeName = "WhatsappAU_File_" + System.currentTimeMillis();
+                      }
+                      return safeName;
+                  }
+
+                  private String resolveBridgeMimeType(String safeName, String mimeType) {
+                      String rawMime = mimeType != null ? mimeType.trim() : "";
+                      if (!rawMime.isEmpty() && !"application/octet-stream".equalsIgnoreCase(rawMime)) {
+                          return rawMime;
+                      }
+                      int dotIdx = safeName.lastIndexOf('.');
+                      if (dotIdx >= 0 && dotIdx < safeName.length() - 1) {
+                          String ext = safeName.substring(dotIdx + 1).toLowerCase();
+                          if ("pdf".equals(ext)) return "application/pdf";
+                          if ("doc".equals(ext)) return "application/msword";
+                          if ("docx".equals(ext)) return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+                          if ("xls".equals(ext)) return "application/vnd.ms-excel";
+                          if ("xlsx".equals(ext)) return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+                          if ("ppt".equals(ext)) return "application/vnd.ms-powerpoint";
+                          if ("pptx".equals(ext)) return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+                          if ("txt".equals(ext)) return "text/plain";
+                          if ("csv".equals(ext)) return "text/csv";
+                          if ("zip".equals(ext)) return "application/zip";
+                          if ("jpg".equals(ext) || "jpeg".equals(ext)) return "image/jpeg";
+                          if ("png".equals(ext)) return "image/png";
+                          if ("webp".equals(ext)) return "image/webp";
+                          if ("mp3".equals(ext)) return "audio/mpeg";
+                          if ("m4a".equals(ext)) return "audio/mp4";
+                          if ("ogg".equals(ext)) return "audio/ogg";
+                          if ("webm".equals(ext)) return "audio/webm";
+                          String mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                          if (mapped != null && !mapped.isEmpty()) return mapped;
+                      }
+                      return "application/octet-stream";
+                  }
+
+                  private File writeTempBridgeFile(String base64Data, String safeName) throws Exception {
+                      String cleanBase64 = base64Data.contains(",") ? base64Data.split(",", 2)[1] : base64Data;
+                      byte[] bytes = Base64.decode(cleanBase64.trim(), Base64.DEFAULT);
+                      File baseCache = getExternalCacheDir() != null ? getExternalCacheDir() : getCacheDir();
+                      File cacheFolder = new File(baseCache, "shared_docs");
+                      if (!cacheFolder.exists()) {
+                          cacheFolder.mkdirs();
+                      }
+                      File outFile = new File(cacheFolder, safeName);
+                      try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                          fos.write(bytes);
+                          fos.flush();
+                      }
+                      return outFile;
+                  }
+
+                  @JavascriptInterface
+                  public String openFileFromBase64(String base64Data, String fileName, String mimeType) {
+                      try {
+                          if (base64Data == null || base64Data.isEmpty()) {
+                              return "ERROR:Data file kosong";
+                          }
+                          final String safeName = sanitizeBridgeFileName(fileName);
+                          final String safeMime = resolveBridgeMimeType(safeName, mimeType);
+                          File outFile = writeTempBridgeFile(base64Data, safeName);
+                          Uri contentUri = FileProvider.getUriForFile(
+                                  MainActivity.this,
+                                  getPackageName() + ".fileprovider",
+                                  outFile
+                          );
+
+                          Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+                          viewIntent.setDataAndType(contentUri, safeMime);
+                          viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+
+                          runOnUiThread(() -> {
+                              try {
+                                  startActivity(viewIntent);
+                              } catch (ActivityNotFoundException e) {
+                                  try {
+                                      Intent chooser = Intent.createChooser(viewIntent, "Buka file dengan...");
+                                      chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                      startActivity(chooser);
+                                  } catch (Exception ex) {
+                                      Toast.makeText(
+                                              MainActivity.this,
+                                              "Tidak ditemukan aplikasi pembuka untuk " + safeName,
+                                              Toast.LENGTH_LONG
+                                      ).show();
+                                  }
+                              }
+                          });
+                          return contentUri.toString();
+                      } catch (Exception e) {
+                          final String errMsg = e.getMessage();
+                          runOnUiThread(() ->
+                              Toast.makeText(MainActivity.this, "Gagal membuka file: " + errMsg, Toast.LENGTH_LONG).show()
+                          );
+                          return "ERROR:" + errMsg;
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public String shareFileFromBase64(String base64Data, String fileName, String mimeType) {
+                      try {
+                          if (base64Data == null || base64Data.isEmpty()) {
+                              return "ERROR:Data file kosong";
+                          }
+                          final String safeName = sanitizeBridgeFileName(fileName);
+                          final String safeMime = resolveBridgeMimeType(safeName, mimeType);
+                          File outFile = writeTempBridgeFile(base64Data, safeName);
+                          Uri contentUri = FileProvider.getUriForFile(
+                                  MainActivity.this,
+                                  getPackageName() + ".fileprovider",
+                                  outFile
+                          );
+
+                          Intent shareIntent = new Intent(Intent.ACTION_SEND);
+                          shareIntent.setType(safeMime);
+                          shareIntent.putExtra(Intent.EXTRA_STREAM, contentUri);
+                          shareIntent.putExtra(Intent.EXTRA_SUBJECT, safeName);
+                          shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+                          Intent chooser = Intent.createChooser(shareIntent, "Bagikan " + safeName);
+                          chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+                          runOnUiThread(() -> {
+                              try {
+                                  startActivity(chooser);
+                              } catch (Exception ex) {
+                                  Toast.makeText(
+                                          MainActivity.this,
+                                          "Gagal membagikan file: " + ex.getMessage(),
+                                          Toast.LENGTH_LONG
+                                  ).show();
+                              }
+                          });
+                          return contentUri.toString();
+                      } catch (Exception e) {
+                          final String errMsg = e.getMessage();
+                          runOnUiThread(() ->
+                              Toast.makeText(MainActivity.this, "Gagal membagikan file: " + errMsg, Toast.LENGTH_LONG).show()
                           );
                           return "ERROR:" + errMsg;
                       }

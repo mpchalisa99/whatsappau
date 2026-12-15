@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Splash } from './components/Splash';
 import { OnboardingModal } from './components/OnboardingModal';
 import { Header } from './components/Header';
@@ -20,6 +20,7 @@ import {
   Message,
   CallRecord,
   StatusStory,
+  CallParticipant,
 } from './types';
 import { p2pManager, normalizeNrp } from './utils/p2pManager';
 import { soundManager } from './utils/audio';
@@ -87,6 +88,7 @@ export default function App() {
   const [contacts, setContacts] = useState<UserProfile[]>(() =>
     loadStoredJson<UserProfile[]>('whatsappau_contacts', null, [])
   );
+  const [directoryPeers, setDirectoryPeers] = useState<UserProfile[]>([]);
 
   const [chats, setChats] = useState<Chat[]>(() =>
     loadStoredJson<Chat[]>('wau_chat_threads', 'whatsappau_chats', [])
@@ -133,9 +135,53 @@ export default function App() {
     localStream: MediaStream | null;
     remoteStream: MediaStream | null;
   } | null>(null);
+  const [callParticipants, setCallParticipants] = useState<CallParticipant[]>([]);
+
+  const mergedContacts = useMemo(() => {
+    const myCleanNrp = normalizeNrp(currentUser?.id || '');
+    const map = new Map<string, UserProfile>();
+
+    for (const dirPeer of directoryPeers) {
+      const cleanId = normalizeNrp(dirPeer.id);
+      if (!cleanId || cleanId === myCleanNrp) continue;
+      map.set(cleanId, {
+        ...dirPeer,
+        id: cleanId,
+        isOnline: onlinePeers[cleanId] ?? dirPeer.isOnline ?? false,
+      });
+    }
+
+    for (const localContact of contacts) {
+      const cleanId = normalizeNrp(localContact.id);
+      if (!cleanId || cleanId === myCleanNrp) continue;
+      const existing = map.get(cleanId);
+      if (existing) {
+        const isDirGeneric = !existing.name || existing.name === `Prajurit (${cleanId})`;
+        map.set(cleanId, {
+          ...existing,
+          name: isDirGeneric && localContact.name ? localContact.name : existing.name,
+          rank: existing.rank && existing.rank !== 'Prajurit AU' ? existing.rank : localContact.rank || existing.rank,
+          unit: existing.unit && existing.unit !== 'Satuan AU' ? existing.unit : localContact.unit || existing.unit,
+          avatar: existing.avatar || localContact.avatar || '',
+          isOnline: onlinePeers[cleanId] ?? existing.isOnline ?? localContact.isOnline ?? false,
+        });
+      } else {
+        map.set(cleanId, {
+          ...localContact,
+          id: cleanId,
+          isOnline: onlinePeers[cleanId] ?? localContact.isOnline ?? false,
+        });
+      }
+    }
+
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+  }, [directoryPeers, contacts, onlinePeers, currentUser?.id]);
 
   // Refs to keep P2P callbacks fresh without re-initializing PeerJS
-  const contactsRef = useRef(contacts);
+  const contactsRef = useRef(mergedContacts);
   const chatsRef = useRef(chats);
   const activeChatIdRef = useRef(activeChatId);
   const currentUserRef = useRef(currentUser);
@@ -147,8 +193,8 @@ export default function App() {
   const readyGateTokenRef = useRef<number>(0);
 
   useEffect(() => {
-    contactsRef.current = contacts;
-  }, [contacts]);
+    contactsRef.current = mergedContacts;
+  }, [mergedContacts]);
 
   useEffect(() => {
     chatsRef.current = chats;
@@ -578,6 +624,30 @@ export default function App() {
           )
         );
       },
+      onDirectoryUpdated: (peers) => {
+        setDirectoryPeers(peers);
+        setOnlinePeers((prev) => {
+          const next = { ...prev };
+          peers.forEach((p) => {
+            next[p.id] = p.isOnline;
+          });
+          return next;
+        });
+        setChats((prev) =>
+          prev.map((c) => {
+            if (c.isGroup) return c;
+            const match = peers.find((p) => p.id === c.id);
+            if (!match) return c;
+            return {
+              ...c,
+              name: c.name && !c.name.startsWith('Prajurit (') ? c.name : match.name,
+              avatar: c.avatar || match.avatar,
+              unit: c.unit && c.unit !== 'Satuan P2P' ? c.unit : match.unit,
+              isOnline: match.isOnline,
+            };
+          })
+        );
+      },
       onConnectionStatus: (status) => {
         setConnectionStatus(status);
       },
@@ -686,6 +756,7 @@ export default function App() {
             };
             setCalls((old) => [record, ...old]);
             setActiveCall(null);
+            setCallParticipants([]);
           }
         }
       },
@@ -711,7 +782,7 @@ export default function App() {
           callConnectedAtRef.current = Date.now();
         }
         setActiveCall((prev) => {
-          if (prev && normalizeNrp(prev.peerNrp) === cleanPeer) {
+          if (prev && (normalizeNrp(prev.peerNrp) === cleanPeer || p2pManager.getActiveCallParticipantNrps().includes(cleanPeer))) {
             return {
               ...prev,
               remoteStream: prev.remoteStream || p2pManager.remoteStream,
@@ -720,6 +791,38 @@ export default function App() {
           }
           return prev;
         });
+      },
+      onCallTypeChanged: (nextType) => {
+        setRemoteStreamVersion((v) => v + 1);
+        setActiveCall((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            type: nextType,
+            localStream: p2pManager.localStream || prev.localStream,
+            remoteStream: prev.remoteStream || p2pManager.remoteStream,
+          };
+        });
+      },
+      onCallPeersChanged: (peers) => {
+        setRemoteStreamVersion((v) => v + 1);
+        setCallParticipants(peers);
+        if (peers.length > 0) {
+          const primary = peers[0];
+          setActiveCall((prev) => {
+            if (!prev) return prev;
+            const anyConnected = peers.some((p) => p.status === 'connected');
+            return {
+              ...prev,
+              peerNrp: primary.peerNrp,
+              peerName: primary.peerName,
+              rank: primary.rank,
+              avatar: primary.avatar || prev.avatar,
+              remoteStream: primary.remoteStream || prev.remoteStream,
+              callStatus: anyConnected ? 'connected' : prev.callStatus,
+            };
+          });
+        }
       },
     });
 
@@ -923,7 +1026,8 @@ export default function App() {
       });
 
       callConnectedAtRef.current = null;
-      const contact = contacts.find((c) => c.id === peerNrp);
+      setCallParticipants([]);
+      const contact = contactsRef.current.find((c) => c.id === peerNrp);
       p2pManager.startCall(peerNrp, stream, type);
       if (privacySettingsRef.current.soundEnabled) {
         soundManager.startOutgoingTone();
@@ -982,6 +1086,7 @@ export default function App() {
       });
 
       callConnectedAtRef.current = null;
+      setCallParticipants([]);
       p2pManager.answerIncomingCall(stream);
       void p2pManager.sendCallSignal(targetNrp, 'ANSWERED');
       try {
@@ -1036,6 +1141,7 @@ export default function App() {
       void p2pManager.sendCallSignal(targetNrp, 'HANGUP');
     }
     p2pManager.cleanupCallTracks();
+    setCallParticipants([]);
 
     if (currentIncoming) {
       const record: CallRecord = {
@@ -1087,6 +1193,7 @@ export default function App() {
     };
     setCalls((prev) => [record, ...prev]);
     setActiveCall(null);
+    setCallParticipants([]);
   };
 
   // Expose native Android WebView answer/reject bridge hooks
@@ -1179,6 +1286,9 @@ export default function App() {
           callStatus={activeCall.callStatus}
           localStream={activeCall.localStream}
           remoteStream={activeCall.remoteStream || p2pManager.remoteStream}
+          participants={callParticipants}
+          directoryPeers={mergedContacts}
+          currentUserNrp={currentUser.id}
           darkMode={darkMode}
           onSwitchCamera={async (facing) => {
             const updatedStream = await p2pManager.switchCamera(facing);
@@ -1186,6 +1296,15 @@ export default function App() {
               setActiveCall((prev) => (prev ? { ...prev, localStream: updatedStream } : prev));
             }
           }}
+          onUpgradeToVideo={async () => {
+            const upgradedStream = await p2pManager.upgradeCallToVideo();
+            if (upgradedStream) {
+              setActiveCall((prev) =>
+                prev ? { ...prev, type: 'video', localStream: upgradedStream } : prev
+              );
+            }
+          }}
+          onAddParticipant={(targetNrp) => p2pManager.addParticipantToCall(targetNrp)}
           onEndCall={handleEndActiveCall}
         />
       )}
@@ -1199,7 +1318,7 @@ export default function App() {
             currentUser={currentUser}
             isPeerOnline={
               onlinePeers[activeChat.id] ??
-              contacts.find((c) => c.id === activeChat.id)?.isOnline ??
+              mergedContacts.find((c) => c.id === activeChat.id)?.isOnline ??
               activeChat.isOnline ??
               false
             }
@@ -1207,7 +1326,7 @@ export default function App() {
             darkMode={darkMode}
             forwardTargets={[
               ...chats.filter((c) => c.id !== activeChat.id),
-              ...contacts
+              ...mergedContacts
                 .filter((ct) => ct.id !== activeChat.id && !chats.some((c) => c.id === ct.id))
                 .map((ct) => ({
                   id: ct.id,
@@ -1389,7 +1508,7 @@ export default function App() {
               {activeTab === 'chats' && (
                 <ChatListTab
                   chats={chats}
-                  contacts={contacts}
+                  contacts={mergedContacts}
                   activeChatId={activeChatId}
                   externalSearchQuery={searchQuery}
                   typingPeers={typingPeers}
@@ -1435,7 +1554,7 @@ export default function App() {
               {activeTab === 'calls' && (
                 <CallsTab
                   calls={calls}
-                  contacts={contacts}
+                  contacts={mergedContacts}
                   externalSearchQuery={searchQuery}
                   darkMode={darkMode}
                   onStartCall={handleStartCall}
@@ -1449,7 +1568,7 @@ export default function App() {
 
               {activeTab === 'contacts' && (
                 <ContactsTab
-                  contacts={contacts}
+                  contacts={mergedContacts}
                   onlinePeers={onlinePeers}
                   externalSearchQuery={searchQuery}
                   darkMode={darkMode}
@@ -1468,7 +1587,7 @@ export default function App() {
               onChangeTab={setActiveTab}
               unreadChatsCount={unreadChatsCount}
               missedCallsCount={missedCallsCount}
-              contactsCount={contacts.length}
+              contactsCount={mergedContacts.length}
               darkMode={darkMode}
             />
           </div>
@@ -1515,7 +1634,7 @@ export default function App() {
 
       {showNewChat && (
         <NewChatModal
-          contacts={contacts}
+          contacts={mergedContacts}
           darkMode={darkMode}
           initialMode={newChatInitialMode}
           onStartChat={handleStartChat}
