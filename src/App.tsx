@@ -24,6 +24,12 @@ import {
 } from './types';
 import { p2pManager, normalizeNrp } from './utils/p2pManager';
 import { soundManager } from './utils/audio';
+import {
+  saveFileToLocalDb,
+  getFileObjectUrlFromLocalDb,
+  getFileBlobFromLocalDb,
+  blobToDataUrl,
+} from './utils/fileStorage';
 
 function loadStoredJson<T>(primaryKey: string, fallbackKey: string | null, defaultValue: T): T {
   try {
@@ -266,8 +272,93 @@ export default function App() {
   }, [chats]);
 
   useEffect(() => {
-    localStorage.setItem('whatsappau_messages', JSON.stringify(messagesMap));
+    try {
+      const sanitized: Record<string, Message[]> = {};
+      for (const [chatId, list] of Object.entries(messagesMap)) {
+        sanitized[chatId] = list.map((m) => {
+          const stripLargeMedia =
+            Boolean(m.fileId) ||
+            (typeof m.mediaUrl === 'string' &&
+              (m.mediaUrl.startsWith('blob:') || m.mediaUrl.length > 220000));
+          if (!stripLargeMedia && m.transferProgress === undefined && !m.transferMode) {
+            return m;
+          }
+          return {
+            ...m,
+            mediaUrl: stripLargeMedia ? undefined : m.mediaUrl,
+            transferProgress: undefined,
+            transferMode: undefined,
+          };
+        });
+      }
+      localStorage.setItem('whatsappau_messages', JSON.stringify(sanitized));
+    } catch (e) {
+      console.warn('Failed saving messagesMap to localStorage:', e);
+    }
   }, [messagesMap]);
+
+  // Hydrate persisted fileId attachments from IndexedDB on startup
+  useEffect(() => {
+    let cancelled = false;
+    const hydrateStoredFiles = async () => {
+      const currentMap = messagesMapRef.current;
+      const pendingItems: Array<{ chatId: string; msg: Message }> = [];
+      for (const [chatId, list] of Object.entries(currentMap)) {
+        for (const msg of list) {
+          if (msg.fileId && !msg.mediaUrl) {
+            pendingItems.push({ chatId, msg });
+          }
+        }
+      }
+      if (pendingItems.length === 0) return;
+
+      const resolvedUrls = new Map<string, string>();
+      for (const item of pendingItems) {
+        if (cancelled) return;
+        const fId = item.msg.fileId!;
+        const url = await getFileObjectUrlFromLocalDb(fId);
+        if (url) {
+          resolvedUrls.set(fId, url);
+        } else if (
+          item.msg.totalChunks &&
+          item.msg.totalChunks > 0 &&
+          item.msg.senderId !== 'ME' &&
+          item.msg.chatId &&
+          !item.msg.chatId.startsWith('group-')
+        ) {
+          void p2pManager.reassembleChunkedFileFromFirestore(
+            item.msg.chatId,
+            item.msg.id,
+            fId,
+            item.msg.totalChunks,
+            item.msg.fileName || 'whatsappau_file',
+            item.msg.mimeType || 'application/octet-stream'
+          );
+        }
+      }
+
+      if (cancelled || resolvedUrls.size === 0) return;
+      setMessagesMap((prev) => {
+        let changed = false;
+        const next: Record<string, Message[]> = {};
+        for (const [chatId, list] of Object.entries(prev)) {
+          next[chatId] = list.map((m) => {
+            if (m.fileId && !m.mediaUrl && resolvedUrls.has(m.fileId)) {
+              changed = true;
+              return { ...m, mediaUrl: resolvedUrls.get(m.fileId) };
+            }
+            return m;
+          });
+        }
+        return changed ? next : prev;
+      });
+    };
+
+    void hydrateStoredFiles();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     localStorage.setItem('wau_call_logs', JSON.stringify(calls));
@@ -477,6 +568,31 @@ export default function App() {
             };
             return [newChat, ...prev];
           }
+        });
+      },
+      onFileChunkUpdate: (peerNrp, msgId, fileId, progress, resolvedUrl) => {
+        setMessagesMap((prev) => {
+          const list = prev[peerNrp];
+          if (!list) return prev;
+          let changed = false;
+          const nextList = list.map((m) => {
+            if (m.id !== msgId && m.fileId !== fileId) return m;
+            changed = true;
+            if (progress < 0) {
+              return {
+                ...m,
+                transferProgress: undefined,
+                transferMode: undefined,
+              };
+            }
+            return {
+              ...m,
+              mediaUrl: resolvedUrl || m.mediaUrl,
+              transferProgress: progress >= 100 ? undefined : progress,
+              transferMode: progress >= 100 ? undefined : ('download' as const),
+            };
+          });
+          return changed ? { ...prev, [peerNrp]: nextList } : prev;
         });
       },
       onMessageStatus: (peerNrp, msgId, status) => {
@@ -935,6 +1051,179 @@ export default function App() {
     }
   };
 
+  const handleSendAttachmentFile = async (
+    file: File,
+    caption?: string,
+    replyTo?: { id: string; senderName: string; text: string }
+  ) => {
+    if (!activeChatId || !currentUser) return;
+    const targetChatId = activeChatId;
+    const targetChat = chatsRef.current.find((c) => c.id === targetChatId);
+    const disappearingSec = targetChat?.disappearingSeconds || 0;
+    const expiresAt = disappearingSec > 0 ? Date.now() + disappearingSec * 1000 : undefined;
+
+    const fileSize =
+      file.size >= 1024 * 1024
+        ? `${(file.size / (1024 * 1024)).toFixed(2)} MB`
+        : `${Math.max(0.1, file.size / 1024).toFixed(1)} KB`;
+
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    const extMimeMap: Record<string, string> = {
+      apk: 'application/vnd.android.package-archive',
+      zip: 'application/zip',
+      rar: 'application/vnd.rar',
+      '7z': 'application/x-7z-compressed',
+      pdf: 'application/pdf',
+      doc: 'application/msword',
+      docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      xls: 'application/vnd.ms-excel',
+      xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      ppt: 'application/vnd.ms-powerpoint',
+      pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      txt: 'text/plain',
+      csv: 'text/csv',
+      mp4: 'video/mp4',
+      mkv: 'video/x-matroska',
+      '3gp': 'video/3gpp',
+      mov: 'video/quicktime',
+      avi: 'video/x-msvideo',
+      mp3: 'audio/mpeg',
+      wav: 'audio/wav',
+      aac: 'audio/aac',
+      m4a: 'audio/mp4',
+      ogg: 'audio/ogg',
+      webm: 'audio/webm',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      png: 'image/png',
+      webp: 'image/webp',
+    };
+    const mimeType =
+      file.type && file.type !== 'application/octet-stream'
+        ? file.type
+        : extMimeMap[ext] || file.type || 'application/octet-stream';
+
+    // Local group chat storage (save binary cleanly in IndexedDB)
+    if (targetChatId.startsWith('group-')) {
+      const fileId = `file_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const localUrl = await saveFileToLocalDb(fileId, file, file.name, mimeType);
+      await dispatchMessageToChat(targetChatId, caption?.trim() || file.name, 'document', {
+        fileName: file.name,
+        fileSize,
+        mimeType,
+        fileId,
+        mediaUrl: localUrl || undefined,
+        replyTo,
+        expiresAt,
+      });
+      return;
+    }
+
+    // Small file (< 400 KB): send directly as encrypted file message in waau_messages
+    if (file.size < 400 * 1024) {
+      const dataUrl = await blobToDataUrl(file);
+      if (dataUrl.length <= 680000) {
+        const fileId = `file_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        await saveFileToLocalDb(fileId, file, file.name, mimeType);
+        await dispatchMessageToChat(targetChatId, caption?.trim() || file.name, 'document', {
+          fileName: file.name,
+          fileSize,
+          mediaUrl: dataUrl,
+          mimeType,
+          fileId,
+          replyTo,
+          expiresAt,
+        });
+        return;
+      }
+    }
+
+    // Large file (>= 400 KB): split into 400 KB encrypted chunks -> waau_file_chunks with live progress
+    const msgId = 'm-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6);
+    const totalChunks = Math.max(1, Math.ceil(file.size / (400 * 1024)));
+    const optimisticMsg: Message = {
+      id: msgId,
+      chatId: targetChatId,
+      senderId: 'ME',
+      senderName: 'Saya',
+      text: caption?.trim() || file.name,
+      timestamp: Date.now(),
+      type: 'document',
+      status: 'sent',
+      fileName: file.name,
+      fileSize,
+      mimeType,
+      totalChunks,
+      transferProgress: 0,
+      transferMode: 'upload',
+      replyTo,
+      expiresAt,
+    };
+
+    setMessagesMap((prev) => ({
+      ...prev,
+      [targetChatId]: [...(prev[targetChatId] || []), optimisticMsg],
+    }));
+
+    setChats((prev) =>
+      prev.map((c) =>
+        c.id === targetChatId
+          ? {
+              ...c,
+              lastMessage: file.name,
+              lastMessageTime: optimisticMsg.timestamp,
+              lastSenderId: 'ME',
+              lastMessageStatus: 'sent',
+              lastMessageType: 'document',
+            }
+          : c
+      )
+    );
+
+    try {
+      const sentMsg = await p2pManager.sendLargeFile(
+        targetChatId,
+        file,
+        {
+          msgId,
+          caption,
+          fileSize,
+          mimeType,
+          replyTo,
+          expiresAt,
+        },
+        currentUser,
+        (pct) => {
+          setMessagesMap((prev) => ({
+            ...prev,
+            [targetChatId]: (prev[targetChatId] || []).map((m) =>
+              m.id === msgId ? { ...m, transferProgress: pct, transferMode: 'upload' } : m
+            ),
+          }));
+        }
+      );
+
+      setMessagesMap((prev) => ({
+        ...prev,
+        [targetChatId]: (prev[targetChatId] || []).map((m) =>
+          m.id === msgId
+            ? {
+                ...sentMsg,
+                transferProgress: undefined,
+                transferMode: undefined,
+              }
+            : m
+        ),
+      }));
+    } catch (err) {
+      setMessagesMap((prev) => ({
+        ...prev,
+        [targetChatId]: (prev[targetChatId] || []).filter((m) => m.id !== msgId),
+      }));
+      throw err;
+    }
+  };
+
   const handleForwardMessage = async (msg: Message, targetChatId: string) => {
     try {
       const targetExists = chatsRef.current.some((c) => c.id === targetChatId);
@@ -959,12 +1248,42 @@ export default function App() {
           setChats((prev) => [newChat, ...prev]);
         }
       }
+
+      if (msg.type === 'document' && msg.fileId && !targetChatId.startsWith('group-') && currentUser) {
+        const storedBlob = await getFileBlobFromLocalDb(msg.fileId);
+        if (storedBlob && storedBlob.size >= 400 * 1024) {
+          const forwardFile = new File([storedBlob], msg.fileName || 'whatsappau_file', {
+            type: msg.mimeType || storedBlob.type || 'application/octet-stream',
+          });
+          setActiveChatId(targetChatId);
+          await p2pManager
+            .sendLargeFile(
+              targetChatId,
+              forwardFile,
+              {
+                caption: msg.text,
+                fileSize: msg.fileSize || `${(forwardFile.size / (1024 * 1024)).toFixed(2)} MB`,
+                mimeType: forwardFile.type,
+              },
+              currentUser
+            )
+            .then((sentMsg) => {
+              setMessagesMap((prev) => ({
+                ...prev,
+                [targetChatId]: [...(prev[targetChatId] || []), { ...sentMsg, isForwarded: true, transferProgress: undefined }],
+              }));
+            });
+          return;
+        }
+      }
+
       await dispatchMessageToChat(targetChatId, msg.text, msg.type, {
         isForwarded: true,
         mediaUrl: msg.mediaUrl,
         fileName: msg.fileName,
         fileSize: msg.fileSize,
         mimeType: msg.mimeType,
+        fileId: msg.fileId,
         duration: msg.duration,
         location: msg.location,
       });
@@ -1342,6 +1661,7 @@ export default function App() {
             ]}
             onBack={() => setActiveChatId(null)}
             onSendMessage={handleSendMessage}
+            onSendFile={handleSendAttachmentFile}
             onTypingChange={(isTyping, mode = 'typing') => {
               if (!activeChat.isGroup) {
                 p2pManager.sendTypingStatus(activeChat.id, isTyping, mode);

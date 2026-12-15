@@ -630,33 +630,62 @@ jobs:
                 setInterval(hookAndroidBridgeIncoming, 300);
 
                 const mimeToExt = {
+                  "application/vnd.android.package-archive": "apk",
                   "application/pdf": "pdf",
                   "application/msword": "doc",
                   "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
                   "application/vnd.ms-excel": "xls",
                   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
                   "application/vnd.powerpoint": "ppt",
+                  "application/vnd.ms-powerpoint": "ppt",
                   "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
                   "text/plain": "txt",
                   "text/csv": "csv",
                   "application/zip": "zip",
                   "application/x-zip-compressed": "zip",
+                  "application/vnd.rar": "rar",
+                  "application/x-7z-compressed": "7z",
+                  "video/mp4": "mp4",
+                  "video/x-matroska": "mkv",
+                  "video/3gpp": "3gp",
+                  "video/quicktime": "mov",
+                  "video/x-msvideo": "avi",
+                  "audio/mpeg": "mp3",
+                  "audio/wav": "wav",
+                  "audio/aac": "aac",
+                  "audio/mp4": "m4a",
+                  "audio/ogg": "ogg",
+                  "audio/webm": "webm",
                   "image/jpeg": "jpg",
                   "image/png": "png",
                   "image/webp": "webp"
                 };
 
                 const extToMime = {
+                  "apk": "application/vnd.android.package-archive",
                   "pdf": "application/pdf",
                   "doc": "application/msword",
                   "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                   "xls": "application/vnd.ms-excel",
                   "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                  "ppt": "application/vnd.powerpoint",
+                  "ppt": "application/vnd.ms-powerpoint",
                   "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
                   "txt": "text/plain",
                   "csv": "text/csv",
                   "zip": "application/zip",
+                  "rar": "application/vnd.rar",
+                  "7z": "application/x-7z-compressed",
+                  "mp4": "video/mp4",
+                  "mkv": "video/x-matroska",
+                  "3gp": "video/3gpp",
+                  "mov": "video/quicktime",
+                  "avi": "video/x-msvideo",
+                  "mp3": "audio/mpeg",
+                  "wav": "audio/wav",
+                  "aac": "audio/aac",
+                  "m4a": "audio/mp4",
+                  "ogg": "audio/ogg",
+                  "webm": "audio/webm",
                   "jpg": "image/jpeg",
                   "jpeg": "image/jpeg",
                   "png": "image/png",
@@ -742,7 +771,7 @@ jobs:
 
                   if (candData instanceof Blob) {
                     registerDocEntry(candName || candData.name || "", candData, candMime || candData.type || "");
-                  } else if (typeof candData === "string" && candData.length > 120) {
+                  } else if (typeof candData === "string" && candData.length > 120 && candData.length <= 2000000) {
                     const normalized = normalizePayloadToDataUrl(candData, candName, candMime);
                     if (normalized) {
                       registerDocEntry(candName, normalized, candMime);
@@ -832,7 +861,7 @@ jobs:
                 const origWindowOpen = window.open;
                 window.open = function(url) {
                   try {
-                    if (typeof url === "string" && (url.startsWith("data:") || url.startsWith("blob:") || /\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip)(\?|$)/i.test(url))) {
+                    if (typeof url === "string" && (url.startsWith("data:") || url.startsWith("blob:") || /\.(apk|pdf|docx?|xlsx?|pptx?|txt|csv|zip|rar|7z|mp4|mkv|mp3|wav|m4a)(\?|$)/i.test(url))) {
                       const guessName = url.split("/").pop().split("?")[0] || "";
                       if (saveUrlPayload(url, guessName)) return null;
                     }
@@ -845,7 +874,7 @@ jobs:
                   try {
                     const href = this.getAttribute("href") || this.href || "";
                     const dl = this.getAttribute("download") || this.download || "";
-                    if (href.startsWith("data:") || href.startsWith("blob:") || dl || /\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip)(\?|$)/i.test(href)) {
+                    if (href.startsWith("data:") || href.startsWith("blob:") || dl || /\.(apk|pdf|docx?|xlsx?|pptx?|txt|csv|zip|rar|7z|mp4|mkv|mp3|wav|m4a)(\?|$)/i.test(href)) {
                       const fname = dl || this.getAttribute("data-filename") || this.innerText || "";
                       if (saveUrlPayload(href, fname)) return;
                     }
@@ -1142,7 +1171,7 @@ jobs:
                   if (anchor) {
                     const href = anchor.getAttribute("href") || "";
                     const dlName = anchor.getAttribute("download") || anchor.getAttribute("data-filename") || anchor.innerText || "";
-                    if (href.startsWith("blob:") || href.startsWith("data:") || anchor.hasAttribute("download") || /\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip)(\?|$)/i.test(href)) {
+                    if (href.startsWith("blob:") || href.startsWith("data:") || anchor.hasAttribute("download") || /\.(apk|pdf|docx?|xlsx?|pptx?|txt|csv|zip|rar|7z|mp4|mkv|mp3|wav|m4a)(\?|$)/i.test(href)) {
                       e.preventDefault();
                       e.stopPropagation();
                       saveUrlPayload(href, dlName);
@@ -1157,7 +1186,7 @@ jobs:
                   const docCard = e.target.closest("button, [role=button], a, div");
                   if (docCard && window.AndroidBridge && typeof window.AndroidBridge.saveFile === "function") {
                     const rawCardText = (docCard.innerText || "").trim();
-                    const fileMatch = rawCardText.match(/([^\n\r]+\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip))/i);
+                    const fileMatch = rawCardText.match(/([^\n\r]+\.(apk|pdf|docx?|xlsx?|pptx?|txt|csv|zip|rar|7z|mp4|mkv|mp3|wav|m4a))/i);
                     const isDownloadAction = /\b(unduh|download|simpan|save|buka dokumen|open document)\b/i.test(rawCardText) && rawCardText.length < 120;
 
                     if (fileMatch || isDownloadAction) {
@@ -1399,6 +1428,7 @@ jobs:
               "android.permission.READ_MEDIA_IMAGES",
               "android.permission.READ_EXTERNAL_STORAGE",
               "android.permission.WRITE_EXTERNAL_STORAGE",
+              "android.permission.REQUEST_INSTALL_PACKAGES",
           ]
 
           existing_perms = {el.get(ns + "name") for el in root.findall("uses-permission")}
@@ -2416,6 +2446,7 @@ jobs:
           import android.provider.MediaStore;
           import android.provider.Settings;
           import android.util.Base64;
+          import android.util.Base64InputStream;
           import android.view.Window;
           import android.view.WindowManager;
           import android.webkit.DownloadListener;
@@ -2446,9 +2477,13 @@ jobs:
           import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions;
           import com.google.mlkit.vision.codescanner.GmsBarcodeScanning;
           import com.google.mlkit.vision.common.InputImage;
+          import java.io.BufferedInputStream;
           import java.io.File;
+          import java.io.FileInputStream;
           import java.io.FileOutputStream;
+          import java.io.InputStream;
           import java.io.OutputStream;
+          import java.nio.charset.StandardCharsets;
           import java.util.ArrayList;
           import java.util.List;
 
@@ -3227,13 +3262,17 @@ jobs:
                   }
 
                   private String resolveBridgeMimeType(String safeName, String mimeType) {
+                      if (safeName != null && safeName.toLowerCase().endsWith(".apk")) {
+                          return "application/vnd.android.package-archive";
+                      }
                       String rawMime = mimeType != null ? mimeType.trim() : "";
                       if (!rawMime.isEmpty() && !"application/octet-stream".equalsIgnoreCase(rawMime)) {
                           return rawMime;
                       }
-                      int dotIdx = safeName.lastIndexOf('.');
+                      int dotIdx = safeName != null ? safeName.lastIndexOf('.') : -1;
                       if (dotIdx >= 0 && dotIdx < safeName.length() - 1) {
                           String ext = safeName.substring(dotIdx + 1).toLowerCase();
+                          if ("apk".equals(ext)) return "application/vnd.android.package-archive";
                           if ("pdf".equals(ext)) return "application/pdf";
                           if ("doc".equals(ext)) return "application/msword";
                           if ("docx".equals(ext)) return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -3244,10 +3283,20 @@ jobs:
                           if ("txt".equals(ext)) return "text/plain";
                           if ("csv".equals(ext)) return "text/csv";
                           if ("zip".equals(ext)) return "application/zip";
+                          if ("rar".equals(ext)) return "application/vnd.rar";
+                          if ("7z".equals(ext)) return "application/x-7z-compressed";
+                          if ("mp4".equals(ext)) return "video/mp4";
+                          if ("mkv".equals(ext)) return "video/x-matroska";
+                          if ("3gp".equals(ext)) return "video/3gpp";
+                          if ("mov".equals(ext)) return "video/quicktime";
+                          if ("avi".equals(ext)) return "video/x-msvideo";
                           if ("jpg".equals(ext) || "jpeg".equals(ext)) return "image/jpeg";
                           if ("png".equals(ext)) return "image/png";
                           if ("webp".equals(ext)) return "image/webp";
+                          if ("gif".equals(ext)) return "image/gif";
                           if ("mp3".equals(ext)) return "audio/mpeg";
+                          if ("wav".equals(ext)) return "audio/wav";
+                          if ("aac".equals(ext)) return "audio/aac";
                           if ("m4a".equals(ext)) return "audio/mp4";
                           if ("ogg".equals(ext)) return "audio/ogg";
                           if ("webm".equals(ext)) return "audio/webm";
@@ -3257,20 +3306,237 @@ jobs:
                       return "application/octet-stream";
                   }
 
-                  private File writeTempBridgeFile(String base64Data, String safeName) throws Exception {
-                      String cleanBase64 = base64Data.contains(",") ? base64Data.split(",", 2)[1] : base64Data;
-                      byte[] bytes = Base64.decode(cleanBase64.trim(), Base64.DEFAULT);
+                  private File getSharedDocsCacheFolder() {
                       File baseCache = getExternalCacheDir() != null ? getExternalCacheDir() : getCacheDir();
                       File cacheFolder = new File(baseCache, "shared_docs");
                       if (!cacheFolder.exists()) {
                           cacheFolder.mkdirs();
                       }
-                      File outFile = new File(cacheFolder, safeName);
+                      return cacheFolder;
+                  }
+
+                  private File writeTempBridgeFile(String base64Data, String safeName) throws Exception {
+                      String cleanBase64 = base64Data.contains(",") ? base64Data.split(",", 2)[1] : base64Data;
+                      byte[] bytes = Base64.decode(cleanBase64.trim(), Base64.DEFAULT);
+                      File outFile = new File(getSharedDocsCacheFolder(), safeName);
                       try (FileOutputStream fos = new FileOutputStream(outFile)) {
                           fos.write(bytes);
                           fos.flush();
                       }
                       return outFile;
+                  }
+
+                  private String launchViewFileIntent(File outFile, String safeName, String safeMime) {
+                      Uri contentUri = FileProvider.getUriForFile(
+                              MainActivity.this,
+                              getPackageName() + ".fileprovider",
+                              outFile
+                      );
+
+                      Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+                      viewIntent.setDataAndType(contentUri, safeMime);
+                      viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+
+                      runOnUiThread(() -> {
+                          try {
+                              startActivity(viewIntent);
+                          } catch (ActivityNotFoundException e) {
+                              try {
+                                  Intent chooser = Intent.createChooser(viewIntent, "Buka file dengan...");
+                                  chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                  startActivity(chooser);
+                              } catch (Exception ex) {
+                                  Toast.makeText(
+                                          MainActivity.this,
+                                          "Tidak ditemukan aplikasi pembuka untuk " + safeName,
+                                          Toast.LENGTH_LONG
+                                  ).show();
+                              }
+                          }
+                      });
+                      return contentUri.toString();
+                  }
+
+                  private String launchShareFileIntent(File outFile, String safeName, String safeMime) {
+                      Uri contentUri = FileProvider.getUriForFile(
+                              MainActivity.this,
+                              getPackageName() + ".fileprovider",
+                              outFile
+                      );
+
+                      Intent shareIntent = new Intent(Intent.ACTION_SEND);
+                      shareIntent.setType(safeMime);
+                      shareIntent.putExtra(Intent.EXTRA_STREAM, contentUri);
+                      shareIntent.putExtra(Intent.EXTRA_SUBJECT, safeName);
+                      shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+                      Intent chooser = Intent.createChooser(shareIntent, "Bagikan " + safeName);
+                      chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+                      runOnUiThread(() -> {
+                          try {
+                              startActivity(chooser);
+                          } catch (Exception ex) {
+                              Toast.makeText(
+                                      MainActivity.this,
+                                      "Gagal membagikan file: " + ex.getMessage(),
+                                      Toast.LENGTH_LONG
+                              ).show();
+                          }
+                      });
+                      return contentUri.toString();
+                  }
+
+                  private File decodeChunkedBridgeFile(String token, String safeName) throws Exception {
+                      String cleanToken = sanitizeBridgeFileName(token);
+                      File b64File = new File(getSharedDocsCacheFolder(), cleanToken);
+                      File outFile = new File(getSharedDocsCacheFolder(), safeName);
+                      byte[] buf = new byte[32768];
+                      try (
+                          InputStream rawIn = new BufferedInputStream(new FileInputStream(b64File));
+                          Base64InputStream b64In = new Base64InputStream(rawIn, Base64.DEFAULT);
+                          FileOutputStream fos = new FileOutputStream(outFile)
+                      ) {
+                          int read;
+                          while ((read = b64In.read(buf)) != -1) {
+                              fos.write(buf, 0, read);
+                          }
+                          fos.flush();
+                      } finally {
+                          if (b64File.exists()) {
+                              b64File.delete();
+                          }
+                      }
+                      return outFile;
+                  }
+
+                  @JavascriptInterface
+                  public String beginBridgeFile(String fileName, String mimeType) {
+                      try {
+                          String token = "bridge_" + System.currentTimeMillis() + ".b64";
+                          File b64File = new File(getSharedDocsCacheFolder(), token);
+                          if (b64File.exists()) b64File.delete();
+                          return token;
+                      } catch (Exception e) {
+                          return "ERROR:" + e.getMessage();
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public String appendBridgeFileChunk(String token, String base64Chunk) {
+                      try {
+                          if (token == null || token.isEmpty() || base64Chunk == null) {
+                              return "ERROR:Chunk tidak valid";
+                          }
+                          File b64File = new File(getSharedDocsCacheFolder(), sanitizeBridgeFileName(token));
+                          try (FileOutputStream fos = new FileOutputStream(b64File, true)) {
+                              fos.write(base64Chunk.getBytes(StandardCharsets.UTF_8));
+                              fos.flush();
+                          }
+                          return "OK";
+                      } catch (Exception e) {
+                          return "ERROR:" + e.getMessage();
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public String finishOpenBridgeFile(String token, String fileName, String mimeType) {
+                      try {
+                          final String safeName = sanitizeBridgeFileName(fileName);
+                          final String safeMime = resolveBridgeMimeType(safeName, mimeType);
+                          File outFile = decodeChunkedBridgeFile(token, safeName);
+                          return launchViewFileIntent(outFile, safeName, safeMime);
+                      } catch (Exception e) {
+                          final String errMsg = e.getMessage();
+                          runOnUiThread(() ->
+                              Toast.makeText(MainActivity.this, "Gagal membuka file: " + errMsg, Toast.LENGTH_LONG).show()
+                          );
+                          return "ERROR:" + errMsg;
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public String finishShareBridgeFile(String token, String fileName, String mimeType) {
+                      try {
+                          final String safeName = sanitizeBridgeFileName(fileName);
+                          final String safeMime = resolveBridgeMimeType(safeName, mimeType);
+                          File outFile = decodeChunkedBridgeFile(token, safeName);
+                          return launchShareFileIntent(outFile, safeName, safeMime);
+                      } catch (Exception e) {
+                          final String errMsg = e.getMessage();
+                          runOnUiThread(() ->
+                              Toast.makeText(MainActivity.this, "Gagal membagikan file: " + errMsg, Toast.LENGTH_LONG).show()
+                          );
+                          return "ERROR:" + errMsg;
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public String finishSaveBridgeFile(String token, String fileName, String mimeType) {
+                      try {
+                          final String safeName = sanitizeBridgeFileName(fileName);
+                          final String safeMime = resolveBridgeMimeType(safeName, mimeType);
+                          File outFile = decodeChunkedBridgeFile(token, safeName);
+                          byte[] buf = new byte[32768];
+
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                              ContentValues values = new ContentValues();
+                              values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                              values.put(MediaStore.Downloads.MIME_TYPE, safeMime);
+                              values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/WhatsappAU");
+                              values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+                              ContentResolver resolver = MainActivity.this.getContentResolver();
+                              Uri collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+                              Uri itemUri = resolver.insert(collection, values);
+                              if (itemUri != null) {
+                                  try (
+                                      InputStream fis = new BufferedInputStream(new FileInputStream(outFile));
+                                      OutputStream os = resolver.openOutputStream(itemUri)
+                                  ) {
+                                      if (os != null) {
+                                          int read;
+                                          while ((read = fis.read(buf)) != -1) {
+                                              os.write(buf, 0, read);
+                                          }
+                                          os.flush();
+                                      }
+                                  }
+                                  values.clear();
+                                  values.put(MediaStore.Downloads.IS_PENDING, 0);
+                                  resolver.update(itemUri, values, null, null);
+                                  runOnUiThread(() ->
+                                      Toast.makeText(MainActivity.this, "Tersimpan di Download/WhatsappAU: " + safeName, Toast.LENGTH_LONG).show()
+                                  );
+                                  return itemUri.toString();
+                              }
+                          }
+
+                          File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                          if (!downloadsDir.exists()) downloadsDir.mkdirs();
+                          File dlFile = new File(downloadsDir, safeName);
+                          try (
+                              InputStream fis = new BufferedInputStream(new FileInputStream(outFile));
+                              FileOutputStream fos = new FileOutputStream(dlFile)
+                          ) {
+                              int read;
+                              while ((read = fis.read(buf)) != -1) {
+                                  fos.write(buf, 0, read);
+                              }
+                              fos.flush();
+                          }
+                          MediaScannerConnection.scanFile(MainActivity.this, new String[]{dlFile.getAbsolutePath()}, null, null);
+                          runOnUiThread(() ->
+                              Toast.makeText(MainActivity.this, "Tersimpan di Download: " + safeName, Toast.LENGTH_LONG).show()
+                          );
+                          return dlFile.getAbsolutePath();
+                      } catch (Exception e) {
+                          final String errMsg = e.getMessage();
+                          runOnUiThread(() ->
+                              Toast.makeText(MainActivity.this, "Gagal simpan file: " + errMsg, Toast.LENGTH_LONG).show()
+                          );
+                          return "ERROR:" + errMsg;
+                      }
                   }
 
                   @JavascriptInterface
@@ -3282,34 +3548,7 @@ jobs:
                           final String safeName = sanitizeBridgeFileName(fileName);
                           final String safeMime = resolveBridgeMimeType(safeName, mimeType);
                           File outFile = writeTempBridgeFile(base64Data, safeName);
-                          Uri contentUri = FileProvider.getUriForFile(
-                                  MainActivity.this,
-                                  getPackageName() + ".fileprovider",
-                                  outFile
-                          );
-
-                          Intent viewIntent = new Intent(Intent.ACTION_VIEW);
-                          viewIntent.setDataAndType(contentUri, safeMime);
-                          viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-
-                          runOnUiThread(() -> {
-                              try {
-                                  startActivity(viewIntent);
-                              } catch (ActivityNotFoundException e) {
-                                  try {
-                                      Intent chooser = Intent.createChooser(viewIntent, "Buka file dengan...");
-                                      chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                                      startActivity(chooser);
-                                  } catch (Exception ex) {
-                                      Toast.makeText(
-                                              MainActivity.this,
-                                              "Tidak ditemukan aplikasi pembuka untuk " + safeName,
-                                              Toast.LENGTH_LONG
-                                      ).show();
-                                  }
-                              }
-                          });
-                          return contentUri.toString();
+                          return launchViewFileIntent(outFile, safeName, safeMime);
                       } catch (Exception e) {
                           final String errMsg = e.getMessage();
                           runOnUiThread(() ->
@@ -3328,33 +3567,7 @@ jobs:
                           final String safeName = sanitizeBridgeFileName(fileName);
                           final String safeMime = resolveBridgeMimeType(safeName, mimeType);
                           File outFile = writeTempBridgeFile(base64Data, safeName);
-                          Uri contentUri = FileProvider.getUriForFile(
-                                  MainActivity.this,
-                                  getPackageName() + ".fileprovider",
-                                  outFile
-                          );
-
-                          Intent shareIntent = new Intent(Intent.ACTION_SEND);
-                          shareIntent.setType(safeMime);
-                          shareIntent.putExtra(Intent.EXTRA_STREAM, contentUri);
-                          shareIntent.putExtra(Intent.EXTRA_SUBJECT, safeName);
-                          shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-
-                          Intent chooser = Intent.createChooser(shareIntent, "Bagikan " + safeName);
-                          chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-
-                          runOnUiThread(() -> {
-                              try {
-                                  startActivity(chooser);
-                              } catch (Exception ex) {
-                                  Toast.makeText(
-                                          MainActivity.this,
-                                          "Gagal membagikan file: " + ex.getMessage(),
-                                          Toast.LENGTH_LONG
-                                  ).show();
-                              }
-                          });
-                          return contentUri.toString();
+                          return launchShareFileIntent(outFile, safeName, safeMime);
                       } catch (Exception e) {
                           final String errMsg = e.getMessage();
                           runOnUiThread(() ->

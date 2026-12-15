@@ -34,7 +34,14 @@ import {
   ChevronUp,
   ChevronDown,
   Share2,
+  Package,
+  FileArchive,
+  Film,
+  Music,
+  FileSpreadsheet,
+  File as FileGenericIcon,
 } from 'lucide-react';
+import { getFileBlobFromLocalDb, getFileDataUrlFromLocalDb, blobToDataUrl } from '../utils/fileStorage';
 
 interface ChatRoomProps {
   chat: Chat;
@@ -46,6 +53,11 @@ interface ChatRoomProps {
   forwardTargets?: Chat[];
   onBack: () => void;
   onSendMessage: (text: string, type?: any, extra?: any) => void;
+  onSendFile?: (
+    file: File,
+    caption?: string,
+    replyTo?: { id: string; senderName: string; text: string }
+  ) => Promise<void>;
   onTypingChange?: (isTyping: boolean, mode?: 'typing' | 'recording') => void;
   onStartCall: (type: 'voice' | 'video') => void;
   onToggleStarMessage: (msgId: string) => void;
@@ -180,6 +192,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   forwardTargets = [],
   onBack,
   onSendMessage,
+  onSendFile,
   onTypingChange,
   onStartCall,
   onToggleStarMessage,
@@ -204,6 +217,18 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [showRoomMenu, setShowRoomMenu] = useState(false);
   const [showContactInfo, setShowContactInfo] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+
+  // Pre-send universal file preview state
+  const [pendingFile, setPendingFile] = useState<{
+    file: File;
+    name: string;
+    sizeStr: string;
+    mimeType: string;
+    ext: string;
+    isChunked: boolean;
+  } | null>(null);
+  const [isSendingFile, setIsSendingFile] = useState(false);
+  const [fileSendError, setFileSendError] = useState<string | null>(null);
 
   // Modern WA modals inside ChatRoom
   const [showInChatSearch, setShowInChatSearch] = useState(false);
@@ -312,6 +337,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
   const handleSendText = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (pendingFile && !editingMessage) {
+      void handleConfirmSendPendingFile();
+      return;
+    }
     const trimmed = inputText.trim();
     if (!trimmed) return;
 
@@ -455,30 +484,73 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     e.target.value = '';
   };
 
+  const formatFileSizeLabel = (bytes: number): string => {
+    if (bytes >= 1024 * 1024) {
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+    return `${Math.max(0.1, bytes / 1024).toFixed(1)} KB`;
+  };
+
   const handleDocFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setShowAttachMenu(false);
+    setFileSendError(null);
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      const base64 = reader.result as string;
-      const sizeStr =
-        file.size / (1024 * 1024) >= 1
-          ? (file.size / (1024 * 1024)).toFixed(1) + ' MB'
-          : (file.size / 1024).toFixed(1) + ' KB';
+    const ext = (file.name.split('.').pop() || '').toUpperCase();
+    const mimeType = inferMimeType(file.name, file.type);
+    const sizeStr = formatFileSizeLabel(file.size);
 
-      onSendMessage(file.name, 'document', {
-        fileName: file.name,
-        fileSize: sizeStr,
-        mediaUrl: base64,
-        mimeType: file.type || 'application/octet-stream',
-        replyTo: replyingTo || undefined,
-      });
-      setReplyingTo(null);
-    };
-    reader.readAsDataURL(file);
+    setPendingFile({
+      file,
+      name: file.name,
+      sizeStr,
+      mimeType,
+      ext: ext || 'FILE',
+      isChunked: file.size >= 400 * 1024,
+    });
     e.target.value = '';
+  };
+
+  const handleConfirmSendPendingFile = async () => {
+    if (!pendingFile || isSendingFile) return;
+    const target = pendingFile;
+    const caption = inputText.trim();
+    const currentReply = replyingTo || undefined;
+
+    setFileSendError(null);
+    setIsSendingFile(true);
+    setPendingFile(null);
+    setInputText('');
+    setReplyingTo(null);
+    setShowEmojiPicker(false);
+
+    try {
+      if (onSendFile) {
+        await onSendFile(target.file, caption || undefined, currentReply);
+      } else {
+        const reader = new FileReader();
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = reject;
+          reader.readAsDataURL(target.file);
+        });
+        onSendMessage(caption || target.name, 'document', {
+          fileName: target.name,
+          fileSize: target.sizeStr,
+          mediaUrl: dataUrl,
+          mimeType: target.mimeType,
+          replyTo: currentReply,
+        });
+      }
+    } catch (err: any) {
+      console.error('Failed to send file:', err);
+      setFileSendError(
+        err?.message || `Gagal mengirim ${target.name}. Pastikan koneksi internet stabil.`
+      );
+    } finally {
+      setIsSendingFile(false);
+    }
   };
 
   // Real GPS location via Geolocation API
@@ -573,11 +645,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   };
 
   const inferMimeType = (fileName: string, mimeType?: string): string => {
-    if (mimeType && mimeType.trim() && mimeType !== 'application/octet-stream') {
-      return mimeType.trim();
-    }
     const ext = (fileName.split('.').pop() || '').toLowerCase();
     const map: Record<string, string> = {
+      apk: 'application/vnd.android.package-archive',
       pdf: 'application/pdf',
       doc: 'application/msword',
       docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -588,40 +658,190 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       txt: 'text/plain',
       csv: 'text/csv',
       zip: 'application/zip',
+      rar: 'application/vnd.rar',
+      '7z': 'application/x-7z-compressed',
+      mp4: 'video/mp4',
+      mkv: 'video/x-matroska',
+      '3gp': 'video/3gpp',
+      mov: 'video/quicktime',
+      avi: 'video/x-msvideo',
       jpg: 'image/jpeg',
       jpeg: 'image/jpeg',
       png: 'image/png',
       webp: 'image/webp',
+      gif: 'image/gif',
       mp3: 'audio/mpeg',
+      wav: 'audio/wav',
+      aac: 'audio/aac',
       m4a: 'audio/mp4',
       ogg: 'audio/ogg',
       webm: 'audio/webm',
     };
+    if (ext === 'apk') return 'application/vnd.android.package-archive';
+    if (mimeType && mimeType.trim() && mimeType !== 'application/octet-stream') {
+      return mimeType.trim();
+    }
     return map[ext] || mimeType || 'application/octet-stream';
   };
 
-  const resolveBase64Payload = async (dataUrl: string): Promise<string> => {
-    if (dataUrl.startsWith('data:')) return dataUrl;
-    const resp = await fetch(dataUrl);
-    const blob = await resp.blob();
-    return await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    });
+  const getFileVisualMeta = (fileName?: string, mimeType?: string) => {
+    const name = fileName || '';
+    const ext = (name.split('.').pop() || '').toLowerCase();
+    const resolvedMime = inferMimeType(name, mimeType).toLowerCase();
+
+    if (ext === 'apk' || resolvedMime === 'application/vnd.android.package-archive') {
+      return {
+        label: 'APK',
+        isApk: true,
+        bgClass: 'bg-emerald-600 text-white',
+        Icon: Package,
+      };
+    }
+    if (ext === 'zip' || ext === 'rar' || ext === '7z' || resolvedMime.includes('zip') || resolvedMime.includes('compressed')) {
+      return {
+        label: ext ? ext.toUpperCase() : 'ZIP',
+        isApk: false,
+        bgClass: 'bg-amber-600 text-white',
+        Icon: FileArchive,
+      };
+    }
+    if (ext === 'pdf' || resolvedMime === 'application/pdf') {
+      return {
+        label: 'PDF',
+        isApk: false,
+        bgClass: 'bg-red-600 text-white',
+        Icon: FileText,
+      };
+    }
+    if (ext === 'xls' || ext === 'xlsx' || ext === 'csv' || resolvedMime.includes('spreadsheet') || resolvedMime.includes('excel')) {
+      return {
+        label: ext ? ext.toUpperCase() : 'XLS',
+        isApk: false,
+        bgClass: 'bg-green-700 text-white',
+        Icon: FileSpreadsheet,
+      };
+    }
+    if (ext === 'doc' || ext === 'docx' || ext === 'ppt' || ext === 'pptx' || ext === 'txt') {
+      return {
+        label: ext.toUpperCase(),
+        isApk: false,
+        bgClass: 'bg-blue-600 text-white',
+        Icon: FileText,
+      };
+    }
+    if (resolvedMime.startsWith('video/') || ['mp4', 'mkv', '3gp', 'mov', 'avi'].includes(ext)) {
+      return {
+        label: ext ? ext.toUpperCase() : 'VIDEO',
+        isApk: false,
+        bgClass: 'bg-purple-600 text-white',
+        Icon: Film,
+      };
+    }
+    if (resolvedMime.startsWith('audio/') || ['mp3', 'wav', 'aac', 'm4a', 'ogg'].includes(ext)) {
+      return {
+        label: ext ? ext.toUpperCase() : 'AUDIO',
+        isApk: false,
+        bgClass: 'bg-pink-600 text-white',
+        Icon: Music,
+      };
+    }
+    if (resolvedMime.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext)) {
+      return {
+        label: ext ? ext.toUpperCase() : 'FOTO',
+        isApk: false,
+        bgClass: 'bg-indigo-600 text-white',
+        Icon: ImageIcon,
+      };
+    }
+    return {
+      label: ext ? ext.toUpperCase().slice(0, 5) : 'FILE',
+      isApk: false,
+      bgClass: 'bg-slate-600 text-white',
+      Icon: FileGenericIcon,
+    };
+  };
+
+  const resolveBase64Payload = async (dataUrl?: string, fileId?: string): Promise<string> => {
+    if (dataUrl && dataUrl.startsWith('data:')) return dataUrl;
+    if (fileId) {
+      const dbDataUrl = await getFileDataUrlFromLocalDb(fileId);
+      if (dbDataUrl) return dbDataUrl;
+    }
+    if (dataUrl) {
+      const resp = await fetch(dataUrl);
+      const blob = await resp.blob();
+      return await blobToDataUrl(blob);
+    }
+    throw new Error('Data file lokal tidak tersedia');
+  };
+
+  const resolvePlayableOrDownloadUrl = async (dataUrl?: string, fileId?: string): Promise<string | null> => {
+    if (fileId) {
+      const blob = await getFileBlobFromLocalDb(fileId);
+      if (blob) {
+        return URL.createObjectURL(blob);
+      }
+    }
+    return dataUrl || null;
+  };
+
+  const sendLargePayloadToBridge = (
+    bridge: any,
+    action: 'open' | 'share' | 'save',
+    base64DataUrl: string,
+    name: string,
+    mimeType: string
+  ): boolean => {
+    const canChunkedBridge =
+      typeof bridge.beginBridgeFile === 'function' &&
+      typeof bridge.appendBridgeFileChunk === 'function' &&
+      ((action === 'open' && typeof bridge.finishOpenBridgeFile === 'function') ||
+        (action === 'share' && typeof bridge.finishShareBridgeFile === 'function') ||
+        (action === 'save' && typeof bridge.finishSaveBridgeFile === 'function'));
+
+    if (!canChunkedBridge) return false;
+
+    const cleanBase64 = base64DataUrl.includes(',') ? base64DataUrl.split(',', 2)[1] : base64DataUrl;
+    const token = bridge.beginBridgeFile(name, mimeType);
+    if (!token || String(token).startsWith('ERROR:')) return false;
+
+    const BRIDGE_CHUNK_CHARS = 512 * 1024;
+    for (let offset = 0; offset < cleanBase64.length; offset += BRIDGE_CHUNK_CHARS) {
+      const slice = cleanBase64.slice(offset, offset + BRIDGE_CHUNK_CHARS);
+      const res = bridge.appendBridgeFileChunk(token, slice);
+      if (res && String(res).startsWith('ERROR:')) {
+        return false;
+      }
+    }
+
+    if (action === 'open') {
+      bridge.finishOpenBridgeFile(token, name, mimeType);
+    } else if (action === 'share') {
+      bridge.finishShareBridgeFile(token, name, mimeType);
+    } else {
+      bridge.finishSaveBridgeFile(token, name, mimeType);
+    }
+    return true;
   };
 
   // Enhanced Download / Save file helper for AndroidBridge.saveFile / saveBase64File
-  const handleDownloadFile = async (dataUrl?: string, fileName?: string, mimeType?: string) => {
-    if (!dataUrl) return;
+  const handleDownloadFile = async (
+    dataUrl?: string,
+    fileName?: string,
+    mimeType?: string,
+    fileId?: string
+  ) => {
+    if (!dataUrl && !fileId) return;
     const name = fileName || 'whatsappau_file';
     const type = inferMimeType(name, mimeType);
     const bridge = (window as any).AndroidBridge;
 
     if (bridge && (typeof bridge.saveFile === 'function' || typeof bridge.saveBase64File === 'function')) {
       try {
-        const base64Data = await resolveBase64Payload(dataUrl).catch(() => dataUrl);
+        const base64Data = await resolveBase64Payload(dataUrl, fileId);
+        if (base64Data.length > 1500000 && sendLargePayloadToBridge(bridge, 'save', base64Data, name, type)) {
+          return;
+        }
         if (typeof bridge.saveFile === 'function') {
           bridge.saveFile(base64Data, name, type);
         } else {
@@ -633,24 +853,37 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       }
     }
 
+    const resolvedUrl = await resolvePlayableOrDownloadUrl(dataUrl, fileId);
+    if (!resolvedUrl) return;
     const link = document.createElement('a');
-    link.href = dataUrl;
+    link.href = resolvedUrl;
     link.download = name;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    if (resolvedUrl !== dataUrl && resolvedUrl.startsWith('blob:')) {
+      setTimeout(() => URL.revokeObjectURL(resolvedUrl), 30000);
+    }
   };
 
-  // Native Android Open File via FileProvider + Intent.ACTION_VIEW
-  const handleOpenFile = async (dataUrl?: string, fileName?: string, mimeType?: string) => {
-    if (!dataUrl) return;
+  // Native Android Open / Install File via FileProvider + Intent.ACTION_VIEW
+  const handleOpenFile = async (
+    dataUrl?: string,
+    fileName?: string,
+    mimeType?: string,
+    fileId?: string
+  ) => {
+    if (!dataUrl && !fileId) return;
     const name = fileName || 'whatsappau_dokumen';
     const type = inferMimeType(name, mimeType);
     const bridge = (window as any).AndroidBridge;
 
     if (bridge && typeof bridge.openFileFromBase64 === 'function') {
       try {
-        const base64Data = await resolveBase64Payload(dataUrl).catch(() => dataUrl);
+        const base64Data = await resolveBase64Payload(dataUrl, fileId);
+        if (base64Data.length > 1500000 && sendLargePayloadToBridge(bridge, 'open', base64Data, name, type)) {
+          return;
+        }
         bridge.openFileFromBase64(base64Data, name, type);
         return;
       } catch (err) {
@@ -659,29 +892,39 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
 
     try {
-      const resp = await fetch(dataUrl);
+      const resolvedUrl = await resolvePlayableOrDownloadUrl(dataUrl, fileId);
+      if (!resolvedUrl) return;
+      const resp = await fetch(resolvedUrl);
       const blob = await resp.blob();
       const blobUrl = URL.createObjectURL(blob);
       const opened = window.open(blobUrl, '_blank', 'noopener,noreferrer');
       if (!opened) {
-        await handleDownloadFile(dataUrl, name, type);
+        await handleDownloadFile(resolvedUrl, name, type, fileId);
       }
       setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
     } catch {
-      await handleDownloadFile(dataUrl, name, type);
+      await handleDownloadFile(dataUrl, name, type, fileId);
     }
   };
 
   // Native Android Share File via FileProvider + Intent.ACTION_SEND
-  const handleShareFile = async (dataUrl?: string, fileName?: string, mimeType?: string) => {
-    if (!dataUrl) return;
+  const handleShareFile = async (
+    dataUrl?: string,
+    fileName?: string,
+    mimeType?: string,
+    fileId?: string
+  ) => {
+    if (!dataUrl && !fileId) return;
     const name = fileName || 'whatsappau_file';
     const type = inferMimeType(name, mimeType);
     const bridge = (window as any).AndroidBridge;
 
     if (bridge && typeof bridge.shareFileFromBase64 === 'function') {
       try {
-        const base64Data = await resolveBase64Payload(dataUrl).catch(() => dataUrl);
+        const base64Data = await resolveBase64Payload(dataUrl, fileId);
+        if (base64Data.length > 1500000 && sendLargePayloadToBridge(bridge, 'share', base64Data, name, type)) {
+          return;
+        }
         bridge.shareFileFromBase64(base64Data, name, type);
         return;
       } catch (err) {
@@ -691,19 +934,22 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
     if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
       try {
-        const resp = await fetch(dataUrl);
-        const blob = await resp.blob();
-        const file = new File([blob], name, { type });
-        if (!navigator.canShare || navigator.canShare({ files: [file] })) {
-          await navigator.share({ title: name, files: [file] });
-          return;
+        const resolvedUrl = await resolvePlayableOrDownloadUrl(dataUrl, fileId);
+        if (resolvedUrl) {
+          const resp = await fetch(resolvedUrl);
+          const blob = await resp.blob();
+          const file = new File([blob], name, { type });
+          if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+            await navigator.share({ title: name, files: [file] });
+            return;
+          }
         }
       } catch (err) {
         console.warn('Web Share API error:', err);
       }
     }
 
-    await handleDownloadFile(dataUrl, name, type);
+    await handleDownloadFile(dataUrl, name, type, fileId);
   };
 
   const reactionEmojis = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🫡'];
@@ -749,7 +995,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       <input
         ref={docInputRef}
         type="file"
-        accept=".pdf,.doc,.docx,.xls,.xlsx,.txt,.zip"
+        accept="*/*"
         className="hidden"
         onChange={handleDocFileChange}
       />
@@ -1665,62 +1911,140 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       </div>
                     ) : null}
 
-                    {/* 2. Real Document Type (Tap card to open natively, Share & Save buttons alongside) */}
-                    {msg.type === 'document' ? (
-                      <div className="flex items-center gap-2 p-2.5 rounded-xl bg-black/10 dark:bg-white/5 my-1 border border-black/5 dark:border-white/5">
-                        <div
-                          role="button"
-                          tabIndex={0}
-                          data-waau-file-action="open"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (msg.mediaUrl) {
-                              void handleOpenFile(msg.mediaUrl, msg.fileName || msg.text, msg.mimeType);
-                            }
-                          }}
-                          className="flex items-center gap-3 flex-1 min-w-0 cursor-pointer active:opacity-80"
-                          title="Ketuk untuk membuka dokumen"
-                        >
-                          <div className="w-10 h-10 rounded-xl bg-purple-600 text-white flex items-center justify-center flex-shrink-0">
-                            <FileText className="w-5 h-5" />
+                    {/* 2. Universal File Card (APK, ZIP, PDF, DOC, XLS, Video, Audio, dll. + Chunk Progress + Buka/Instal & Bagikan) */}
+                    {msg.type === 'document' ? (() => {
+                      const fileMeta = getFileVisualMeta(msg.fileName || msg.text, msg.mimeType);
+                      const FileCategoryIcon = fileMeta.Icon;
+                      const isTransferring =
+                        typeof msg.transferProgress === 'number' && msg.transferProgress < 100;
+                      const isReady = Boolean(msg.mediaUrl || msg.fileId) && !isTransferring;
+                      const displayFileName = msg.fileName || msg.text;
+                      const hasExtraCaption =
+                        Boolean(msg.fileName) &&
+                        Boolean(msg.text) &&
+                        msg.text.trim() !== msg.fileName?.trim();
+
+                      return (
+                        <div className="my-1 space-y-2 min-w-[225px] max-w-[300px]">
+                          <div className="p-2.5 rounded-xl bg-black/15 dark:bg-white/5 border border-black/10 dark:border-white/10 space-y-2.5">
+                            <div
+                              role="button"
+                              tabIndex={0}
+                              data-waau-file-action="open"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (isReady) {
+                                  void handleOpenFile(
+                                    msg.mediaUrl,
+                                    displayFileName,
+                                    msg.mimeType,
+                                    msg.fileId
+                                  );
+                                }
+                              }}
+                              className={`flex items-center gap-3 ${isReady ? 'cursor-pointer active:opacity-80' : ''}`}
+                              title={fileMeta.isApk ? 'Ketuk untuk instal APK' : 'Ketuk untuk membuka file'}
+                            >
+                              <div className={`w-11 h-11 rounded-xl ${fileMeta.bgClass} flex flex-col items-center justify-center flex-shrink-0 shadow-sm`}>
+                                <FileCategoryIcon className="w-5 h-5" />
+                                <span className="text-[8px] font-extrabold leading-none mt-0.5 tracking-wider">
+                                  {fileMeta.label}
+                                </span>
+                              </div>
+                              <div className="flex-1 min-w-0">
+                                <h4 className="font-bold text-xs leading-snug break-all line-clamp-2">
+                                  {displayFileName}
+                                </h4>
+                                <p className="text-[11px] text-gray-300/80 font-mono mt-0.5 truncate">
+                                  {msg.fileSize || 'File'} · {fileMeta.label}
+                                </p>
+                              </div>
+                            </div>
+
+                            {isTransferring && (
+                              <div className="space-y-1">
+                                <div className="flex items-center justify-between text-[10px] font-semibold text-[#25D366] tabular-nums">
+                                  <span>
+                                    {msg.transferMode === 'upload'
+                                      ? 'Mengunggah potongan file...'
+                                      : 'Menyusun file...'}
+                                  </span>
+                                  <span>{msg.transferProgress}%</span>
+                                </div>
+                                <div className="w-full h-1.5 rounded-full bg-black/25 dark:bg-white/10 overflow-hidden">
+                                  <div
+                                    className="h-full bg-[#00A884] rounded-full transition-all duration-200"
+                                    style={{ width: `${Math.max(4, msg.transferProgress || 0)}%` }}
+                                  />
+                                </div>
+                              </div>
+                            )}
+
+                            {isReady && (
+                              <div className="flex items-center gap-1.5 pt-0.5">
+                                <button
+                                  type="button"
+                                  data-waau-file-action="open"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleOpenFile(
+                                      msg.mediaUrl,
+                                      displayFileName,
+                                      msg.mimeType,
+                                      msg.fileId
+                                    );
+                                  }}
+                                  className="flex-1 py-1.5 px-2.5 rounded-lg bg-[#00A884] hover:bg-[#008f72] text-white text-[11px] font-bold flex items-center justify-center gap-1.5 shadow-sm transition-colors"
+                                  title={fileMeta.isApk ? 'Instal Aplikasi Android (.apk)' : 'Buka File'}
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                                  <span>{fileMeta.isApk ? 'Buka / Instal' : 'Buka / Instal'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  data-waau-file-action="share"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleShareFile(
+                                      msg.mediaUrl,
+                                      displayFileName,
+                                      msg.mimeType,
+                                      msg.fileId
+                                    );
+                                  }}
+                                  className="py-1.5 px-2.5 rounded-lg bg-[#202C33] hover:bg-[#2A3942] text-[#25D366] border border-[#00A884]/30 text-[11px] font-bold flex items-center justify-center gap-1 shadow-sm transition-colors"
+                                  title="Bagikan File ke Aplikasi Lain"
+                                >
+                                  <Share2 className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Bagikan</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  data-waau-file-action="save"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleDownloadFile(
+                                      msg.mediaUrl,
+                                      displayFileName,
+                                      msg.mimeType,
+                                      msg.fileId
+                                    );
+                                  }}
+                                  className="p-1.5 rounded-lg bg-black/20 hover:bg-black/30 text-gray-200 flex-shrink-0"
+                                  title="Simpan ke Download HP"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
                           </div>
-                          <div className="flex-1 min-w-0 pr-1">
-                            <h4 className="font-bold text-xs truncate">{msg.fileName || msg.text}</h4>
-                            <p className="text-[10px] text-gray-400 font-mono mt-0.5 truncate">
-                              {msg.fileSize || 'Dokumen'} · Ketuk buka
-                            </p>
-                          </div>
+
+                          {hasExtraCaption && (
+                            <p className="leading-relaxed whitespace-pre-wrap text-sm">{msg.text}</p>
+                          )}
                         </div>
-                        {msg.mediaUrl && (
-                          <div className="flex items-center gap-1.5 flex-shrink-0">
-                            <button
-                              type="button"
-                              data-waau-file-action="share"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleShareFile(msg.mediaUrl, msg.fileName || msg.text, msg.mimeType);
-                              }}
-                              className="p-2 rounded-full bg-[#202C33] text-[#00A884] hover:bg-[#2A3942] border border-[#00A884]/30 flex-shrink-0 shadow"
-                              title="Bagikan Dokumen ke Aplikasi Lain"
-                            >
-                              <Share2 className="w-4 h-4" />
-                            </button>
-                            <button
-                              type="button"
-                              data-waau-file-action="save"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleDownloadFile(msg.mediaUrl, msg.fileName || msg.text, msg.mimeType);
-                              }}
-                              className="p-2 rounded-full bg-[#00A884] text-white hover:bg-[#008f72] flex-shrink-0 shadow"
-                              title="Unduh Dokumen ke HP"
-                            >
-                              <Download className="w-4 h-4" />
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    ) : null}
+                      );
+                    })() : null}
 
                     {/* 3. Real Location Type */}
                     {msg.type === 'location' && msg.location ? (
@@ -1941,6 +2265,71 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         </div>
       )}
 
+      {/* File Send Error Banner */}
+      {fileSendError && (
+        <div
+          className={`px-4 py-2 flex items-center justify-between text-xs border-t flex-shrink-0 ${
+            darkMode ? 'bg-red-950/60 border-red-800/60 text-red-200' : 'bg-red-50 border-red-200 text-red-700'
+          }`}
+        >
+          <span className="truncate pr-2">{fileSendError}</span>
+          <button
+            type="button"
+            onClick={() => setFileSendError(null)}
+            className="p-1 rounded-full hover:bg-black/10 shrink-0"
+            title="Tutup"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Pre-Send Universal File Preview Banner */}
+      {pendingFile && !isRecording && !editingMessage && (() => {
+        const previewMeta = getFileVisualMeta(pendingFile.name, pendingFile.mimeType);
+        const PreviewIcon = previewMeta.Icon;
+        return (
+          <div
+            className={`px-3.5 py-2.5 flex items-center justify-between gap-2.5 border-t flex-shrink-0 ${
+              darkMode ? 'bg-[#1F2C34] border-[#2A3942] text-white' : 'bg-gray-100 border-gray-300 text-gray-900'
+            }`}
+          >
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <div className={`w-10 h-10 rounded-xl ${previewMeta.bgClass} flex flex-col items-center justify-center shrink-0 shadow`}>
+                <PreviewIcon className="w-4 h-4" />
+                <span className="text-[8px] font-extrabold leading-none mt-0.5">{previewMeta.label}</span>
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-bold truncate">{pendingFile.name}</p>
+                <p className="text-[11px] text-gray-400 font-mono truncate">
+                  {pendingFile.sizeStr}
+                  {pendingFile.isChunked ? ' · Pengiriman bertahap 400 KB' : ' · Kirim langsung'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleConfirmSendPendingFile()}
+                disabled={isSendingFile}
+                className="px-3 py-1.5 bg-[#00A884] hover:bg-[#008f72] text-white text-xs font-bold rounded-lg shadow flex items-center gap-1 disabled:opacity-60"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>Kirim</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingFile(null)}
+                className="w-8 h-8 flex items-center justify-center rounded-full text-gray-400 hover:text-white hover:bg-black/15"
+                title="Batal Lampiran"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Compact Emoji Picker Popover */}
       {showEmojiPicker && !isRecording && (
         <div
@@ -2009,7 +2398,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             >
               <button
                 type="button"
-                onClick={() => docInputRef.current?.click()}
+                onClick={() => {
+                  setShowAttachMenu(false);
+                  docInputRef.current?.click();
+                }}
                 className="flex flex-col items-center gap-1.5 p-2 rounded-xl hover:bg-black/5 dark:hover:bg-white/5"
               >
                 <div className="w-11 h-11 rounded-full bg-purple-600 text-white flex items-center justify-center shadow">
@@ -2077,13 +2469,35 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               <Smile className="w-5 h-5" />
             </button>
 
+            {!editingMessage && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAttachMenu(false);
+                  docInputRef.current?.click();
+                }}
+                className={`w-8 h-9 flex items-center justify-center rounded-full shrink-0 ${
+                  pendingFile ? 'text-[#00A884]' : 'text-gray-400 hover:text-gray-200'
+                }`}
+                title="Lampirkan Semua Jenis File"
+              >
+                <Paperclip className="w-5 h-5" />
+              </button>
+            )}
+
             <input
               ref={textInputRef}
               type="text"
               value={inputText}
               onChange={(e) => handleInputChange(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && handleSendText()}
-              placeholder={editingMessage ? 'Ubah pesan...' : 'Ketik pesan...'}
+              placeholder={
+                editingMessage
+                  ? 'Ubah pesan...'
+                  : pendingFile
+                  ? 'Tambah keterangan file (opsional)...'
+                  : 'Ketik pesan...'
+              }
               className="flex-1 min-w-0 bg-transparent text-sm focus:outline-none placeholder-gray-400 py-1.5"
             />
 
@@ -2091,13 +2505,11 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               <>
                 <button
                   type="button"
-                  onClick={() => setShowAttachMenu(!showAttachMenu)}
-                  className={`w-8 h-9 flex items-center justify-center rounded-full transition-transform shrink-0 ${
-                    showAttachMenu ? 'rotate-45 text-[#00A884]' : 'text-gray-400 hover:text-gray-200'
-                  }`}
-                  title="Lampirkan File"
+                  onClick={handleSendRealLocation}
+                  className="w-8 h-9 flex items-center justify-center rounded-full text-gray-400 hover:text-gray-200 shrink-0"
+                  title="Kirim Lokasi GPS"
                 >
-                  <Paperclip className="w-5 h-5" />
+                  <MapPin className="w-4 h-4" />
                 </button>
 
                 <button
@@ -2114,13 +2526,25 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
           <button
             type="button"
-            onClick={inputText.trim() || editingMessage ? () => handleSendText() : handleStartVoiceRecording}
+            onClick={
+              inputText.trim() || editingMessage || pendingFile
+                ? () => handleSendText()
+                : handleStartVoiceRecording
+            }
             className="w-11 h-11 bg-[#00A884] hover:bg-[#008f72] text-white rounded-full flex items-center justify-center shadow-lg transition-transform active:scale-95 flex-shrink-0"
-            title={editingMessage ? 'Simpan Perubahan' : inputText.trim() ? 'Kirim Pesan' : 'Rekam Pesan Suara'}
+            title={
+              editingMessage
+                ? 'Simpan Perubahan'
+                : pendingFile
+                ? 'Kirim File'
+                : inputText.trim()
+                ? 'Kirim Pesan'
+                : 'Rekam Pesan Suara'
+            }
           >
             {editingMessage ? (
               <Check className="w-5 h-5" />
-            ) : inputText.trim() ? (
+            ) : inputText.trim() || pendingFile ? (
               <Send className="w-5 h-5 ml-0.5" />
             ) : (
               <Mic className="w-5 h-5" />

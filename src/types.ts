@@ -29,6 +29,10 @@ export interface Message {
   fileName?: string;
   fileSize?: string;
   mimeType?: string;
+  fileId?: string;
+  totalChunks?: number;
+  transferProgress?: number;
+  transferMode?: 'upload' | 'download';
   duration?: number; // for voice note in seconds
   location?: { lat: number; lng: number; address: string };
   contact?: { name: string; phone: string; unit: string };

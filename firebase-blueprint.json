@@ -341,6 +341,12 @@
         "fileName": { "type": "string", "maxLength": 200 },
         "fileSize": { "type": "string", "maxLength": 40 },
         "mimeType": { "type": "string", "maxLength": 120 },
+        "fileId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "totalChunks": { "type": "integer" },
         "duration": { "type": "number" },
         "location": { "type": "object" },
         "contact": { "type": "object" },
@@ -351,6 +357,36 @@
         "statusPayload": { "type": "object" }
       },
       "required": ["msgId", "packetType", "fromNrp", "toNrp", "timestamp", "createdAt"]
+    },
+    "WaauFileChunk": {
+      "title": "WaauFileChunk",
+      "description": "Encrypted 400 KB binary chunk for large file transfers (>= 400 KB) queued until receiver reassembles and deletes.",
+      "type": "object",
+      "properties": {
+        "fileId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "chunkIndex": { "type": "integer" },
+        "totalChunks": { "type": "integer" },
+        "fromNrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "toNrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "iv": { "type": "string", "maxLength": 256 },
+        "data": { "type": "string", "maxLength": 700000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fileId", "chunkIndex", "totalChunks", "fromNrp", "toNrp", "data", "createdAt"]
     }
   },
   "firestore": {
@@ -381,6 +417,10 @@
     "/waau_messages/{msgDocId}": {
       "schema": { "$ref": "#/entities/WaauMessage" },
       "description": "Encrypted AES-256-GCM chat packets queued per recipient NRP and deleted upon receipt."
+    },
+    "/waau_file_chunks/{chunkDocId}": {
+      "schema": { "$ref": "#/entities/WaauFileChunk" },
+      "description": "Temporary encrypted 400 KB file chunks for large file transfers, deleted after reassembly."
     }
   }
 }

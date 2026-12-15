@@ -298,8 +298,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'msgId', 'packetType', 'fromNrp', 'toNrp', 'senderName', 'rank', 'unit', 'avatar',
           'iv', 'data', 'msgType', 'timestamp', 'createdAt', 'replyTo', 'isForwarded',
-          'expiresAt', 'mediaUrl', 'fileName', 'fileSize', 'mimeType', 'duration',
-          'location', 'contact', 'msgIds', 'emoji', 'userName', 'seconds', 'statusPayload'
+          'expiresAt', 'mediaUrl', 'fileName', 'fileSize', 'mimeType', 'fileId', 'totalChunks',
+          'duration', 'location', 'contact', 'msgIds', 'emoji', 'userName', 'seconds', 'statusPayload'
         ])
         && isValidId(data.msgId)
         && data.packetType in [
@@ -333,6 +333,8 @@ service cloud.firestore {
         && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 200))
         && (!('fileSize' in data) || (data.fileSize is string && data.fileSize.size() <= 40))
         && (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 120))
+        && (!('fileId' in data) || isValidId(data.fileId))
+        && (!('totalChunks' in data) || (data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 250))
         && (!('duration' in data) || data.duration is number)
         && (!('location' in data) || (
           data.location is map
@@ -390,6 +392,35 @@ service cloud.firestore {
       allow create: if isValidId(msgDocId) && isValidMessage(incoming());
       allow update: if false;
       allow delete: if isValidId(msgDocId);
+    }
+
+    // Encrypted 400 KB binary chunks for large file transfers (>= 400 KB)
+    function isValidFileChunk(data) {
+      return data.keys().hasAll([
+          'fileId', 'chunkIndex', 'totalChunks', 'fromNrp', 'toNrp', 'data', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'fileId', 'chunkIndex', 'totalChunks', 'fromNrp', 'toNrp', 'iv', 'data', 'createdAt'
+        ])
+        && isValidId(data.fileId)
+        && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 250
+        && data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 250
+        && data.chunkIndex < data.totalChunks
+        && isValidNrp(data.fromNrp)
+        && isValidNrp(data.toNrp)
+        && data.fromNrp != data.toNrp
+        && (!('iv' in data) || (data.iv is string && data.iv.size() <= 256))
+        && data.data is string && data.data.size() >= 1 && data.data.size() <= 700000
+        && data.createdAt is timestamp
+        && data.createdAt == request.time;
+    }
+
+    match /waau_file_chunks/{chunkDocId} {
+      allow get: if isValidId(chunkDocId);
+      allow list: if resource.data.toNrp is string || resource.data.fileId is string;
+      allow create: if isValidId(chunkDocId) && isValidFileChunk(incoming());
+      allow update: if false;
+      allow delete: if isValidId(chunkDocId);
     }
   }
 }

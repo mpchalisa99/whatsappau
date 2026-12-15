@@ -13,12 +13,13 @@ export function normalizeNrp(nrp: string): string {
 }
 
 export function uint8ToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const len = bytes.byteLength;
-  for (let i = 0; i < len; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+    parts.push(String.fromCharCode.apply(null, Array.from(slice)));
   }
-  return btoa(binary);
+  return btoa(parts.join(''));
 }
 
 export function base64ToUint8(base64: string): Uint8Array {
@@ -123,4 +124,47 @@ export async function decryptMessage(aesKey: CryptoKey, ciphertextBase64: string
     console.error('Decryption error:', err);
     throw new Error('DECRYPTION_FAILED');
   }
+}
+
+/**
+ * Encrypt a binary Uint8Array chunk using AES-256-GCM
+ */
+export async function encryptBinaryChunk(
+  aesKey: CryptoKey,
+  chunkBytes: Uint8Array
+): Promise<{ ciphertext: string; iv: string }> {
+  const iv = window.crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = await window.crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv: iv as unknown as Uint8Array<ArrayBuffer>,
+    },
+    aesKey,
+    chunkBytes as unknown as Uint8Array<ArrayBuffer>
+  );
+  return {
+    ciphertext: uint8ToBase64(new Uint8Array(encrypted)),
+    iv: uint8ToBase64(iv),
+  };
+}
+
+/**
+ * Decrypt a binary chunk encrypted by encryptBinaryChunk
+ */
+export async function decryptBinaryChunk(
+  aesKey: CryptoKey,
+  ciphertextBase64: string,
+  ivBase64: string
+): Promise<Uint8Array> {
+  const ivBytes = base64ToUint8(ivBase64);
+  const cipherBytes = base64ToUint8(ciphertextBase64);
+  const decrypted = await window.crypto.subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv: ivBytes as unknown as Uint8Array<ArrayBuffer>,
+    },
+    aesKey,
+    cipherBytes as unknown as Uint8Array<ArrayBuffer>
+  );
+  return new Uint8Array(decrypted);
 }

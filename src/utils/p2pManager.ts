@@ -28,8 +28,12 @@ import {
   derivePairAesKey,
   encryptMessage,
   decryptMessage,
+  encryptBinaryChunk,
+  decryptBinaryChunk,
+  base64ToUint8,
   normalizeNrp,
 } from './crypto';
+import { saveFileToLocalDb, getFileObjectUrlFromLocalDb } from './fileStorage';
 import { soundManager } from './audio';
 
 const MASTER_NRP_MAP = masterNrp as Record<string, string>;
@@ -314,6 +318,14 @@ export class P2PManager {
   private chatFallbackTimers: Map<string, any> = new Map();
 
   private onMessageCallback?: (nrp: string, message: Message) => void;
+  private onFileChunkUpdateCallback?: (
+    nrp: string,
+    msgId: string,
+    fileId: string,
+    progress: number,
+    resolvedUrl?: string
+  ) => void;
+  private inProgressChunkDownloads: Map<string, Promise<void>> = new Map();
   private onMessageStatusCallback?: (
     nrp: string,
     msgId: string,
@@ -1191,6 +1203,13 @@ export class P2PManager {
       onStatusReceived?: (status: StatusStory) => void;
       onContactDiscovered: (profile: UserProfile) => void;
       onDirectoryUpdated?: (peers: UserProfile[]) => void;
+      onFileChunkUpdate?: (
+        nrp: string,
+        msgId: string,
+        fileId: string,
+        progress: number,
+        resolvedUrl?: string
+      ) => void;
       onConnectionStatus: (status: 'connected' | 'connecting' | 'disconnected') => void;
       onIncomingCall: (call: MediaConnection, callerNrp: string, isVideo: boolean) => void;
       onFcmIncomingWake?: (callerNrp: string, callerName: string, isVideo: boolean) => void;
@@ -1204,6 +1223,7 @@ export class P2PManager {
     this.myNrp = normalizeNrp(nrp);
     this.myProfile = profile;
     this.onMessageCallback = callbacks.onMessage;
+    this.onFileChunkUpdateCallback = callbacks.onFileChunkUpdate;
     this.onMessageStatusCallback = callbacks.onMessageStatus;
     this.onMessageEditedCallback = callbacks.onMessageEdited;
     this.onMessageDeletedCallback = callbacks.onMessageDeleted;
@@ -1549,6 +1569,9 @@ export class P2PManager {
         if (first) this.processedMsgIds.delete(first);
       }
 
+      const hasChunkedFile =
+        Boolean(data.fileId) && typeof data.totalChunks === 'number' && data.totalChunks > 0;
+
       const msg: Message = {
         id: data.msgId || 'm-' + Date.now(),
         chatId: peerNrp,
@@ -1565,6 +1588,10 @@ export class P2PManager {
         fileName: data.fileName,
         fileSize: data.fileSize,
         mimeType: data.mimeType,
+        fileId: data.fileId,
+        totalChunks: typeof data.totalChunks === 'number' ? data.totalChunks : undefined,
+        transferProgress: hasChunkedFile ? 0 : undefined,
+        transferMode: hasChunkedFile ? 'download' : undefined,
         duration: data.duration,
         location: data.location,
         contact: data.contact,
@@ -1581,6 +1608,17 @@ export class P2PManager {
       });
 
       this.onMessageCallback?.(peerNrp, msg);
+
+      if (hasChunkedFile && data.fileId && data.totalChunks) {
+        void this.reassembleChunkedFileFromFirestore(
+          peerNrp,
+          msg.id,
+          String(data.fileId),
+          Number(data.totalChunks),
+          data.fileName || 'whatsappau_file',
+          data.mimeType || 'application/octet-stream'
+        );
+      }
 
       try {
         let preview = decryptedText;
@@ -1704,6 +1742,8 @@ export class P2PManager {
       fileName?: string;
       fileSize?: string;
       mimeType?: string;
+      fileId?: string;
+      totalChunks?: number;
       duration?: number;
       location?: { lat: number; lng: number; address: string };
       contact?: { name: string; phone: string; unit: string };
@@ -1767,6 +1807,10 @@ export class P2PManager {
     if (opts.fileName) docData.fileName = String(opts.fileName).slice(0, 200);
     if (opts.fileSize) docData.fileSize = String(opts.fileSize).slice(0, 40);
     if (opts.mimeType) docData.mimeType = String(opts.mimeType).slice(0, 120);
+    if (opts.fileId) docData.fileId = String(opts.fileId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120);
+    if (typeof opts.totalChunks === 'number' && Number.isInteger(opts.totalChunks) && opts.totalChunks >= 1) {
+      docData.totalChunks = opts.totalChunks;
+    }
     if (typeof opts.duration === 'number' && Number.isFinite(opts.duration)) {
       docData.duration = opts.duration;
     }
@@ -3787,6 +3831,9 @@ export class P2PManager {
           if (first) this.processedMsgIds.delete(first);
         }
 
+        const hasChunkedFile =
+          Boolean(data.fileId) && typeof data.totalChunks === 'number' && data.totalChunks > 0;
+
         const msg: Message = {
           id: data.msgId || 'm-' + Date.now(),
           chatId: peerNrp,
@@ -3803,6 +3850,10 @@ export class P2PManager {
           fileName: data.fileName,
           fileSize: data.fileSize,
           mimeType: data.mimeType,
+          fileId: data.fileId,
+          totalChunks: typeof data.totalChunks === 'number' ? data.totalChunks : undefined,
+          transferProgress: hasChunkedFile ? 0 : undefined,
+          transferMode: hasChunkedFile ? 'download' : undefined,
           duration: data.duration,
           location: data.location,
           contact: data.contact,
@@ -3822,6 +3873,17 @@ export class P2PManager {
 
         if (this.onMessageCallback) {
           this.onMessageCallback(peerNrp, msg);
+        }
+
+        if (hasChunkedFile && data.fileId && data.totalChunks) {
+          void this.reassembleChunkedFileFromFirestore(
+            peerNrp,
+            msg.id,
+            String(data.fileId),
+            Number(data.totalChunks),
+            data.fileName || 'whatsappau_file',
+            data.mimeType || 'application/octet-stream'
+          );
         }
 
         try {
@@ -4535,10 +4597,278 @@ export class P2PManager {
       fileName: extra.fileName,
       fileSize: extra.fileSize,
       mimeType: extra.mimeType,
+      fileId: extra.fileId,
+      totalChunks: extra.totalChunks,
       duration: extra.duration,
       location: extra.location,
       contact: extra.contact,
     };
+  }
+
+  public async sendLargeFile(
+    peerNrp: string,
+    file: File,
+    extra: {
+      msgId?: string;
+      caption?: string;
+      fileSize: string;
+      mimeType: string;
+      replyTo?: { id: string; senderName: string; text: string };
+      expiresAt?: number;
+    },
+    myProfile: UserProfile,
+    onProgress?: (percent: number) => void
+  ): Promise<Message> {
+    const cleanNrp = normalizeNrp(peerNrp);
+    if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) {
+      throw new Error('NRP pengirim belum terdaftar (harus 6 digit angka).');
+    }
+    if (!/^[0-9]{6}$/.test(cleanNrp)) {
+      throw new Error(`NRP tujuan tidak valid (${peerNrp}).`);
+    }
+
+    await ensureSilentAnonymousAuth();
+
+    const CHUNK_SIZE = 400 * 1024; // 400 KB raw binary per chunk -> ~546 KB encrypted base64 (< 1 MiB Firestore limit)
+    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+    if (totalChunks > 250) {
+      throw new Error('Ukuran file melebihi batas maksimal 100 MB.');
+    }
+
+    const msgId =
+      extra.msgId || 'm-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6);
+    const fileId = 'file_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+    const timestamp = Date.now();
+    const resolvedMime = extra.mimeType || file.type || 'application/octet-stream';
+
+    // Persist locally in IndexedDB so sender history & reopening always works offline
+    const localBlobUrl = await saveFileToLocalDb(fileId, file, file.name, resolvedMime);
+
+    const aesKey = await derivePairAesKey(this.myNrp, cleanNrp);
+    const uploadedChunkIds: string[] = [];
+
+    try {
+      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+        const start = chunkIndex * CHUNK_SIZE;
+        const end = Math.min(file.size, start + CHUNK_SIZE);
+        const sliceBuffer = await file.slice(start, end).arrayBuffer();
+        const encryptedChunk = await encryptBinaryChunk(aesKey, new Uint8Array(sliceBuffer));
+
+        const chunkDocId = `${fileId}_c_${chunkIndex}`.slice(0, 120);
+        await setDoc(doc(db, 'waau_file_chunks', chunkDocId), {
+          fileId,
+          chunkIndex,
+          totalChunks,
+          fromNrp: this.myNrp,
+          toNrp: cleanNrp,
+          iv: encryptedChunk.iv,
+          data: encryptedChunk.ciphertext,
+          createdAt: serverTimestamp(),
+        });
+        uploadedChunkIds.push(chunkDocId);
+
+        const pct = Math.round(((chunkIndex + 1) / totalChunks) * 100);
+        onProgress?.(pct);
+      }
+    } catch (err) {
+      // Clean up any partial uploaded chunks on failure
+      await Promise.allSettled(
+        uploadedChunkIds.map((cId) => deleteDoc(doc(db, 'waau_file_chunks', cId)))
+      );
+      throw err;
+    }
+
+    const messageText = (extra.caption || '').trim() || file.name;
+    const encryptedText = await encryptMessage(aesKey, messageText);
+    const compactAvatar =
+      myProfile.avatar && myProfile.avatar.length < 16000 ? myProfile.avatar : undefined;
+
+    const packet = {
+      type: 'WAU_CHAT',
+      msgId,
+      fromNrp: this.myNrp,
+      toNrp: cleanNrp,
+      senderName: myProfile.name,
+      rank: myProfile.rank,
+      unit: myProfile.unit,
+      avatar: compactAvatar,
+      iv: encryptedText.iv,
+      data: encryptedText.ciphertext,
+      msgType: 'document',
+      timestamp,
+      replyTo: extra.replyTo || undefined,
+      expiresAt: typeof extra.expiresAt === 'number' ? extra.expiresAt : undefined,
+      fileName: file.name,
+      fileSize: extra.fileSize,
+      mimeType: resolvedMime,
+      fileId,
+      totalChunks,
+    };
+
+    // Send notification message AFTER all chunks finished uploading
+    const firestoreResult = await this.writeFirestoreMessagePacket(cleanNrp, {
+      msgId,
+      packetType: 'WAU_CHAT',
+      iv: encryptedText.iv,
+      data: encryptedText.ciphertext,
+      msgType: 'document',
+      timestamp,
+      senderName: myProfile.name,
+      rank: myProfile.rank,
+      unit: myProfile.unit,
+      avatar: compactAvatar,
+      replyTo: extra.replyTo,
+      expiresAt: typeof extra.expiresAt === 'number' ? extra.expiresAt : undefined,
+      fileName: file.name,
+      fileSize: extra.fileSize,
+      mimeType: resolvedMime,
+      fileId,
+      totalChunks,
+    });
+
+    let conn = this.connections.get(cleanNrp);
+    let sentOverOpenConn = false;
+    if (this.isDataConnHealthy(conn)) {
+      try {
+        conn.send(packet);
+        sentOverOpenConn = true;
+        this.pendingAckMap.set(msgId, {
+          peerNrp: cleanNrp,
+          packet,
+          sentAt: Date.now(),
+          attempts: 1,
+        });
+      } catch (e) {
+        this.evictDataConn(cleanNrp, conn);
+      }
+    }
+
+    if (!sentOverOpenConn) {
+      const fallbackTimer = setTimeout(() => {
+        this.chatFallbackTimers.delete(msgId);
+        void this.sendFcmChatFallback(cleanNrp, msgId, `Mengirim file: ${file.name}`, packet, myProfile);
+      }, 3000);
+      this.chatFallbackTimers.set(msgId, fallbackTimer);
+      if (!firestoreResult.ok) {
+        this.outboxQueue.push({
+          peerNrp: cleanNrp,
+          packet,
+          createdAt: Date.now(),
+          attempts: 0,
+        });
+      }
+    }
+
+    return {
+      id: msgId,
+      chatId: cleanNrp,
+      senderId: 'ME',
+      senderName: 'Saya',
+      text: messageText,
+      timestamp,
+      type: 'document',
+      status: 'sent',
+      replyTo: extra.replyTo || undefined,
+      expiresAt: typeof extra.expiresAt === 'number' ? extra.expiresAt : undefined,
+      mediaUrl: localBlobUrl || undefined,
+      fileName: file.name,
+      fileSize: extra.fileSize,
+      mimeType: resolvedMime,
+      fileId,
+      totalChunks,
+      transferProgress: 100,
+    };
+  }
+
+  public async reassembleChunkedFileFromFirestore(
+    peerNrp: string,
+    msgId: string,
+    fileId: string,
+    totalChunks: number,
+    fileName: string,
+    mimeType: string
+  ): Promise<void> {
+    if (!fileId || totalChunks <= 0) return;
+    const existingTask = this.inProgressChunkDownloads.get(fileId);
+    if (existingTask) return existingTask;
+
+    const task = (async () => {
+      try {
+        const cachedUrl = await getFileObjectUrlFromLocalDb(fileId);
+        if (cachedUrl) {
+          this.onFileChunkUpdateCallback?.(peerNrp, msgId, fileId, 100, cachedUrl);
+          return;
+        }
+
+        await ensureSilentAnonymousAuth();
+        const aesKey = await derivePairAesKey(this.myNrp, peerNrp);
+        const decryptedParts: Uint8Array[] = [];
+        const chunkDocIdsToDelete: string[] = [];
+
+        let fallbackByIndex: Map<number, { id: string; data: any }> | null = null;
+
+        for (let i = 0; i < totalChunks; i++) {
+          const deterministicId = `${fileId}_c_${i}`.slice(0, 120);
+          let chunkDocId = deterministicId;
+          let chunkData: any = null;
+
+          const snap = await getDoc(doc(db, 'waau_file_chunks', deterministicId));
+          if (snap.exists()) {
+            chunkData = snap.data();
+          } else {
+            if (!fallbackByIndex) {
+              fallbackByIndex = new Map();
+              const qSnap = await getDocs(
+                query(collection(db, 'waau_file_chunks'), where('fileId', '==', fileId))
+              );
+              qSnap.forEach((d) => {
+                const dData = d.data();
+                if (typeof dData?.chunkIndex === 'number') {
+                  fallbackByIndex!.set(dData.chunkIndex, { id: d.id, data: dData });
+                }
+              });
+            }
+            const found = fallbackByIndex.get(i);
+            if (found) {
+              chunkDocId = found.id;
+              chunkData = found.data;
+            }
+          }
+
+          if (!chunkData || !chunkData.data) {
+            throw new Error(`Potongan file #${i + 1}/${totalChunks} tidak ditemukan di server.`);
+          }
+
+          chunkDocIdsToDelete.push(chunkDocId);
+          const partBytes = chunkData.iv
+            ? await decryptBinaryChunk(aesKey, chunkData.data, chunkData.iv)
+            : base64ToUint8(chunkData.data);
+          decryptedParts.push(partBytes);
+
+          const pct = Math.min(99, Math.round(((i + 1) / totalChunks) * 100));
+          this.onFileChunkUpdateCallback?.(peerNrp, msgId, fileId, pct);
+        }
+
+        const fullBlob = new Blob(decryptedParts as unknown as BlobPart[], {
+          type: mimeType || 'application/octet-stream',
+        });
+        const localUrl = await saveFileToLocalDb(fileId, fullBlob, fileName, mimeType);
+        this.onFileChunkUpdateCallback?.(peerNrp, msgId, fileId, 100, localUrl || undefined);
+
+        // Delete temporary chunk documents after successful local persistence
+        await Promise.allSettled(
+          chunkDocIdsToDelete.map((cId) => deleteDoc(doc(db, 'waau_file_chunks', cId)))
+        );
+      } catch (err) {
+        console.error('Failed to reassemble chunked file from Firestore:', err);
+        this.onFileChunkUpdateCallback?.(peerNrp, msgId, fileId, -1);
+      } finally {
+        this.inProgressChunkDownloads.delete(fileId);
+      }
+    })();
+
+    this.inProgressChunkDownloads.set(fileId, task);
+    return task;
   }
 
   startCall(peerNrp: string, stream: MediaStream, type: 'voice' | 'video'): MediaConnection | null {
