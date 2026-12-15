@@ -22,6 +22,7 @@ import {
   Unsubscribe,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import masterNrp from '../data/masterNrp.json';
 import { UserProfile, Message, CallAction, StatusStory, CallParticipant } from '../types';
 import {
   derivePairAesKey,
@@ -30,6 +31,8 @@ import {
   normalizeNrp,
 } from './crypto';
 import { soundManager } from './audio';
+
+const MASTER_NRP_MAP = masterNrp as Record<string, string>;
 
 // Initialize Firebase App & Firestore using explicit firestoreDatabaseId
 const firebaseApp = initializeApp(firebaseConfig);
@@ -97,14 +100,21 @@ async function testConnection() {
     }
   }
 }
-async function ensureSilentAnonymousAuth() {
-  try {
-    if (!auth.currentUser) {
-      await signInAnonymously(auth);
-    }
-  } catch (error) {
-    console.warn('Silent anonymous auth warning:', error);
+let anonymousAuthPromise: Promise<boolean> | null = null;
+async function ensureSilentAnonymousAuth(): Promise<boolean> {
+  if (auth.currentUser) return true;
+  if (!anonymousAuthPromise) {
+    anonymousAuthPromise = signInAnonymously(auth)
+      .then(() => true)
+      .catch((error) => {
+        console.warn('Silent anonymous auth warning:', error);
+        return false;
+      })
+      .finally(() => {
+        anonymousAuthPromise = null;
+      });
   }
+  return anonymousAuthPromise;
 }
 void ensureSilentAnonymousAuth();
 void testConnection();
@@ -372,8 +382,10 @@ export class P2PManager {
           this.restartActiveCallAndConnectionsIce();
         }
         if (this.myNrp) {
-          this.startFirestoreListeners();
-          void this.syncMyProfileToFirestore(true);
+          void ensureSilentAnonymousAuth().then(() => {
+            this.startFirestoreListeners();
+            void this.syncMyProfileToFirestore(true);
+          });
         }
       });
 
@@ -433,8 +445,10 @@ export class P2PManager {
         this.flushOutboxQueue();
         this.resumeRemoteAudioPlayback();
         if (this.myNrp) {
-          this.startFirestoreListeners();
-          void this.syncMyProfileToFirestore(true);
+          void ensureSilentAnonymousAuth().then(() => {
+            this.startFirestoreListeners();
+            void this.syncMyProfileToFirestore(true);
+          });
         }
       };
 
@@ -998,11 +1012,19 @@ export class P2PManager {
   private async syncMyProfileToFirestore(online: boolean): Promise<void> {
     if (!this.myNrp || !this.myProfile) return;
     if (!/^[0-9]{6}$/.test(this.myNrp)) return;
+    await ensureSilentAnonymousAuth();
     const path = `waau_profiles/${this.myNrp}`;
     try {
+      const resolvedMasterName = MASTER_NRP_MAP[this.myNrp];
+      const resolvedDisplayName = (
+        resolvedMasterName ||
+        this.myProfile.name ||
+        `Prajurit (${this.myNrp})`
+      ).slice(0, 100);
+
       const payload: Record<string, any> = {
         nrp: this.myNrp,
-        name: (this.myProfile.name || `Prajurit (${this.myNrp})`).slice(0, 100),
+        name: resolvedDisplayName,
         rank: (this.myProfile.rank || 'Prajurit AU').slice(0, 60),
         unit: (this.myProfile.unit || 'Satuan AU').slice(0, 80),
         showOnline: Boolean(this.showOnlinePresence),
@@ -1015,43 +1037,65 @@ export class P2PManager {
       if (this.myProfile.statusText) {
         payload.statusText = this.myProfile.statusText.slice(0, 200);
       }
-      const token =
+      const rawToken =
         this.cachedFcmToken ||
         (typeof localStorage !== 'undefined' ? localStorage.getItem('wau_fcm_token') || '' : '');
-      if (token && token.length <= 512) {
-        payload.fcmToken = token;
+      const cleanToken = rawToken && rawToken.length <= 512 ? rawToken : '';
+      if (cleanToken) {
+        payload.fcmToken = cleanToken;
       }
 
       await setDoc(doc(db, 'waau_profiles', this.myNrp), payload);
 
-      // Sync lightweight entry to global users & device_tokens collections for automatic NRP directory
+      // Sync profile to global users & device_tokens collections for automatic NRP directory
       const userDirPayload: Record<string, any> = {
         nrp: this.myNrp,
-        name: payload.name,
+        userId: this.myNrp,
+        displayName: resolvedDisplayName,
+        name: resolvedDisplayName,
         rank: payload.rank,
         unit: payload.unit,
+        fcmToken: cleanToken,
         showOnline: payload.showOnline,
         online: payload.online,
+        isOnline: payload.online,
         updatedAt: serverTimestamp(),
       };
       if (payload.avatar) userDirPayload.avatar = payload.avatar;
       if (payload.statusText) userDirPayload.statusText = payload.statusText;
-      await setDoc(doc(db, 'users', this.myNrp), userDirPayload).catch(() => {});
+      try {
+        await setDoc(doc(db, 'users', this.myNrp), userDirPayload);
+      } catch (err) {
+        try {
+          handleFirestoreError(err, OperationType.WRITE, `users/${this.myNrp}`);
+        } catch (loggedErr) {
+          console.warn('Firestore users sync error:', loggedErr);
+        }
+      }
 
       const tokenDirPayload: Record<string, any> = {
         nrp: this.myNrp,
-        name: payload.name,
+        userId: this.myNrp,
+        displayName: resolvedDisplayName,
+        name: resolvedDisplayName,
         rank: payload.rank,
         unit: payload.unit,
+        token: cleanToken,
+        fcmToken: cleanToken,
         showOnline: payload.showOnline,
         online: payload.online,
+        isOnline: payload.online,
         updatedAt: serverTimestamp(),
       };
-      if (token && token.length <= 512) {
-        tokenDirPayload.token = token;
-        tokenDirPayload.fcmToken = token;
+      try {
+        await setDoc(doc(db, 'device_tokens', this.myNrp), tokenDirPayload);
+      } catch (err) {
+        try {
+          handleFirestoreError(err, OperationType.WRITE, `device_tokens/${this.myNrp}`);
+        } catch (loggedErr) {
+          console.warn('Firestore device_tokens sync error:', loggedErr);
+        }
       }
-      await setDoc(doc(db, 'device_tokens', this.myNrp), tokenDirPayload).catch(() => {});
     } catch (error) {
       try {
         handleFirestoreError(error, OperationType.WRITE, path);
@@ -1180,9 +1224,11 @@ export class P2PManager {
     this.onCallPeersChangedCallback = callbacks.onCallPeersChanged;
 
     this.ensureRemoteAudioElement();
-    void ensureSilentAnonymousAuth();
-    this.startFirestoreListeners();
-    void this.syncMyProfileToFirestore(true);
+    void ensureSilentAnonymousAuth().then(() => {
+      if (!this.myNrp) return;
+      this.startFirestoreListeners();
+      void this.syncMyProfileToFirestore(true);
+    });
 
     this.connectPeer();
     void this.registerFcmToken();
@@ -1206,20 +1252,32 @@ export class P2PManager {
     const absorb = (docId: string, raw: any, sourcePriority: number) => {
       if (!raw || typeof raw !== 'object') return;
       const candidateNrp = normalizeNrp(
-        String(raw.nrp || raw.id || raw.userId || docId || '')
+        String(raw.nrp || raw.userId || raw.id || docId || '')
       );
       if (!candidateNrp || !/^[0-9]{6}$/.test(candidateNrp) || candidateNrp === this.myNrp) {
         return;
       }
 
       const prev = byNrp.get(candidateNrp);
+      const masterName = MASTER_NRP_MAP[candidateNrp] || '';
+      const rawDisplayName =
+        typeof raw.displayName === 'string' && raw.displayName.trim()
+          ? raw.displayName.trim()
+          : '';
       const rawName = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : '';
+      const bestDocName = rawDisplayName || rawName;
       const rawRank = typeof raw.rank === 'string' && raw.rank.trim() ? raw.rank.trim() : '';
       const rawUnit = typeof raw.unit === 'string' && raw.unit.trim() ? raw.unit.trim() : '';
       const rawAvatar = typeof raw.avatar === 'string' ? raw.avatar : '';
       const rawStatus = typeof raw.statusText === 'string' ? raw.statusText : '';
+      const rawOnlineFlag =
+        typeof raw.isOnline === 'boolean'
+          ? raw.isOnline
+          : typeof raw.online === 'boolean'
+          ? raw.online
+          : undefined;
       const explicitOnline =
-        typeof raw.online === 'boolean' ? Boolean(raw.online && raw.showOnline !== false) : undefined;
+        rawOnlineFlag !== undefined ? Boolean(rawOnlineFlag && raw.showOnline !== false) : undefined;
 
       const isDataHealthy = this.isDataConnHealthy(this.connections.get(candidateNrp));
       const mergedOnline =
@@ -1229,12 +1287,15 @@ export class P2PManager {
 
       this.firestoreOnlinePeers.set(candidateNrp, mergedOnline);
 
+      const resolvedName =
+        masterName ||
+        (sourcePriority >= 2 && bestDocName
+          ? bestDocName
+          : prev?.name || bestDocName || `Prajurit (${candidateNrp})`);
+
       const next: UserProfile = {
         id: candidateNrp,
-        name:
-          sourcePriority >= 2 && rawName
-            ? rawName
-            : prev?.name || rawName || `Prajurit (${candidateNrp})`,
+        name: resolvedName,
         rank:
           sourcePriority >= 2 && rawRank
             ? rawRank
@@ -1285,7 +1346,7 @@ export class P2PManager {
     this.stopDirectoryListeners();
 
     this.directoryUsersUnsub = onSnapshot(
-      query(collection(db, 'users'), limit(200)),
+      query(collection(db, 'users'), limit(5000)),
       (snapshot) => {
         this.rawUsersDocs.clear();
         snapshot.forEach((d) => {
@@ -1294,12 +1355,16 @@ export class P2PManager {
         this.rebuildMergedDirectory();
       },
       (err) => {
-        console.warn('Firestore users directory listener warning:', err);
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'users');
+        } catch (loggedErr) {
+          console.warn('Firestore users directory listener warning:', loggedErr);
+        }
       }
     );
 
     this.directoryTokensUnsub = onSnapshot(
-      query(collection(db, 'device_tokens'), limit(200)),
+      query(collection(db, 'device_tokens'), limit(5000)),
       (snapshot) => {
         this.rawTokensDocs.clear();
         snapshot.forEach((d) => {
@@ -1308,12 +1373,16 @@ export class P2PManager {
         this.rebuildMergedDirectory();
       },
       (err) => {
-        console.warn('Firestore device_tokens directory listener warning:', err);
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'device_tokens');
+        } catch (loggedErr) {
+          console.warn('Firestore device_tokens directory listener warning:', loggedErr);
+        }
       }
     );
 
     this.directoryProfilesUnsub = onSnapshot(
-      query(collection(db, 'waau_profiles'), limit(200)),
+      query(collection(db, 'waau_profiles'), limit(5000)),
       (snapshot) => {
         this.rawProfilesDocs.clear();
         snapshot.forEach((d) => {
@@ -1322,7 +1391,11 @@ export class P2PManager {
         this.rebuildMergedDirectory();
       },
       (err) => {
-        console.warn('Firestore waau_profiles directory listener warning:', err);
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'waau_profiles');
+        } catch (loggedErr) {
+          console.warn('Firestore waau_profiles directory listener warning:', loggedErr);
+        }
       }
     );
   }

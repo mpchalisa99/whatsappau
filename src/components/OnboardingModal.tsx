@@ -4,6 +4,9 @@ import { Shield, Lock, CheckCircle2 } from 'lucide-react';
 import { TniAuLogo } from './TniAuLogo';
 
 import { p2pManager } from '../utils/p2pManager';
+import masterNrp from '../data/masterNrp.json';
+
+const MASTER_NRP_MAP = masterNrp as Record<string, string>;
 
 interface OnboardingModalProps {
   onComplete: (profile: UserProfile) => void;
@@ -16,23 +19,50 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete }) 
   const [error, setError] = useState('');
   const [logoError, setLogoError] = useState(false);
 
+  const handleNrpChange = (rawVal: string) => {
+    const cleanNrp = rawVal.replace(/\D/g, '').slice(0, 6);
+    setNrp(cleanNrp);
+
+    if (cleanNrp.length === 6) {
+      const matchedName = MASTER_NRP_MAP[cleanNrp];
+      if (matchedName) {
+        setName(matchedName);
+        setError('');
+      } else {
+        setName('');
+        setError('NRP tidak terdaftar dalam daftar personel');
+      }
+    } else {
+      setName('');
+      setError('');
+    }
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !unit.trim() || !nrp.trim()) {
+    const cleanNrp = nrp.trim();
+    if (!cleanNrp || !unit.trim()) {
       setError('Semua kolom wajib diisi.');
       return;
     }
-    if (!/^\d{6}$/.test(nrp.trim())) {
+    if (!/^\d{6}$/.test(cleanNrp)) {
       setError('NRP harus tepat 6 digit angka (contoh: 524189).');
+      return;
+    }
+
+    const matchedName = MASTER_NRP_MAP[cleanNrp];
+    if (!matchedName) {
+      setName('');
+      setError('NRP tidak terdaftar dalam daftar personel');
       return;
     }
 
     p2pManager.unlockSilentAudioLoop();
 
     const profile: UserProfile = {
-      id: nrp.trim(),
-      name: name.trim(),
-      rank: name.split(' ')[0] || 'Prajurit',
+      id: cleanNrp,
+      name: matchedName,
+      rank: matchedName.split(' ')[0] || 'Prajurit',
       unit: unit.trim(),
       avatar: '',
       statusText: 'Siaga Pertahanan Udara Nasional',
@@ -66,13 +96,27 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete }) 
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
+            <label className="block text-xs font-semibold text-gray-300 mb-1">Nomor NRP (Wajib 6 Digit Angka)</label>
+            <input
+              type="text"
+              inputMode="numeric"
+              maxLength={6}
+              placeholder="cth: 524189"
+              value={nrp}
+              onChange={(e) => handleNrpChange(e.target.value)}
+              className="w-full px-4 py-3 bg-[#111B21] border border-[#374248] rounded-xl text-sm font-mono tracking-widest text-white focus:outline-none focus:border-[#00A884]"
+            />
+          </div>
+
+          <div>
             <label className="block text-xs font-semibold text-gray-300 mb-1">Nama & Pangkat</label>
             <input
               type="text"
-              placeholder="cth: Kolonel Pnb Yudhi E.S."
+              readOnly
+              aria-readonly="true"
+              placeholder="Otomatis terisi sesuai data NRP"
               value={name}
-              onChange={(e) => setName(e.target.value)}
-              className="w-full px-4 py-3 bg-[#111B21] border border-[#374248] rounded-xl text-sm text-white focus:outline-none focus:border-[#00A884]"
+              className="w-full px-4 py-3 bg-[#111B21] border border-[#374248] rounded-xl text-sm text-white focus:outline-none focus:border-[#00A884] cursor-not-allowed"
             />
           </div>
 
@@ -84,19 +128,6 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete }) 
               value={unit}
               onChange={(e) => setUnit(e.target.value)}
               className="w-full px-4 py-3 bg-[#111B21] border border-[#374248] rounded-xl text-sm text-white focus:outline-none focus:border-[#00A884]"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-semibold text-gray-300 mb-1">Nomor NRP (Wajib 6 Digit Angka)</label>
-            <input
-              type="text"
-              inputMode="numeric"
-              maxLength={6}
-              placeholder="cth: 524189"
-              value={nrp}
-              onChange={(e) => setNrp(e.target.value.replace(/\D/g, ''))}
-              className="w-full px-4 py-3 bg-[#111B21] border border-[#374248] rounded-xl text-sm font-mono tracking-widest text-white focus:outline-none focus:border-[#00A884]"
             />
           </div>
 

@@ -69,17 +69,21 @@ service cloud.firestore {
     function isValidDirectoryUser(data) {
       return data.keys().hasAll(['nrp', 'name', 'updatedAt'])
         && data.keys().hasOnly([
-          'nrp', 'name', 'rank', 'unit', 'avatar', 'statusText',
-          'showOnline', 'online', 'updatedAt'
+          'nrp', 'userId', 'displayName', 'name', 'rank', 'unit', 'avatar',
+          'statusText', 'fcmToken', 'showOnline', 'online', 'isOnline', 'updatedAt'
         ])
         && isValidNrp(data.nrp)
+        && (!('userId' in data) || isValidNrp(data.userId))
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100))
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
         && (!('rank' in data) || (data.rank is string && data.rank.size() <= 60))
         && (!('unit' in data) || (data.unit is string && data.unit.size() <= 80))
         && (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 30000))
         && (!('statusText' in data) || (data.statusText is string && data.statusText.size() <= 200))
+        && (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() <= 512))
         && (!('showOnline' in data) || data.showOnline is bool)
         && (!('online' in data) || data.online is bool)
+        && (!('isOnline' in data) || data.isOnline is bool)
         && data.updatedAt is timestamp
         && data.updatedAt == request.time;
     }
@@ -94,8 +98,8 @@ service cloud.firestore {
         && isValidDirectoryUser(incoming())
         && incoming().nrp == userId
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'nrp', 'name', 'rank', 'unit', 'avatar', 'statusText',
-          'showOnline', 'online', 'updatedAt'
+          'nrp', 'userId', 'displayName', 'name', 'rank', 'unit', 'avatar',
+          'statusText', 'fcmToken', 'showOnline', 'online', 'isOnline', 'updatedAt'
         ]);
       allow delete: if false;
     }
@@ -104,16 +108,19 @@ service cloud.firestore {
     function isValidDeviceToken(data) {
       return data.keys().hasAll(['nrp', 'updatedAt'])
         && data.keys().hasOnly([
-          'nrp', 'token', 'fcmToken', 'name', 'rank', 'unit',
-          'online', 'showOnline', 'updatedAt'
+          'nrp', 'userId', 'token', 'fcmToken', 'displayName', 'name',
+          'rank', 'unit', 'online', 'isOnline', 'showOnline', 'updatedAt'
         ])
         && isValidNrp(data.nrp)
+        && (!('userId' in data) || isValidNrp(data.userId))
         && (!('token' in data) || (data.token is string && data.token.size() <= 512))
         && (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() <= 512))
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100))
         && (!('name' in data) || (data.name is string && data.name.size() <= 100))
         && (!('rank' in data) || (data.rank is string && data.rank.size() <= 60))
         && (!('unit' in data) || (data.unit is string && data.unit.size() <= 80))
         && (!('online' in data) || data.online is bool)
+        && (!('isOnline' in data) || data.isOnline is bool)
         && (!('showOnline' in data) || data.showOnline is bool)
         && data.updatedAt is timestamp
         && data.updatedAt == request.time;
@@ -129,8 +136,8 @@ service cloud.firestore {
         && isValidDeviceToken(incoming())
         && incoming().nrp == tokenId
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'nrp', 'token', 'fcmToken', 'name', 'rank', 'unit',
-          'online', 'showOnline', 'updatedAt'
+          'nrp', 'userId', 'token', 'fcmToken', 'displayName', 'name',
+          'rank', 'unit', 'online', 'isOnline', 'showOnline', 'updatedAt'
         ]);
       allow delete: if false;
     }
