@@ -76,7 +76,7 @@ const PeerMediaTile: React.FC<PeerMediaTileProps> = ({
       return;
     }
 
-    const syncVideo = () => {
+    const syncVideo = (forceRebind: boolean = false) => {
       const videoTracks = stream.getVideoTracks();
       const hasVideo = videoTracks.some((t) => t.readyState !== 'ended');
       setHasVideoTrack(hasVideo);
@@ -85,6 +85,9 @@ const PeerMediaTile: React.FC<PeerMediaTileProps> = ({
       if (!videoEl) return;
 
       if (videoEl.srcObject !== stream) {
+        videoEl.srcObject = stream;
+      } else if (forceRebind && (videoEl.videoWidth === 0 || videoEl.readyState < 2 || videoEl.paused)) {
+        videoEl.srcObject = null;
         videoEl.srcObject = stream;
       }
       videoEl.poster = TRANSPARENT_POSTER;
@@ -104,22 +107,24 @@ const PeerMediaTile: React.FC<PeerMediaTileProps> = ({
       }
     };
 
-    syncVideo();
+    syncVideo(false);
 
     const boundTracks = new Set<MediaStreamTrack>();
+    const onTrackUnmute = () => syncVideo(true);
+    const onTrackStateChange = () => syncVideo(false);
     const bindTrackEvents = () => {
       stream.getTracks().forEach((track) => {
         if (boundTracks.has(track)) return;
         boundTracks.add(track);
-        track.addEventListener('unmute', syncVideo);
-        track.addEventListener('mute', syncVideo);
-        track.addEventListener('ended', syncVideo);
+        track.addEventListener('unmute', onTrackUnmute);
+        track.addEventListener('mute', onTrackStateChange);
+        track.addEventListener('ended', onTrackStateChange);
       });
     };
 
     const handleTrackChange = () => {
       bindTrackEvents();
-      syncVideo();
+      syncVideo(true);
     };
 
     bindTrackEvents();
@@ -129,12 +134,12 @@ const PeerMediaTile: React.FC<PeerMediaTileProps> = ({
       stream.removeEventListener('addtrack', handleTrackChange);
       stream.removeEventListener('removetrack', handleTrackChange);
       boundTracks.forEach((track) => {
-        track.removeEventListener('unmute', syncVideo);
-        track.removeEventListener('mute', syncVideo);
-        track.removeEventListener('ended', syncVideo);
+        track.removeEventListener('unmute', onTrackUnmute);
+        track.removeEventListener('mute', onTrackStateChange);
+        track.removeEventListener('ended', onTrackStateChange);
       });
     };
-  }, [stream, callType, hasVideoTrack, streamVersion, playUnlockSeq, participant.status]);
+  }, [stream, callType, streamVersion, playUnlockSeq, participant.status]);
 
   const showVideo = callType === 'video' && Boolean(stream) && hasVideoTrack;
 
@@ -151,6 +156,7 @@ const PeerMediaTile: React.FC<PeerMediaTileProps> = ({
     <div className="relative w-full h-full min-h-[120px] bg-[#111B21] rounded-2xl overflow-hidden border border-[#222D34] shadow-lg flex items-center justify-center">
       <video
         ref={tileVideoRef}
+        data-peer-nrp={normalizeNrp(participant.peerNrp)}
         poster={TRANSPARENT_POSTER}
         autoPlay
         playsInline

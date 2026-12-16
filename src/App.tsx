@@ -908,6 +908,11 @@ export default function App() {
         setRemoteStreamsByNrp({ ...streams });
         setRemoteStreamVersion((v) => v + 1);
       },
+      onLocalStreamUpdated: (updatedLocalStream) => {
+        setActiveCall((prev) =>
+          prev ? { ...prev, localStream: updatedLocalStream } : prev
+        );
+      },
       onCallMediaConnected: (peerNrp) => {
         const cleanPeer = normalizeNrp(peerNrp);
         soundManager.stopAllRingtones();
@@ -1442,10 +1447,29 @@ export default function App() {
     } catch (e) {}
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: isVideoCall,
-      });
+      const isGroupVideo = isVideoCall && p2pManager.isIncomingGroupCall();
+      const videoConstraint: boolean | MediaTrackConstraints = isVideoCall
+        ? isGroupVideo
+          ? {
+              facingMode: 'user',
+              width: { ideal: 480, max: 480 },
+              height: { ideal: 360, max: 360 },
+              frameRate: { ideal: 15, max: 15 },
+            }
+          : { facingMode: 'user' }
+        : false;
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: videoConstraint,
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: isVideoCall,
+        });
+      }
 
       callConnectedAtRef.current = null;
       setCallParticipants([]);

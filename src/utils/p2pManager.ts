@@ -373,6 +373,7 @@ export class P2PManager {
   private onCallSignalCallback?: (peerNrp: string, action: CallAction) => void;
   private onRemoteStreamCallback?: (remoteStream: MediaStream) => void;
   private onRemoteStreamsChangedCallback?: (streams: Record<string, MediaStream>) => void;
+  private onLocalStreamUpdatedCallback?: (localStream: MediaStream) => void;
   private onCallMediaConnectedCallback?: (peerNrp: string) => void;
   private onCallTypeChangedCallback?: (callType: 'voice' | 'video') => void;
   private onCallPeersChangedCallback?: (peers: CallParticipant[]) => void;
@@ -1233,6 +1234,7 @@ export class P2PManager {
       onCallSignal: (peerNrp: string, action: CallAction) => void;
       onRemoteStream: (remoteStream: MediaStream) => void;
       onRemoteStreamsChanged?: (streams: Record<string, MediaStream>) => void;
+      onLocalStreamUpdated?: (localStream: MediaStream) => void;
       onCallMediaConnected?: (peerNrp: string) => void;
       onCallTypeChanged?: (callType: 'voice' | 'video') => void;
       onCallPeersChanged?: (peers: CallParticipant[]) => void;
@@ -1258,6 +1260,7 @@ export class P2PManager {
     this.onCallSignalCallback = callbacks.onCallSignal;
     this.onRemoteStreamCallback = callbacks.onRemoteStream;
     this.onRemoteStreamsChangedCallback = callbacks.onRemoteStreamsChanged;
+    this.onLocalStreamUpdatedCallback = callbacks.onLocalStreamUpdated;
     this.onCallMediaConnectedCallback = callbacks.onCallMediaConnected;
     this.onCallTypeChangedCallback = callbacks.onCallTypeChanged;
     this.onCallPeersChangedCallback = callbacks.onCallPeersChanged;
@@ -1976,9 +1979,18 @@ export class P2PManager {
           await this.firestorePc.setRemoteDescription(new RTCSessionDescription(offerObj));
           this.isRemoteDescReady = true;
           await this.flushPendingRemoteIceCandidates(this.firestorePc);
+          const reOfferIsVideo = data.callType === 'video' || this.activeFirestoreCallType === 'video';
+          const readyStream = await this.ensureLocalStream(
+            reOfferIsVideo,
+            this.roomParticipants.length > 2
+          );
+          this.ensureVideoTransceiversSendRecv(this.firestorePc, readyStream, reOfferIsVideo);
           const answerDesc = await this.firestorePc.createAnswer();
           this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
           await this.firestorePc.setLocalDescription(answerDesc);
+          if (this.roomParticipants.length > 2 && reOfferIsVideo) {
+            await this.applyGroupVideoResolutionLimit();
+          }
           await updateDoc(doc(db, 'waau_calls', callId), {
             answer: { type: answerDesc.type, sdp: answerDesc.sdp || '' },
             renegotiateBy: this.myNrp,
@@ -2226,9 +2238,19 @@ export class P2PManager {
             await pc.setRemoteDescription(new RTCSessionDescription(offerObj));
             this.isRemoteDescReady = true;
             await this.flushPendingRemoteIceCandidates(pc);
+            const reOfferIsVideo =
+              data.callType === 'video' || this.activeFirestoreCallType === 'video';
+            const readyStream = await this.ensureLocalStream(
+              reOfferIsVideo,
+              this.roomParticipants.length > 2
+            );
+            this.ensureVideoTransceiversSendRecv(pc, readyStream, reOfferIsVideo);
             const answerDesc = await pc.createAnswer();
             this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
             await pc.setLocalDescription(answerDesc);
+            if (this.roomParticipants.length > 2 && reOfferIsVideo) {
+              await this.applyGroupVideoResolutionLimit();
+            }
             await updateDoc(callDocRef, {
               answer: { type: answerDesc.type, sdp: answerDesc.sdp || '' },
               renegotiateBy: this.myNrp,
@@ -2425,6 +2447,297 @@ export class P2PManager {
     }
   }
 
+  public isIncomingGroupCall(): boolean {
+    return (
+      (this.incomingFirestoreCall?.participants?.length || 0) > 2 ||
+      this.roomParticipants.length > 2
+    );
+  }
+
+  public async ensureLocalStream(
+    isVideo: boolean,
+    forceGroupLimit: boolean = false
+  ): Promise<MediaStream> {
+    const isGroup =
+      forceGroupLimit ||
+      this.roomParticipants.length > 2 ||
+      this.getActiveCallParticipantNrps().length > 2 ||
+      this.extraMeshPeers.size > 0;
+
+    const existing = this.localStream;
+    const liveAudioTracks = existing
+      ? existing.getAudioTracks().filter((t) => t.readyState === 'live')
+      : [];
+    const liveVideoTracks = existing
+      ? existing.getVideoTracks().filter((t) => t.readyState === 'live')
+      : [];
+
+    if (liveAudioTracks.length > 0 && (!isVideo || liveVideoTracks.length > 0)) {
+      if (isVideo && isGroup) {
+        await this.applyGroupVideoResolutionLimit();
+      }
+      return existing!;
+    }
+
+    const groupVideoConstraint: MediaTrackConstraints = {
+      facingMode: 'user',
+      width: { ideal: 480, max: 480 },
+      height: { ideal: 360, max: 360 },
+      frameRate: { ideal: 15, max: 15 },
+    };
+    const needAudio = liveAudioTracks.length === 0;
+    const needVideo = isVideo && liveVideoTracks.length === 0;
+
+    let acquiredStream: MediaStream | null = null;
+    try {
+      acquiredStream = await navigator.mediaDevices.getUserMedia({
+        audio: needAudio,
+        video: needVideo ? (isGroup ? groupVideoConstraint : { facingMode: 'user' }) : false,
+      });
+    } catch {
+      if (needVideo) {
+        try {
+          acquiredStream = await navigator.mediaDevices.getUserMedia({
+            audio: needAudio,
+            video: isGroup
+              ? { width: { ideal: 480 }, height: { ideal: 360 }, frameRate: { ideal: 15 } }
+              : true,
+          });
+        } catch {
+          try {
+            acquiredStream = await navigator.mediaDevices.getUserMedia({
+              audio: needAudio,
+              video: true,
+            });
+          } catch {
+            if (needAudio) {
+              acquiredStream = await navigator.mediaDevices.getUserMedia({
+                audio: true,
+                video: false,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    const mergedTracks: MediaStreamTrack[] = [
+      ...liveAudioTracks,
+      ...liveVideoTracks,
+      ...(acquiredStream
+        ? acquiredStream.getTracks().filter((t) => t.readyState === 'live')
+        : []),
+    ];
+
+    const merged = new MediaStream(mergedTracks);
+    this.localStream = merged;
+    if (isVideo && isGroup) {
+      await this.applyGroupVideoResolutionLimit();
+    }
+    this.onLocalStreamUpdatedCallback?.(merged);
+    return merged;
+  }
+
+  private ensureVideoTransceiversSendRecv(
+    pc: RTCPeerConnection,
+    localStream: MediaStream,
+    isVideo: boolean
+  ) {
+    if (!pc || pc.signalingState === 'closed') return;
+
+    const liveAudio = localStream.getAudioTracks().find((t) => t.readyState === 'live');
+    const liveVideo = isVideo
+      ? localStream.getVideoTracks().find((t) => t.readyState === 'live')
+      : undefined;
+
+    const senders = typeof pc.getSenders === 'function' ? pc.getSenders() : [];
+    const hasAudioSender = senders.some((s) => s.track?.kind === 'audio');
+    const hasVideoSender = senders.some((s) => s.track?.kind === 'video');
+
+    if (liveAudio && !hasAudioSender) {
+      const emptyAudioSender = senders.find((s) => !s.track);
+      if (emptyAudioSender && typeof emptyAudioSender.replaceTrack === 'function') {
+        void emptyAudioSender.replaceTrack(liveAudio).catch(() => {});
+      } else {
+        try {
+          pc.addTrack(liveAudio, localStream);
+        } catch (e) {}
+      }
+    }
+
+    if (isVideo && liveVideo) {
+      const transceivers = typeof pc.getTransceivers === 'function' ? pc.getTransceivers() : [];
+      let matchedVideoTransceiver = false;
+      for (const tr of transceivers) {
+        const kind = tr.sender?.track?.kind || tr.receiver?.track?.kind || '';
+        if (kind === 'video') {
+          matchedVideoTransceiver = true;
+          if (tr.direction === 'recvonly' || tr.direction === 'inactive') {
+            try {
+              tr.direction = 'sendrecv';
+            } catch (e) {}
+          }
+          if (
+            (!tr.sender.track || tr.sender.track.readyState !== 'live') &&
+            typeof tr.sender.replaceTrack === 'function'
+          ) {
+            void tr.sender.replaceTrack(liveVideo).catch(() => {});
+          }
+        }
+      }
+      if (!matchedVideoTransceiver && !hasVideoSender) {
+        try {
+          pc.addTrack(liveVideo, localStream);
+        } catch (e) {}
+      }
+    }
+  }
+
+  private refreshPeerVideoElement(targetNrp: string, stream: MediaStream) {
+    if (typeof document === 'undefined') return;
+    const cleanTarget = normalizeNrp(targetNrp);
+    const matchedEls = Array.from(
+      document.querySelectorAll(`video[data-peer-nrp="${cleanTarget}"]`)
+    ) as HTMLVideoElement[];
+
+    if (matchedEls.length === 0 && cleanTarget === normalizeNrp(this.activeCallPeerNrp)) {
+      const primaryEls = Array.from(
+        document.querySelectorAll('video[data-waau-call-media="true"]')
+      ) as HTMLVideoElement[];
+      matchedEls.push(...primaryEls);
+    }
+
+    matchedEls.forEach((videoEl) => {
+      if (videoEl.srcObject !== stream) {
+        videoEl.srcObject = stream;
+      } else if (videoEl.videoWidth === 0 || videoEl.readyState < 2) {
+        videoEl.srcObject = null;
+        videoEl.srcObject = stream;
+      }
+      videoEl.poster =
+        'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+      videoEl.controls = false;
+      videoEl.playsInline = true;
+      videoEl.setAttribute('playsinline', '');
+      videoEl.setAttribute('autoplay', '');
+      videoEl.muted = false;
+      videoEl.volume = 1.0;
+      videoEl.play().catch(() => {
+        videoEl.muted = true;
+        videoEl.play().catch(() => {});
+      });
+    });
+  }
+
+  private createPeerConnectionForTarget(
+    targetNrp: string,
+    localStream: MediaStream,
+    isVideo: boolean,
+    handlers: {
+      isCurrent: () => boolean;
+      getRemoteStream: () => MediaStream | null;
+      setRemoteStream: (stream: MediaStream) => void;
+      onTrackReady: (stream: MediaStream, event: RTCTrackEvent) => void;
+      onTrackUnmute: (stream: MediaStream, track: MediaStreamTrack) => void;
+      onIceCandidate: (
+        plain: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null },
+        isRelay: boolean
+      ) => void;
+      onIceCandidateError?: (errStr: string) => void;
+      onStateChange: () => void;
+    }
+  ): RTCPeerConnection {
+    const cleanTarget = normalizeNrp(targetNrp);
+    const pc = new RTCPeerConnection({
+      iceServers: DEFAULT_ICE_SERVERS,
+      iceTransportPolicy: 'all',
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+      iceCandidatePoolSize: 10,
+    });
+
+    // Attach all local audio & video tracks BEFORE creating Offer/Answer
+    localStream.getTracks().forEach((track) => {
+      if (track.readyState !== 'ended') {
+        pc.addTrack(track, localStream);
+      }
+    });
+    this.ensureVideoTransceiversSendRecv(pc, localStream, isVideo);
+
+    pc.ontrack = (event) => {
+      if (!handlers.isCurrent()) return;
+      const incomingStream = event.streams && event.streams[0] ? event.streams[0] : null;
+      let targetStream = handlers.getRemoteStream();
+      if (!targetStream) {
+        targetStream = incomingStream || new MediaStream();
+        handlers.setRemoteStream(targetStream);
+      } else if (incomingStream && incomingStream !== targetStream) {
+        incomingStream.getTracks().forEach((t) => {
+          if (!targetStream!.getTracks().some((et) => et.id === t.id)) {
+            targetStream!.addTrack(t);
+          }
+        });
+      }
+      if (event.track && !targetStream.getTracks().some((et) => et.id === event.track.id)) {
+        targetStream.addTrack(event.track);
+      }
+
+      if (cleanTarget) {
+        this.remoteStreamsByNrp[cleanTarget] = targetStream;
+      }
+
+      if (event.track && !(event.track as any).__waauUnmuteBound) {
+        (event.track as any).__waauUnmuteBound = true;
+        const handleUnmute = () => {
+          if (!handlers.isCurrent()) return;
+          const activeStream = handlers.getRemoteStream() || targetStream!;
+          if (cleanTarget) {
+            this.remoteStreamsByNrp[cleanTarget] = activeStream;
+            this.refreshPeerVideoElement(cleanTarget, activeStream);
+          }
+          handlers.onTrackUnmute(activeStream, event.track);
+        };
+        event.track.onunmute = handleUnmute;
+        event.track.addEventListener('unmute', handleUnmute);
+      }
+
+      handlers.onTrackReady(targetStream, event);
+    };
+
+    pc.onicecandidate = (event) => {
+      if (!handlers.isCurrent() || !event.candidate || !event.candidate.candidate) return;
+      const isRelay =
+        event.candidate.type === 'relay' ||
+        event.candidate.candidate.includes(' typ relay ');
+      const plain = {
+        candidate: event.candidate.candidate,
+        sdpMid: event.candidate.sdpMid ?? null,
+        sdpMLineIndex:
+          typeof event.candidate.sdpMLineIndex === 'number'
+            ? event.candidate.sdpMLineIndex
+            : null,
+      };
+      handlers.onIceCandidate(plain, isRelay);
+    };
+
+    pc.onicecandidateerror = (e: any) => {
+      if (!handlers.isCurrent()) return;
+      const errStr = `${e?.errorCode ?? ''} (${e?.url ?? ''}): ${e?.errorText ?? ''}`.trim();
+      if (errStr) {
+        handlers.onIceCandidateError?.(errStr);
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (handlers.isCurrent()) handlers.onStateChange();
+    };
+    pc.onconnectionstatechange = () => {
+      if (handlers.isCurrent()) handlers.onStateChange();
+    };
+
+    return pc;
+  }
+
   private createFirestorePeerConnection(
     callId: string,
     peerNrp: string,
@@ -2439,15 +2752,7 @@ export class P2PManager {
       this.firestorePc = null;
     }
 
-    const pc = new RTCPeerConnection({
-      iceServers: DEFAULT_ICE_SERVERS,
-      iceTransportPolicy: 'all',
-      bundlePolicy: 'max-bundle',
-      rtcpMuxPolicy: 'require',
-      iceCandidatePoolSize: 10,
-    });
-
-    this.firestorePc = pc;
+    const cleanPeer = normalizeNrp(peerNrp);
     this.activeFirestoreCallType = callType;
     this.remoteStream = null;
     this.pendingRemoteIceCandidates = [];
@@ -2467,121 +2772,71 @@ export class P2PManager {
     this.hasRemoteRelayCandidate = false;
     this.lastIceError = '';
 
-    // Ensure local audio/video tracks are added to RTCPeerConnection before createOffer/createAnswer
-    localStream.getTracks().forEach((track) => {
-      pc.addTrack(track, localStream);
-    });
+    const pc = this.createPeerConnectionForTarget(cleanPeer, localStream, callType === 'video', {
+      isCurrent: () => this.firestorePc === pc,
+      getRemoteStream: () => this.remoteStream,
+      setRemoteStream: (stream) => {
+        this.remoteStream = stream;
+      },
+      onTrackReady: (stream, event) => {
+        this.hasPeerSignaledCall = true;
+        this.clearCallRetryTimers();
 
-    // Merge incoming tracks into per-NRP remoteStream, attach unmute listener, play audio & notify UI
-    pc.ontrack = (event) => {
-      if (this.firestorePc !== pc) return;
-      const cleanPeer = normalizeNrp(peerNrp);
-      const incomingStream = event.streams && event.streams[0] ? event.streams[0] : null;
-      if (!this.remoteStream) {
-        this.remoteStream = incomingStream || new MediaStream();
-      } else if (incomingStream && incomingStream !== this.remoteStream) {
-        incomingStream.getTracks().forEach((t) => {
-          if (!this.remoteStream!.getTracks().some((et) => et.id === t.id)) {
-            this.remoteStream!.addTrack(t);
-          }
-        });
-      }
-      if (event.track && !this.remoteStream.getTracks().some((et) => et.id === event.track.id)) {
-        this.remoteStream.addTrack(event.track);
-      }
-
-      if (cleanPeer) {
-        this.remoteStreamsByNrp[cleanPeer] = this.remoteStream;
-      }
-
-      this.hasPeerSignaledCall = true;
-      this.clearCallRetryTimers();
-
-      if (event.track?.kind === 'video' && this.activeFirestoreCallType !== 'video') {
-        this.handleRemoteUpgradedToVideo();
-      }
-
-      if (event.track && !(event.track as any).__waauUnmuteBound) {
-        (event.track as any).__waauUnmuteBound = true;
-        event.track.addEventListener('unmute', () => {
-          if (this.firestorePc !== pc || !this.remoteStream) return;
-          if (cleanPeer) {
-            this.remoteStreamsByNrp[cleanPeer] = this.remoteStream;
-          }
-          this.emitRemoteStreamsByNrp();
-          this.onRemoteStreamCallback?.(this.remoteStream);
-          this.emitAllCallPeers();
-        });
-      }
-
-      this.remoteStream.getTracks().forEach((track) => {
-        if (!(track as any).__waauEndedBound) {
-          (track as any).__waauEndedBound = true;
-          track.addEventListener('ended', () => {
-            if (this.firestorePc !== pc) return;
-            const allEnded = this.remoteStream?.getTracks().every((t) => t.readyState === 'ended');
-            if (allEnded && this.isMediaActuallyConnected) {
-              setTimeout(() => {
-                if (this.firestorePc === pc && !this.isEndingCall) {
-                  this.handleRemoteCallTerminated(peerNrp);
-                }
-              }, 600);
-            }
-          });
+        if (event.track?.kind === 'video' && this.activeFirestoreCallType !== 'video') {
+          this.handleRemoteUpgradedToVideo();
         }
-      });
 
-      this.attachStreamToRemoteAudioElement(this.remoteStream, this.activeFirestoreCallType);
-      this.emitRemoteStreamsByNrp();
-      this.onRemoteStreamCallback?.(this.remoteStream);
-      this.emitAllCallPeers();
-      this.evaluateFirestorePcState(pc, peerNrp);
-    };
+        stream.getTracks().forEach((track) => {
+          if (!(track as any).__waauEndedBound) {
+            (track as any).__waauEndedBound = true;
+            track.addEventListener('ended', () => {
+              if (this.firestorePc !== pc) return;
+              const allEnded = this.remoteStream?.getTracks().every((t) => t.readyState === 'ended');
+              if (allEnded && this.isMediaActuallyConnected) {
+                setTimeout(() => {
+                  if (this.firestorePc === pc && !this.isEndingCall) {
+                    this.handleRemoteCallTerminated(peerNrp);
+                  }
+                }, 600);
+              }
+            });
+          }
+        });
 
-    pc.onicecandidate = (event) => {
-      if (this.firestorePc !== pc || !event.candidate || !event.candidate.candidate) return;
-      if (
-        event.candidate.type === 'relay' ||
-        event.candidate.candidate.includes(' typ relay ')
-      ) {
-        this.hasLocalRelayCandidate = true;
-      }
-      // Convert RTCIceCandidate to pure plain JSON object before Firestore write
-      const plainCandidate = {
-        candidate: event.candidate.candidate,
-        sdpMid: event.candidate.sdpMid ?? null,
-        sdpMLineIndex:
-          typeof event.candidate.sdpMLineIndex === 'number'
-            ? event.candidate.sdpMLineIndex
-            : null,
-      };
-      this.localIceSentCount += 1;
-      if (this.callDocCreated) {
-        void this.writeFirestoreIceCandidate(callId, role, plainCandidate);
-      } else {
-        this.bufferedLocalIceCandidates.push(plainCandidate);
-      }
-    };
-
-    pc.onicecandidateerror = (e: any) => {
-      if (this.firestorePc !== pc) return;
-      const errStr = `${e?.errorCode ?? ''} (${e?.url ?? ''}): ${e?.errorText ?? ''}`.trim();
-      if (errStr) {
+        this.attachStreamToRemoteAudioElement(stream, this.activeFirestoreCallType);
+        this.refreshPeerVideoElement(cleanPeer, stream);
+        this.emitRemoteStreamsByNrp();
+        this.onRemoteStreamCallback?.(stream);
+        this.emitAllCallPeers();
+        this.evaluateFirestorePcState(pc, peerNrp);
+      },
+      onTrackUnmute: (stream) => {
+        this.attachStreamToRemoteAudioElement(stream, this.activeFirestoreCallType);
+        this.emitRemoteStreamsByNrp();
+        this.onRemoteStreamCallback?.(stream);
+        this.emitAllCallPeers();
+      },
+      onIceCandidate: (plainCandidate, isRelay) => {
+        if (isRelay) {
+          this.hasLocalRelayCandidate = true;
+        }
+        this.localIceSentCount += 1;
+        if (this.callDocCreated) {
+          void this.writeFirestoreIceCandidate(callId, role, plainCandidate);
+        } else {
+          this.bufferedLocalIceCandidates.push(plainCandidate);
+        }
+      },
+      onIceCandidateError: (errStr) => {
         this.lastIceError = errStr;
         console.warn('WebRTC ICE candidate error:', errStr);
-      }
-    };
+      },
+      onStateChange: () => {
+        this.evaluateFirestorePcState(pc, peerNrp);
+      },
+    });
 
-    pc.oniceconnectionstatechange = () => {
-      if (this.firestorePc !== pc) return;
-      this.evaluateFirestorePcState(pc, peerNrp);
-    };
-
-    pc.onconnectionstatechange = () => {
-      if (this.firestorePc !== pc) return;
-      this.evaluateFirestorePcState(pc, peerNrp);
-    };
-
+    this.firestorePc = pc;
     return pc;
   }
 
@@ -2848,19 +3103,14 @@ export class P2PManager {
     if (!incoming || incoming.callId !== callId) return;
     if (this.isEndingCall) return;
 
-    let readyStream = stream;
-    if (!readyStream || readyStream.getTracks().length === 0) {
-      readyStream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: incoming.callType === 'video',
-      });
+    if (stream) {
+      this.localStream = stream;
     }
-
-    this.localStream = readyStream;
     this.callAnsweredAt = Date.now();
     this.callDocCreated = true;
     this.bufferedLocalIceCandidates = [];
     this.activeFirestoreCallId = callId;
+    this.activeFirestoreCallType = incoming.callType;
     this.activeCallPeerNrp = incoming.callerNrp;
     this.firestoreCallRole = 'callee';
     this.primaryPeerCallStatus = 'connecting';
@@ -2875,9 +3125,10 @@ export class P2PManager {
       this.roomParticipants = [incoming.callerNrp, this.myNrp];
     }
 
-    if (this.roomParticipants.length > 2 && incoming.callType === 'video') {
-      await this.applyGroupVideoResolutionLimit();
-    }
+    const isVideoCall = incoming.callType === 'video';
+    const isGroupCall = this.roomParticipants.length > 2;
+    const readyStream = await this.ensureLocalStream(isVideoCall, isGroupCall);
+    if (this.isEndingCall) return;
 
     // Attach pc (including onicecandidate) & Firestore listeners BEFORE setRemoteDescription / setLocalDescription
     const pc = this.createFirestorePeerConnection(
@@ -2903,9 +3154,15 @@ export class P2PManager {
       this.isRemoteDescReady = true;
       await this.flushPendingRemoteIceCandidates(pc);
 
+      this.ensureVideoTransceiversSendRecv(pc, readyStream, isVideoCall);
+
       const answerDesc = await pc.createAnswer();
       this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
       await pc.setLocalDescription(answerDesc);
+
+      if (isGroupCall && isVideoCall) {
+        await this.applyGroupVideoResolutionLimit();
+      }
 
       // Pure JSON plain object { type, sdp }
       const answer = {
@@ -4976,13 +5233,8 @@ export class P2PManager {
       return;
     }
 
-    let readyStream = stream;
-    if (!readyStream || readyStream.getTracks().length === 0) {
-      readyStream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: type === 'video',
-      });
-      this.localStream = readyStream;
+    if (stream) {
+      this.localStream = stream;
     }
 
     const callId = `call_${this.myNrp}_${cleanNrp}_${Date.now()}`.slice(0, 120);
@@ -4998,7 +5250,11 @@ export class P2PManager {
     this.bufferedLocalIceCandidates = [];
     this.emitAllCallPeers();
 
+    const readyStream = await this.ensureLocalStream(type === 'video', false);
+    if (this.isEndingCall) return;
+
     const pc = this.createFirestorePeerConnection(callId, cleanNrp, readyStream, type, 'caller');
+    this.ensureVideoTransceiversSendRecv(pc, readyStream, type === 'video');
 
     try {
       const offerDesc = await pc.createOffer({
@@ -5193,9 +5449,9 @@ export class P2PManager {
     const videoConstraints: MediaTrackConstraints = isGroupCall
       ? {
           facingMode: 'user',
-          width: { ideal: 640 },
-          height: { ideal: 360 },
-          frameRate: { ideal: 18, max: 20 },
+          width: { ideal: 480, max: 480 },
+          height: { ideal: 360, max: 360 },
+          frameRate: { ideal: 15, max: 15 },
         }
       : { facingMode: 'user' };
 
@@ -5267,6 +5523,7 @@ export class P2PManager {
             pc.addTrack(newVideoTrack, combinedStream);
           }
         }
+        this.ensureVideoTransceiversSendRecv(pc, combinedStream, true);
 
         const offerDesc = await pc.createOffer({
           offerToReceiveAudio: true,
@@ -5361,25 +5618,30 @@ export class P2PManager {
     );
     if (participantCount <= 2) return;
 
-    if (!this.hasAppliedGroupVideoConstraint) {
-      this.hasAppliedGroupVideoConstraint = true;
-      for (const track of this.localStream.getVideoTracks()) {
-        if (track.readyState !== 'live' || typeof track.applyConstraints !== 'function') continue;
+    this.hasAppliedGroupVideoConstraint = true;
+    for (const track of this.localStream.getVideoTracks()) {
+      if (
+        track.readyState !== 'live' ||
+        typeof track.applyConstraints !== 'function' ||
+        (track as any).__waauGroupConstraintApplied
+      ) {
+        continue;
+      }
+      (track as any).__waauGroupConstraintApplied = true;
+      try {
+        await track.applyConstraints({
+          width: { ideal: 480, max: 480 },
+          height: { ideal: 360, max: 360 },
+          frameRate: { ideal: 15, max: 15 },
+        });
+      } catch {
         try {
           await track.applyConstraints({
-            width: { ideal: 640, max: 640 },
-            height: { ideal: 360, max: 360 },
-            frameRate: { ideal: 18, min: 15, max: 20 },
+            width: { ideal: 480 },
+            height: { ideal: 360 },
+            frameRate: { ideal: 15 },
           });
-        } catch {
-          try {
-            await track.applyConstraints({
-              width: { ideal: 640 },
-              height: { ideal: 360 },
-              frameRate: { ideal: 18, max: 20 },
-            });
-          } catch {}
-        }
+        } catch {}
       }
     }
 
@@ -5394,8 +5656,8 @@ export class P2PManager {
           }
           params.encodings = params.encodings.map((enc) => ({
             ...enc,
-            maxBitrate: Math.min(enc.maxBitrate || 450000, 450000),
-            maxFramerate: Math.min(enc.maxFramerate || 20, 20),
+            maxBitrate: 250000,
+            maxFramerate: 15,
           }));
           await sender.setParameters(params).catch(() => {});
         } catch {}
@@ -5544,7 +5806,7 @@ export class P2PManager {
       this.emitAllCallPeers();
     }
 
-    if (!this.localStream || this.isEndingCall) return;
+    if (this.isEndingCall || (!this.localStream && !this.firestorePc && !this.activeCallPeerNrp)) return;
 
     for (const otherNrp of cleanList) {
       if (otherNrp === this.myNrp || this.hasCallPeer(otherNrp)) continue;
@@ -5560,7 +5822,7 @@ export class P2PManager {
   }
 
   private drainQueuedMeshInvites() {
-    if (!this.activeRoomId || !this.localStream) return;
+    if (!this.activeRoomId) return;
     const entries = Array.from(this.queuedMeshInvites.entries());
     for (const [callId, entry] of entries) {
       if (entry.data?.roomId === this.activeRoomId) {
@@ -5656,6 +5918,7 @@ export class P2PManager {
               sess.status = 'connecting';
               this.emitAllCallPeers();
             }
+            this.startMeshSessionMonitor(sess);
           } catch (err) {
             console.warn('Mesh setRemoteDescription answer err:', err);
           } finally {
@@ -5672,6 +5935,11 @@ export class P2PManager {
           try {
             sess.isSettingRemoteDesc = true;
             sess.isRemoteDescReady = false;
+            const callIsVideo =
+              d.callType === 'video' || this.activeFirestoreCallType === 'video';
+            const readyStream = await this.ensureLocalStream(callIsVideo, true);
+            if (this.extraMeshPeers.get(peerNrp) !== sess || this.isEndingCall) return;
+
             if (pc.signalingState !== 'stable') {
               await pc.setLocalDescription({ type: 'rollback' });
             }
@@ -5686,9 +5954,14 @@ export class P2PManager {
             for (const c of sess.pendingRemoteIceCandidates.splice(0)) {
               await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
             }
+            this.ensureVideoTransceiversSendRecv(pc, readyStream, callIsVideo);
+
             const ans = await pc.createAnswer();
             sess.lastSentLocalAnswerSdp = ans.sdp || '';
             await pc.setLocalDescription(ans);
+            if (callIsVideo) {
+              await this.applyGroupVideoResolutionLimit();
+            }
             const updatePayload: Record<string, any> = {
               answer: { type: ans.type, sdp: ans.sdp || '' },
               updatedAt: serverTimestamp(),
@@ -5702,6 +5975,7 @@ export class P2PManager {
             for (const c of sess.bufferedLocalIceCandidates.splice(0)) {
               await this.writeMeshIceCandidate(sess, c);
             }
+            this.startMeshSessionMonitor(sess);
           } catch (err) {
             console.warn('Mesh offer/re-offer error:', err);
           } finally {
@@ -5713,6 +5987,108 @@ export class P2PManager {
     );
   }
 
+  private startMeshSessionMonitor(sess: MeshPeerSession) {
+    if (sess.statsInterval) {
+      clearInterval(sess.statsInterval);
+      sess.statsInterval = null;
+    }
+    if (sess.iceRestartTimer) {
+      clearTimeout(sess.iceRestartTimer);
+      sess.iceRestartTimer = null;
+    }
+
+    sess.statsInterval = setInterval(async () => {
+      if (
+        this.extraMeshPeers.get(sess.peerNrp) !== sess ||
+        this.isEndingCall ||
+        sess.pc.signalingState === 'closed' ||
+        sess.status === 'connected'
+      ) {
+        if (sess.statsInterval) {
+          clearInterval(sess.statsInterval);
+          sess.statsInterval = null;
+        }
+        return;
+      }
+
+      const ice = sess.pc.iceConnectionState;
+      const conn = sess.pc.connectionState;
+      if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
+        sess.status = 'connected';
+        if (sess.iceRestartTimer) {
+          clearTimeout(sess.iceRestartTimer);
+          sess.iceRestartTimer = null;
+        }
+        this.emitAllCallPeers();
+        return;
+      }
+
+      if (typeof sess.pc.getStats === 'function') {
+        try {
+          const stats = await sess.pc.getStats();
+          let succeeded = false;
+          stats.forEach((report: any) => {
+            if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+              succeeded = true;
+            }
+            if (
+              report.type === 'inbound-rtp' &&
+              (report.kind === 'audio' || report.kind === 'video') &&
+              report.bytesReceived > 0
+            ) {
+              succeeded = true;
+            }
+          });
+          if (succeeded && this.extraMeshPeers.get(sess.peerNrp) === sess && !this.isEndingCall) {
+            sess.status = 'connected';
+            if (sess.iceRestartTimer) {
+              clearTimeout(sess.iceRestartTimer);
+              sess.iceRestartTimer = null;
+            }
+            this.emitAllCallPeers();
+          }
+        } catch {}
+      }
+    }, 500);
+
+    sess.iceRestartTimer = setTimeout(async () => {
+      sess.iceRestartTimer = null;
+      if (
+        this.extraMeshPeers.get(sess.peerNrp) !== sess ||
+        this.isEndingCall ||
+        sess.status === 'connected' ||
+        sess.hasRun5sIceRestart
+      ) {
+        return;
+      }
+      const ice = sess.pc.iceConnectionState;
+      if (ice === 'checking' || ice === 'new' || ice === 'disconnected' || ice === 'failed') {
+        sess.hasRun5sIceRestart = true;
+        try {
+          if (typeof (sess.pc as any).restartIce === 'function') {
+            (sess.pc as any).restartIce();
+          }
+        } catch {}
+        if (
+          sess.role === 'caller' &&
+          sess.pc.signalingState === 'stable' &&
+          sess.callDocCreated
+        ) {
+          try {
+            const restartOffer = await sess.pc.createOffer({ iceRestart: true });
+            sess.lastSentLocalOfferSdp = restartOffer.sdp || '';
+            await sess.pc.setLocalDescription(restartOffer);
+            await updateDoc(sess.docRef, {
+              offer: { type: restartOffer.type, sdp: restartOffer.sdp || '' },
+              renegotiateBy: this.myNrp,
+              updatedAt: serverTimestamp(),
+            });
+          } catch {}
+        }
+      }
+    }, 5000);
+  }
+
   private createMeshSessionPeerConnection(
     peerNrp: string,
     callId: string,
@@ -5721,17 +6097,75 @@ export class P2PManager {
     docRef: DocumentReference,
     docPath: string,
     role: 'caller' | 'callee',
-    meta: { peerName: string; rank: string; avatar: string }
+    meta: { peerName: string; rank: string; avatar: string },
+    readyStream: MediaStream,
+    isVideo: boolean
   ): MeshPeerSession {
-    const pc = new RTCPeerConnection({
-      iceServers: DEFAULT_ICE_SERVERS,
-      iceTransportPolicy: 'all',
-      bundlePolicy: 'max-bundle',
-      rtcpMuxPolicy: 'require',
-      iceCandidatePoolSize: 10,
+    let sess!: MeshPeerSession;
+
+    const evalState = () => {
+      if (!sess || this.extraMeshPeers.get(peerNrp) !== sess || this.isEndingCall) return;
+      const ice = sess.pc.iceConnectionState;
+      const conn = sess.pc.connectionState;
+      if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
+        if (sess.status !== 'connected') {
+          sess.status = 'connected';
+          if (sess.iceRestartTimer) {
+            clearTimeout(sess.iceRestartTimer);
+            sess.iceRestartTimer = null;
+          }
+          if (sess.remoteStream) {
+            this.refreshPeerVideoElement(peerNrp, sess.remoteStream);
+          }
+          this.emitAllCallPeers();
+        }
+      } else if (ice === 'failed' || conn === 'failed') {
+        try {
+          if (typeof (sess.pc as any).restartIce === 'function') {
+            (sess.pc as any).restartIce();
+          }
+        } catch {}
+      } else if (ice === 'closed' || conn === 'closed') {
+        this.removeMeshPeer(peerNrp);
+      }
+    };
+
+    const pc = this.createPeerConnectionForTarget(peerNrp, readyStream, isVideo, {
+      isCurrent: () => Boolean(sess && this.extraMeshPeers.get(peerNrp) === sess),
+      getRemoteStream: () => sess?.remoteStream || null,
+      setRemoteStream: (stream) => {
+        if (sess) sess.remoteStream = stream;
+      },
+      onTrackReady: (stream, event) => {
+        if (event.track?.kind === 'video' && this.activeFirestoreCallType !== 'video') {
+          this.handleRemoteUpgradedToVideo();
+        }
+        this.attachMeshPeerAudioElement(peerNrp, stream);
+        this.refreshPeerVideoElement(peerNrp, stream);
+        this.emitRemoteStreamsByNrp();
+        this.emitAllCallPeers();
+        evalState();
+      },
+      onTrackUnmute: (stream) => {
+        this.attachMeshPeerAudioElement(peerNrp, stream);
+        this.emitRemoteStreamsByNrp();
+        this.emitAllCallPeers();
+      },
+      onIceCandidate: (plain) => {
+        if (!sess) return;
+        if (sess.callDocCreated) {
+          void this.writeMeshIceCandidate(sess, plain);
+        } else {
+          sess.bufferedLocalIceCandidates.push(plain);
+        }
+      },
+      onIceCandidateError: (errStr) => {
+        console.warn(`Mesh ICE error (${peerNrp}):`, errStr);
+      },
+      onStateChange: evalState,
     });
 
-    const sess: MeshPeerSession = {
+    sess = {
       peerNrp,
       peerName: meta.peerName,
       rank: meta.rank,
@@ -5762,82 +6196,6 @@ export class P2PManager {
       processedCandidateIds: new Set(),
       processedCandidateKeys: new Set(),
     };
-
-    // Always attach all local camera & microphone tracks BEFORE creating Offer/Answer
-    if (this.localStream) {
-      this.localStream.getTracks().forEach((t) => pc.addTrack(t, this.localStream!));
-    }
-
-    pc.ontrack = (event) => {
-      if (this.extraMeshPeers.get(peerNrp) !== sess) return;
-      const incomingStream = event.streams && event.streams[0] ? event.streams[0] : null;
-      if (!sess.remoteStream) {
-        sess.remoteStream = incomingStream || new MediaStream();
-      } else if (incomingStream && incomingStream !== sess.remoteStream) {
-        incomingStream.getTracks().forEach((t) => {
-          if (!sess.remoteStream!.getTracks().some((et) => et.id === t.id)) {
-            sess.remoteStream!.addTrack(t);
-          }
-        });
-      }
-      if (event.track && !sess.remoteStream.getTracks().some((t) => t.id === event.track.id)) {
-        sess.remoteStream.addTrack(event.track);
-      }
-
-      this.remoteStreamsByNrp[peerNrp] = sess.remoteStream;
-
-      if (event.track?.kind === 'video' && this.activeFirestoreCallType !== 'video') {
-        this.handleRemoteUpgradedToVideo();
-      }
-
-      if (event.track && !(event.track as any).__waauMeshUnmuteBound) {
-        (event.track as any).__waauMeshUnmuteBound = true;
-        event.track.addEventListener('unmute', () => {
-          if (this.extraMeshPeers.get(peerNrp) !== sess || !sess.remoteStream) return;
-          this.remoteStreamsByNrp[peerNrp] = sess.remoteStream;
-          this.emitRemoteStreamsByNrp();
-          this.emitAllCallPeers();
-        });
-      }
-
-      this.attachMeshPeerAudioElement(peerNrp, sess.remoteStream);
-      this.emitRemoteStreamsByNrp();
-      this.emitAllCallPeers();
-    };
-
-    pc.onicecandidate = (event) => {
-      if (this.extraMeshPeers.get(peerNrp) !== sess || !event.candidate?.candidate) return;
-      const plain = {
-        candidate: event.candidate.candidate,
-        sdpMid: event.candidate.sdpMid ?? null,
-        sdpMLineIndex:
-          typeof event.candidate.sdpMLineIndex === 'number'
-            ? event.candidate.sdpMLineIndex
-            : null,
-      };
-      if (sess.callDocCreated) {
-        void this.writeMeshIceCandidate(sess, plain);
-      } else {
-        sess.bufferedLocalIceCandidates.push(plain);
-      }
-    };
-
-    const evalState = () => {
-      if (this.extraMeshPeers.get(peerNrp) !== sess || this.isEndingCall) return;
-      const ice = pc.iceConnectionState;
-      const conn = pc.connectionState;
-      if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
-        if (sess.status !== 'connected') {
-          sess.status = 'connected';
-          this.emitAllCallPeers();
-        }
-      } else if (ice === 'closed' || conn === 'closed') {
-        this.removeMeshPeer(peerNrp);
-      }
-    };
-
-    pc.oniceconnectionstatechange = evalState;
-    pc.onconnectionstatechange = evalState;
 
     this.extraMeshPeers.set(peerNrp, sess);
     this.emitAllCallPeers();
@@ -5895,13 +6253,13 @@ export class P2PManager {
     pairId: string
   ) {
     const cleanPeer = normalizeNrp(peerNrp);
-    if (!cleanPeer || cleanPeer === this.myNrp || this.hasCallPeer(cleanPeer) || !this.localStream) {
+    if (!cleanPeer || cleanPeer === this.myNrp || this.hasCallPeer(cleanPeer) || this.isEndingCall) {
       return;
     }
 
-    if (this.activeFirestoreCallType === 'video') {
-      await this.applyGroupVideoResolutionLimit();
-    }
+    const callIsVideo = this.activeFirestoreCallType === 'video';
+    const readyStream = await this.ensureLocalStream(callIsVideo, true);
+    if (this.hasCallPeer(cleanPeer) || this.isEndingCall) return;
 
     const docRef = doc(db, 'waau_calls', roomId, 'peers', pairId);
     const docPath = `waau_calls/${roomId}/peers/${pairId}`;
@@ -5916,9 +6274,14 @@ export class P2PManager {
       docRef,
       docPath,
       'callee',
-      meta
+      meta,
+      readyStream,
+      callIsVideo
     );
     this.attachMeshDocListeners(sess);
+    if (callIsVideo) {
+      await this.applyGroupVideoResolutionLimit();
+    }
   }
 
   private async initiateMeshPeerCall(
@@ -5928,13 +6291,14 @@ export class P2PManager {
     ringTarget: boolean = false
   ) {
     const cleanTarget = normalizeNrp(targetNrp);
-    if (!cleanTarget || cleanTarget === this.myNrp || this.hasCallPeer(cleanTarget) || !this.localStream) {
+    if (!cleanTarget || cleanTarget === this.myNrp || this.hasCallPeer(cleanTarget) || this.isEndingCall) {
       return;
     }
 
-    if (this.activeFirestoreCallType === 'video' && participants.length > 2) {
-      await this.applyGroupVideoResolutionLimit();
-    }
+    const callIsVideo = this.activeFirestoreCallType === 'video';
+    const isGroup = participants.length > 2 || this.roomParticipants.length > 2;
+    const readyStream = await this.ensureLocalStream(callIsVideo, isGroup);
+    if (this.hasCallPeer(cleanTarget) || this.isEndingCall) return;
 
     const meta = this.lookupPeerMeta(cleanTarget);
 
@@ -5964,7 +6328,9 @@ export class P2PManager {
       docRef,
       docPath,
       'caller',
-      meta
+      meta,
+      readyStream,
+      callIsVideo
     );
 
     if (ringTarget) {
@@ -5972,9 +6338,11 @@ export class P2PManager {
     }
 
     try {
+      this.ensureVideoTransceiversSendRecv(sess.pc, readyStream, callIsVideo);
+
       const offerDesc = await sess.pc.createOffer({
         offerToReceiveAudio: true,
-        offerToReceiveVideo: this.activeFirestoreCallType === 'video',
+        offerToReceiveVideo: callIsVideo,
       });
       const offer = { type: offerDesc.type, sdp: offerDesc.sdp || '' };
       sess.lastSentLocalOfferSdp = offer.sdp;
@@ -6024,9 +6392,13 @@ export class P2PManager {
       this.attachMeshDocListeners(sess);
 
       await sess.pc.setLocalDescription(offerDesc);
+      if (callIsVideo && isGroup) {
+        await this.applyGroupVideoResolutionLimit();
+      }
       for (const c of sess.bufferedLocalIceCandidates.splice(0)) {
         await this.writeMeshIceCandidate(sess, c);
       }
+      this.startMeshSessionMonitor(sess);
     } catch (err) {
       console.error('Failed initiating mesh peer call:', err);
       this.removeMeshPeer(cleanTarget);
@@ -6035,12 +6407,14 @@ export class P2PManager {
 
   private async answerExtraMeshCall(callId: string, data: any) {
     const callerNrp = normalizeNrp(data.callerNrp || '');
-    if (!callerNrp || callerNrp === this.myNrp || this.hasCallPeer(callerNrp) || !this.localStream) {
+    if (!callerNrp || callerNrp === this.myNrp || this.hasCallPeer(callerNrp) || this.isEndingCall) {
       return;
     }
-    if (this.activeFirestoreCallType === 'video') {
-      await this.applyGroupVideoResolutionLimit();
-    }
+
+    const callIsVideo = data.callType === 'video' || this.activeFirestoreCallType === 'video';
+    const readyStream = await this.ensureLocalStream(callIsVideo, true);
+    if (this.hasCallPeer(callerNrp) || this.isEndingCall) return;
+
     const meta = {
       peerName: data.callerName || this.lookupPeerMeta(callerNrp).peerName,
       rank: data.callerRank || this.lookupPeerMeta(callerNrp).rank,
@@ -6055,7 +6429,9 @@ export class P2PManager {
       docRef,
       `waau_calls/${callId}`,
       'callee',
-      meta
+      meta,
+      readyStream,
+      callIsVideo
     );
     sess.callDocCreated = true;
     this.attachMeshDocListeners(sess);
@@ -6075,9 +6451,14 @@ export class P2PManager {
       for (const c of sess.pendingRemoteIceCandidates.splice(0)) {
         await sess.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
       }
+      this.ensureVideoTransceiversSendRecv(sess.pc, readyStream, callIsVideo);
+
       const ans = await sess.pc.createAnswer();
       sess.lastSentLocalAnswerSdp = ans.sdp || '';
       await sess.pc.setLocalDescription(ans);
+      if (callIsVideo) {
+        await this.applyGroupVideoResolutionLimit();
+      }
       await updateDoc(docRef, {
         answer: { type: ans.type, sdp: ans.sdp || '' },
         status: 'answered',
@@ -6086,6 +6467,7 @@ export class P2PManager {
       for (const c of sess.bufferedLocalIceCandidates.splice(0)) {
         await this.writeMeshIceCandidate(sess, c);
       }
+      this.startMeshSessionMonitor(sess);
     } catch (err) {
       console.error('Failed answering extra mesh call:', err);
       this.removeMeshPeer(callerNrp);
