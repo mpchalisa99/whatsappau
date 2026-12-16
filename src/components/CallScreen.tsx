@@ -532,7 +532,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     });
 
   const headerTitle = isGroupGrid
-    ? `Panggilan Grup (${totalParticipants}/4)`
+    ? `Panggilan Grup (${totalParticipants}/8)`
     : peerName;
 
   const headerSubtitle = isGroupGrid
@@ -561,7 +561,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             <span className="truncate">AES-256-GCM</span>
           </div>
 
-          {onAddParticipant && totalParticipants < 4 && (
+          {onAddParticipant && totalParticipants < 8 && (
             <button
               type="button"
               onClick={() => {
@@ -570,16 +570,16 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                 setShowAddParticipant(true);
               }}
               className="flex items-center gap-1.5 text-[11px] sm:text-xs font-semibold bg-[#202C33] hover:bg-[#2A3942] text-[#00A884] px-3 py-1 rounded-full border border-[#00A884]/35 transition-colors flex-shrink-0 active:scale-95"
-              title="Tambah Peserta Panggilan (Maks 4)"
+              title="Tambah Peserta Panggilan (Maks 8)"
             >
               <UserPlus className="w-3.5 h-3.5" />
-              <span>+ Peserta ({totalParticipants}/4)</span>
+              <span>+ Peserta ({totalParticipants}/8)</span>
             </button>
           )}
-          {totalParticipants >= 4 && (
+          {totalParticipants >= 8 && (
             <div className="flex items-center gap-1 text-[11px] font-semibold bg-[#202C33] text-gray-300 px-2.5 py-1 rounded-full border border-[#222D34] flex-shrink-0">
               <Users className="w-3.5 h-3.5 text-[#00A884]" />
-              <span>4/4 Penuh</span>
+              <span>8/8 Penuh</span>
             </div>
           )}
         </div>
@@ -615,56 +615,70 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       {/* Center avatar / 1-on-1 video / multi-participant grid */}
       <div className="flex-1 min-h-0 flex items-center justify-center relative my-2.5 sm:my-4 overflow-hidden">
         {isGroupGrid ? (
-          <div className="w-full h-full max-w-md grid grid-cols-2 auto-rows-fr gap-2.5">
-            {effectiveRemotePeers.slice(0, 3).map((peer) => {
-              const cleanPeerNrp = normalizeNrp(peer.peerNrp);
-              const tileStream =
-                (cleanPeerNrp ? remoteStreamsByNrp?.[cleanPeerNrp] : undefined) ||
-                remoteStreamsByNrp?.[peer.peerNrp] ||
-                peer.remoteStream ||
-                (cleanPeerNrp ? p2pManager.remoteStreamsByNrp?.[cleanPeerNrp] : undefined) ||
-                null;
-              return (
-                <PeerMediaTile
-                  key={peer.peerNrp}
-                  participant={peer}
-                  stream={tileStream}
-                  callType={type}
-                  streamVersion={remoteStreamVersion}
-                  playUnlockSeq={playUnlockSeq}
-                  onAudioBlocked={() => setAudioBlocked(true)}
-                  onAudioUnlocked={() => setAudioBlocked(false)}
-                />
-              );
-            })}
+          <div
+            className={`w-full h-full max-w-md ${
+              totalParticipants > 4
+                ? 'overflow-y-auto overscroll-contain pr-0.5'
+                : 'overflow-hidden'
+            }`}
+          >
+            <div
+              className={`w-full grid grid-cols-2 gap-2.5 ${
+                totalParticipants > 4
+                  ? 'auto-rows-[172px] sm:auto-rows-[208px] pb-1'
+                  : 'h-full auto-rows-fr'
+              }`}
+            >
+              {effectiveRemotePeers.slice(0, 7).map((peer) => {
+                const cleanPeerNrp = normalizeNrp(peer.peerNrp);
+                const tileStream =
+                  (cleanPeerNrp ? remoteStreamsByNrp?.[cleanPeerNrp] : undefined) ||
+                  remoteStreamsByNrp?.[peer.peerNrp] ||
+                  peer.remoteStream ||
+                  (cleanPeerNrp ? p2pManager.remoteStreamsByNrp?.[cleanPeerNrp] : undefined) ||
+                  null;
+                return (
+                  <PeerMediaTile
+                    key={peer.peerNrp}
+                    participant={peer}
+                    stream={tileStream}
+                    callType={type}
+                    streamVersion={remoteStreamVersion}
+                    playUnlockSeq={playUnlockSeq}
+                    onAudioBlocked={() => setAudioBlocked(true)}
+                    onAudioUnlocked={() => setAudioBlocked(false)}
+                  />
+                );
+              })}
 
-            {/* Local participant tile in group view */}
-            <div className="relative w-full h-full min-h-[120px] bg-[#111B21] rounded-2xl overflow-hidden border border-[#222D34] shadow-lg flex items-center justify-center">
-              {type === 'video' && !isVideoOff && localStream && hasLocalVideoTrack ? (
-                <video
-                  ref={localVideoRef}
-                  poster={TRANSPARENT_POSTER}
-                  autoPlay
-                  playsInline
-                  muted
-                  controls={false}
-                  disablePictureInPicture
-                  className={`w-full h-full object-cover ${cameraFacing === 'user' ? 'scale-x-[-1]' : ''}`}
-                />
-              ) : (
-                <div className="flex flex-col items-center justify-center px-2 text-center">
-                  <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-[#005C4B] text-white font-bold flex items-center justify-center text-xl mb-2 border-2 border-[#00A884]">
-                    Anda
+              {/* Local participant tile in group view */}
+              <div className="relative w-full h-full min-h-[120px] bg-[#111B21] rounded-2xl overflow-hidden border border-[#222D34] shadow-lg flex items-center justify-center">
+                {type === 'video' && !isVideoOff && localStream && hasLocalVideoTrack ? (
+                  <video
+                    ref={localVideoRef}
+                    poster={TRANSPARENT_POSTER}
+                    autoPlay
+                    playsInline
+                    muted
+                    controls={false}
+                    disablePictureInPicture
+                    className={`w-full h-full object-cover ${cameraFacing === 'user' ? 'scale-x-[-1]' : ''}`}
+                  />
+                ) : (
+                  <div className="flex flex-col items-center justify-center px-2 text-center">
+                    <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-[#005C4B] text-white font-bold flex items-center justify-center text-xl mb-2 border-2 border-[#00A884]">
+                      Anda
+                    </div>
+                    <span className="text-xs font-semibold text-white">Saya</span>
+                    <span className="text-[10px] font-mono text-gray-400 tabular-nums">
+                      {currentUserNrp ? `NRP ${currentUserNrp}` : 'Lokal'}
+                    </span>
                   </div>
-                  <span className="text-xs font-semibold text-white">Saya</span>
-                  <span className="text-[10px] font-mono text-gray-400 tabular-nums">
-                    {currentUserNrp ? `NRP ${currentUserNrp}` : 'Lokal'}
-                  </span>
-                </div>
-              )}
-              <span className="absolute bottom-2 left-2 bg-black/65 text-white text-[11px] font-medium px-2 py-0.5 rounded-lg">
-                Anda
-              </span>
+                )}
+                <span className="absolute bottom-2 left-2 bg-black/65 text-white text-[11px] font-medium px-2 py-0.5 rounded-lg">
+                  Anda
+                </span>
+              </div>
             </div>
           </div>
         ) : type === 'video' ? (
@@ -874,7 +888,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
               <div>
                 <h3 className="text-sm font-bold text-white">Tambah Peserta Panggilan</h3>
                 <p className="text-[11px] text-gray-400">
-                  Pilih rekan dari direktori NRP (maksimal 4 orang)
+                  Pilih rekan dari direktori NRP (maksimal 8 orang)
                 </p>
               </div>
               <button

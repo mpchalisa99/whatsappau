@@ -304,7 +304,7 @@ export class P2PManager {
   private rawProfilesDocs: Map<string, any> = new Map();
   private mergedDirectoryPeers: UserProfile[] = [];
 
-  // Multi-Peer Mesh Group Call State (up to 4 total participants)
+  // Multi-Peer Mesh Group Call State (up to 8 total participants)
   private activeRoomId: string = '';
   private roomParticipants: string[] = [];
   private extraMeshPeers: Map<string, MeshPeerSession> = new Map();
@@ -5684,27 +5684,34 @@ export class P2PManager {
     if (participantCount <= 2) return;
 
     this.hasAppliedGroupVideoConstraint = true;
+    const isLargeGroup = participantCount >= 5;
+    const targetTier = isLargeGroup ? 2 : 1;
+    const targetWidth = isLargeGroup ? 320 : 480;
+    const targetHeight = isLargeGroup ? 240 : 360;
+    const targetFps = isLargeGroup ? 12 : 15;
+    const targetBitrate = isLargeGroup ? 140000 : 250000;
+
     for (const track of this.localStream.getVideoTracks()) {
       if (
         track.readyState !== 'live' ||
         typeof track.applyConstraints !== 'function' ||
-        (track as any).__waauGroupConstraintApplied
+        (track as any).__waauGroupTier >= targetTier
       ) {
         continue;
       }
-      (track as any).__waauGroupConstraintApplied = true;
+      (track as any).__waauGroupTier = targetTier;
       try {
         await track.applyConstraints({
-          width: { ideal: 480, max: 480 },
-          height: { ideal: 360, max: 360 },
-          frameRate: { ideal: 15, max: 15 },
+          width: { ideal: targetWidth, max: targetWidth },
+          height: { ideal: targetHeight, max: targetHeight },
+          frameRate: { ideal: targetFps, max: targetFps },
         });
       } catch {
         try {
           await track.applyConstraints({
-            width: { ideal: 480 },
-            height: { ideal: 360 },
-            frameRate: { ideal: 15 },
+            width: { ideal: targetWidth },
+            height: { ideal: targetHeight },
+            frameRate: { ideal: targetFps },
           });
         } catch {}
       }
@@ -5721,8 +5728,8 @@ export class P2PManager {
           }
           params.encodings = params.encodings.map((enc) => ({
             ...enc,
-            maxBitrate: 250000,
-            maxFramerate: 15,
+            maxBitrate: targetBitrate,
+            maxFramerate: targetFps,
           }));
           await sender.setParameters(params).catch(() => {});
         } catch {}
@@ -5862,7 +5869,7 @@ export class P2PManager {
       query(
         collection(db, 'waau_calls', roomId, 'peers'),
         where('roomId', '==', roomId),
-        limit(20)
+        limit(50)
       ),
       (snapshot) => {
         if (this.isEndingCall || this.activeRoomId !== roomId) return;
@@ -5930,7 +5937,7 @@ export class P2PManager {
           .map((n) => normalizeNrp(String(n || '')))
           .filter((n) => /^[0-9]{6}$/.test(n))
       )
-    ).slice(0, 4);
+    ).slice(0, 8);
     this.roomParticipants = cleanList;
 
     // Preserve first peer's remoteStream into remoteStreamsByNrp when upgrading 1-on-1 -> group
@@ -6537,7 +6544,7 @@ export class P2PManager {
               roomId,
               fromNrp,
               toNrp,
-              participants: participants.slice(0, 4),
+              participants: participants.slice(0, 8),
               callerNrp: this.myNrp,
               calleeNrp: cleanTarget,
               callerName: (this.myProfile?.name || `Prajurit (${this.myNrp})`).slice(0, 100),
@@ -6553,7 +6560,7 @@ export class P2PManager {
           : {
               callId,
               roomId,
-              participants: participants.slice(0, 4),
+              participants: participants.slice(0, 8),
               callerNrp: this.myNrp,
               calleeNrp: cleanTarget,
               callerName: (this.myProfile?.name || `Prajurit (${this.myNrp})`).slice(0, 100),
@@ -6683,8 +6690,8 @@ export class P2PManager {
       return { ok: false, error: 'Peserta sudah terhubung dalam panggilan ini.' };
     }
     const currentNrps = this.getActiveCallParticipantNrps();
-    if (currentNrps.length >= 4) {
-      return { ok: false, error: 'Maksimal 4 peserta dalam satu ruang panggilan.' };
+    if (currentNrps.length >= 8) {
+      return { ok: false, error: 'Maksimal 8 peserta dalam satu ruang panggilan.' };
     }
     if (!this.localStream) {
       return { ok: false, error: 'Panggilan belum aktif.' };
@@ -6703,7 +6710,7 @@ export class P2PManager {
       }
     }
 
-    const updatedParticipants = Array.from(new Set([...currentNrps, cleanTarget])).slice(0, 4);
+    const updatedParticipants = Array.from(new Set([...currentNrps, cleanTarget])).slice(0, 8);
     this.roomParticipants = updatedParticipants;
 
     if (updatedParticipants.length > 2) {

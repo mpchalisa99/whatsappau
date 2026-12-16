@@ -171,7 +171,7 @@ service cloud.firestore {
     function isValidParticipantsArray(arr) {
       return arr is list
         && arr.size() >= 2
-        && arr.size() <= 4
+        && arr.size() <= 8
         && isValidNrp(arr[0]);
     }
 
@@ -296,7 +296,7 @@ service cloud.firestore {
             && incoming().status == 'answered'
             && 'answer' in incoming()
             && incoming().diff(existing()).affectedKeys().hasOnly(['answer', 'callType', 'renegotiateBy', 'updatedAt'])) ||
-          // Action: Update mesh group room participants list (max 4)
+          // Action: Update mesh group room participants list (max 8)
           ((existing().status == 'ringing' || existing().status == 'answered')
             && incoming().status == existing().status
             && incoming().diff(existing()).affectedKeys().hasOnly(['roomId', 'participants', 'updatedAt'])) ||
