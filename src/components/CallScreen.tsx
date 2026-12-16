@@ -51,6 +51,7 @@ interface PeerMediaTileProps {
   streamVersion?: number;
   playUnlockSeq?: number;
   onAudioBlocked?: () => void;
+  onAudioUnlocked?: () => void;
 }
 
 const PeerMediaTile: React.FC<PeerMediaTileProps> = ({
@@ -60,10 +61,13 @@ const PeerMediaTile: React.FC<PeerMediaTileProps> = ({
   streamVersion = 0,
   playUnlockSeq = 0,
   onAudioBlocked,
+  onAudioUnlocked,
 }) => {
   const tileVideoRef = useRef<HTMLVideoElement>(null);
   const onAudioBlockedRef = useRef(onAudioBlocked);
   onAudioBlockedRef.current = onAudioBlocked;
+  const onAudioUnlockedRef = useRef(onAudioUnlocked);
+  onAudioUnlockedRef.current = onAudioUnlocked;
   const [hasVideoTrack, setHasVideoTrack] = useState(false);
 
   useEffect(() => {
@@ -99,11 +103,18 @@ const PeerMediaTile: React.FC<PeerMediaTileProps> = ({
       videoEl.muted = false;
 
       if (callType === 'video' || stream.getTracks().length > 0) {
-        videoEl.play().catch(() => {
-          onAudioBlockedRef.current?.();
-          videoEl.muted = true;
-          videoEl.play().catch(() => {});
-        });
+        videoEl
+          .play()
+          .then(() => {
+            onAudioUnlockedRef.current?.();
+          })
+          .catch((err: any) => {
+            if (err?.name === 'NotAllowedError') {
+              onAudioBlockedRef.current?.();
+              videoEl.muted = true;
+              videoEl.play().catch(() => {});
+            }
+          });
       }
     };
 
@@ -304,8 +315,22 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     prevTypeRef.current = type;
   }, [type]);
 
+  useEffect(() => {
+    const handleAudioUnlocked = () => {
+      setAudioBlocked(false);
+      setPlayUnlockSeq((n) => n + 1);
+    };
+    window.addEventListener('waau-audio-unlocked', handleAudioUnlocked);
+    return () => {
+      window.removeEventListener('waau-audio-unlocked', handleAudioUnlocked);
+    };
+  }, []);
+
   const playRemoteMedia = () => {
+    setAudioBlocked(false);
     setPlayUnlockSeq((n) => n + 1);
+    p2pManager.unlockAudioPlaybackNow();
+
     const streamToPlay = effectiveRemoteStream;
     if (!streamToPlay) return;
 
@@ -320,15 +345,14 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       videoElement
         .play()
         .then(() => setAudioBlocked(false))
-        .catch((err) => {
-          console.error('Remote video play error:', err);
-          setAudioBlocked(true);
-          videoElement.muted = true;
-          videoElement.play().catch(() => {});
+        .catch((err: any) => {
+          if (err?.name === 'NotAllowedError') {
+            setAudioBlocked(true);
+            videoElement.muted = true;
+            videoElement.play().catch(() => {});
+          }
         });
     }
-
-    p2pManager.resumeRemoteAudioPlayback();
 
     if (remoteAudioRef.current) {
       const audioElement = remoteAudioRef.current;
@@ -342,9 +366,10 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         audioElement
           .play()
           .then(() => setAudioBlocked(false))
-          .catch((err) => {
-            console.error('Remote audio play error:', err);
-            setAudioBlocked(true);
+          .catch((err: any) => {
+            if (err?.name === 'NotAllowedError') {
+              setAudioBlocked(true);
+            }
           });
       }
     }
@@ -461,6 +486,8 @@ export const CallScreen: React.FC<CallScreenProps> = ({
 
   const handleInvitePeer = async (target: UserProfile) => {
     if (!onAddParticipant || addingTargetNrp) return;
+    p2pManager.unlockAudioPlaybackNow();
+    setAudioBlocked(false);
     setAddingTargetNrp(target.id);
     try {
       const res = await onAddParticipant(target.id);
@@ -537,7 +564,11 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           {onAddParticipant && totalParticipants < 4 && (
             <button
               type="button"
-              onClick={() => setShowAddParticipant(true)}
+              onClick={() => {
+                p2pManager.unlockAudioPlaybackNow();
+                setAudioBlocked(false);
+                setShowAddParticipant(true);
+              }}
               className="flex items-center gap-1.5 text-[11px] sm:text-xs font-semibold bg-[#202C33] hover:bg-[#2A3942] text-[#00A884] px-3 py-1 rounded-full border border-[#00A884]/35 transition-colors flex-shrink-0 active:scale-95"
               title="Tambah Peserta Panggilan (Maks 4)"
             >
@@ -602,6 +633,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                   streamVersion={remoteStreamVersion}
                   playUnlockSeq={playUnlockSeq}
                   onAudioBlocked={() => setAudioBlocked(true)}
+                  onAudioUnlocked={() => setAudioBlocked(false)}
                 />
               );
             })}

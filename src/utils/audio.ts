@@ -14,8 +14,15 @@ class SoundManager {
       this.ctx = new AudioCtx();
     }
     if (this.ctx.state === 'suspended') {
-      this.ctx.resume();
+      this.ctx.resume().catch(() => {});
     }
+  }
+
+  public resumeAudioContext() {
+    if (typeof window === 'undefined') return;
+    try {
+      this.initContext();
+    } catch (e) {}
   }
 
   /**

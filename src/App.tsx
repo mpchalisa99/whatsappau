@@ -1382,6 +1382,7 @@ export default function App() {
 
   // Real Outgoing Call
   const handleStartCall = async (peerNrp: string, name: string, type: 'voice' | 'video') => {
+    p2pManager.unlockAudioPlaybackNow();
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         throw new Error('Perangkat atau browser tidak mendukung akses mikrofon/kamera.');
@@ -1425,6 +1426,7 @@ export default function App() {
     const currentIncoming = incomingCallRef.current;
     const targetNrp = normalizeNrp(currentIncoming?.callerNrp || callerNrpOverride || '');
     if (!targetNrp) return;
+    p2pManager.unlockAudioPlaybackNow();
 
     const matchedContact = contactsRef.current.find((c) => normalizeNrp(c.id) === targetNrp);
     const resolvedName =
@@ -1475,6 +1477,7 @@ export default function App() {
       setCallParticipants([]);
       setRemoteStreamsByNrp({});
       p2pManager.answerIncomingCall(stream);
+      p2pManager.unlockAudioPlaybackNow();
       void p2pManager.sendCallSignal(targetNrp, 'ANSWERED');
       try {
         (window as any).AndroidBridge?.setCallState?.(true, isVideoCall);
@@ -1695,7 +1698,10 @@ export default function App() {
               );
             }
           }}
-          onAddParticipant={(targetNrp) => p2pManager.addParticipantToCall(targetNrp)}
+          onAddParticipant={(targetNrp) => {
+            p2pManager.unlockAudioPlaybackNow();
+            return p2pManager.addParticipantToCall(targetNrp);
+          }}
           onEndCall={handleEndActiveCall}
         />
       )}

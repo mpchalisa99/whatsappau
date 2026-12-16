@@ -308,7 +308,10 @@ export class P2PManager {
   private activeRoomId: string = '';
   private roomParticipants: string[] = [];
   private extraMeshPeers: Map<string, MeshPeerSession> = new Map();
+  private pendingMeshPeerInits: Set<string> = new Set();
   private queuedMeshInvites: Map<string, { callId: string; data: any }> = new Map();
+  private roomPeersUnsub: Unsubscribe | null = null;
+  private listenedRoomPeersId: string = '';
   private primaryPeerCallStatus: 'calling' | 'ringing' | 'connecting' | 'connected' = 'calling';
   private hasAppliedGroupVideoConstraint: boolean = false;
 
@@ -613,13 +616,24 @@ export class P2PManager {
       audioEl.muted = isGroupGridVideo;
       (audioEl as any).playsInline = true;
       if (!isGroupGridVideo) {
-        audioEl.play().catch(console.error);
+        audioEl.play().catch(() => {});
       }
     }
     this.extraMeshPeers.forEach((sess, peerNrp) => {
       if (sess.remoteStream) {
         this.attachMeshPeerAudioElement(peerNrp, sess.remoteStream);
       }
+    });
+    const mediaEls = document.querySelectorAll(
+      'video[data-waau-call-media="true"], video[data-peer-nrp]'
+    );
+    mediaEls.forEach((el) => {
+      const videoEl = el as HTMLVideoElement;
+      if (!videoEl.srcObject) return;
+      videoEl.playsInline = true;
+      videoEl.muted = false;
+      videoEl.volume = 1.0;
+      videoEl.play().catch(() => {});
     });
   }
 
@@ -813,6 +827,17 @@ export class P2PManager {
       }
     } catch (e) {
       this.bgLockActive = false;
+    }
+  }
+
+  public unlockAudioPlaybackNow() {
+    this.unlockSilentAudioLoop();
+    soundManager.resumeAudioContext();
+    this.resumeRemoteAudioPlayback();
+    if (typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(new CustomEvent('waau-audio-unlocked'));
+      } catch (e) {}
     }
   }
 
@@ -1925,7 +1950,27 @@ export class P2PManager {
       return;
     }
 
-    if (this.isCallerRecentlyRejected(callerNrp) && !this.activeRoomId) {
+    const incomingRoomId = typeof data.roomId === 'string' ? data.roomId : '';
+    const incomingParticipants: string[] = Array.isArray(data.participants)
+      ? Array.from(
+          new Set(
+            data.participants
+              .map((n: any) => normalizeNrp(String(n || '')))
+              .filter((n: string) => /^[0-9]{6}$/.test(n))
+          )
+        )
+      : [];
+
+    const isSameGroupContext = Boolean(
+      (incomingRoomId && this.activeRoomId && incomingRoomId === this.activeRoomId) ||
+        (this.activeRoomId && this.roomParticipants.includes(callerNrp)) ||
+        (this.activeCallPeerNrp &&
+          incomingParticipants.includes(this.myNrp) &&
+          incomingParticipants.includes(normalizeNrp(this.activeCallPeerNrp)) &&
+          incomingParticipants.includes(callerNrp))
+    );
+
+    if (this.isCallerRecentlyRejected(callerNrp) && !this.activeRoomId && !isSameGroupContext) {
       this.endedFirestoreCallIds.add(callId);
       try {
         await updateDoc(doc(db, 'waau_calls', callId), {
@@ -1945,6 +1990,9 @@ export class P2PManager {
 
     // If this caller is already handled as an extra mesh peer, its per-peer snapshot handles updates
     if (this.extraMeshPeers.has(callerNrp)) {
+      if (incomingRoomId && incomingParticipants.length > 0) {
+        this.syncMeshParticipantsFromRemote(this.activeRoomId || incomingRoomId, incomingParticipants);
+      }
       return;
     }
 
@@ -1955,6 +2003,9 @@ export class P2PManager {
     ) {
       if (data.callType === 'video' && this.activeFirestoreCallType !== 'video') {
         this.handleRemoteUpgradedToVideo();
+      }
+      if (incomingRoomId && incomingParticipants.length > 0) {
+        this.syncMeshParticipantsFromRemote(this.activeRoomId || incomingRoomId, incomingParticipants);
       }
       if (this.incomingFirestoreCall?.callId === callId && Array.isArray(data.callerIce)) {
         this.incomingFirestoreCall.callerIce = data.callerIce;
@@ -2005,25 +2056,32 @@ export class P2PManager {
       return;
     }
 
-    // Mesh Group Call Auto-Join: If we are ALREADY in this room with localStream, auto-answer as extra mesh peer!
-    if (
-      data.roomId &&
-      this.activeRoomId &&
-      data.roomId === this.activeRoomId &&
-      this.localStream &&
-      !this.isEndingCall
-    ) {
-      if (Array.isArray(data.participants)) {
-        this.syncMeshParticipantsFromRemote(data.roomId, data.participants);
+    // Mesh Group Auto-Accept: If we are in an active call/room and receive an offer from a peer in the same room,
+    // NEVER show "Berdering..." and NEVER reject as busy — auto-accept & answer silently in the background.
+    const isInActiveCallSession = Boolean(
+      this.localStream || this.firestorePc || this.activeCallPeerNrp || this.callAnsweredAt > 0
+    );
+    if (!this.isEndingCall && isInActiveCallSession && isSameGroupContext) {
+      if (!this.activeRoomId && incomingRoomId) {
+        this.activeRoomId = incomingRoomId;
+        this.startRoomPeersListener(incomingRoomId);
       }
-      void this.answerExtraMeshCall(callId, data);
+      if (incomingParticipants.length > 0) {
+        this.syncMeshParticipantsFromRemote(this.activeRoomId || incomingRoomId, incomingParticipants);
+      }
+      if (!this.hasCallPeer(callerNrp) && !this.pendingMeshPeerInits.has(callerNrp)) {
+        void this.answerExtraMeshCall(callId, data);
+      }
       return;
     }
 
-    // If we are already ringing or in another active call, queue matching room invites for auto-join upon answer
-    if (this.firestorePc || this.incomingFirestoreCall) {
-      if (data.roomId) {
+    // If we are still ringing (not yet answered) or holding a pending answer stream, queue matching room invites silently
+    if (this.firestorePc || this.incomingFirestoreCall || this.pendingAnswerStream) {
+      if (incomingRoomId || incomingParticipants.includes(this.myNrp)) {
         this.queuedMeshInvites.set(callId, { callId, data });
+        if (this.localStream && !this.incomingFirestoreCall && !this.isEndingCall) {
+          this.drainQueuedMeshInvites();
+        }
       }
       return;
     }
@@ -2050,11 +2108,12 @@ export class P2PManager {
     this.firestoreCallRole = 'callee';
     this.activeCallPeerNrp = callerNrp;
     this.primaryPeerCallStatus = 'ringing';
-    if (typeof data.roomId === 'string' && data.roomId) {
-      this.activeRoomId = data.roomId;
+    if (incomingRoomId) {
+      this.activeRoomId = incomingRoomId;
+      this.startRoomPeersListener(incomingRoomId);
     }
-    if (Array.isArray(data.participants)) {
-      this.roomParticipants = data.participants;
+    if (incomingParticipants.length > 0) {
+      this.roomParticipants = incomingParticipants;
     }
     this.isEndingCall = false;
     this.isCallConnected = false;
@@ -2206,6 +2265,10 @@ export class P2PManager {
             this.startFirestoreConnectMonitor(pc, peerNrp);
             this.evaluateFirestorePcState(pc, peerNrp);
             this.emitAllCallPeers();
+            if (this.activeRoomId && this.roomParticipants.length > 2) {
+              this.syncMeshParticipantsFromRemote(this.activeRoomId, this.roomParticipants);
+            }
+            this.drainQueuedMeshInvites();
           } catch (err) {
             console.error('Error setting remote answer SDP:', err);
           } finally {
@@ -3124,6 +3187,7 @@ export class P2PManager {
     } else {
       this.roomParticipants = [incoming.callerNrp, this.myNrp];
     }
+    this.startRoomPeersListener(this.activeRoomId);
 
     const isVideoCall = incoming.callType === 'video';
     const isGroupCall = this.roomParticipants.length > 2;
@@ -5242,6 +5306,7 @@ export class P2PManager {
       this.activeRoomId = `room_${Date.now()}_${this.myNrp}`;
     }
     this.roomParticipants = [this.myNrp, cleanNrp];
+    this.startRoomPeersListener(this.activeRoomId);
     this.activeFirestoreCallId = callId;
     this.activeFirestoreCallType = type;
     this.firestoreCallRole = 'caller';
@@ -5778,10 +5843,86 @@ export class P2PManager {
     this.emitAllCallPeers();
   }
 
+  private stopRoomPeersListener() {
+    if (this.roomPeersUnsub) {
+      this.roomPeersUnsub();
+      this.roomPeersUnsub = null;
+    }
+    this.listenedRoomPeersId = '';
+  }
+
+  private startRoomPeersListener(roomId: string) {
+    if (!roomId || !this.myNrp || this.isEndingCall) return;
+    if (this.listenedRoomPeersId === roomId && this.roomPeersUnsub) return;
+
+    this.stopRoomPeersListener();
+    this.listenedRoomPeersId = roomId;
+
+    this.roomPeersUnsub = onSnapshot(
+      query(
+        collection(db, 'waau_calls', roomId, 'peers'),
+        where('roomId', '==', roomId),
+        limit(20)
+      ),
+      (snapshot) => {
+        if (this.isEndingCall || this.activeRoomId !== roomId) return;
+        snapshot.docChanges().forEach((ch) => {
+          const d = ch.doc.data();
+          if (!d) return;
+          const callerNrp = normalizeNrp(d.callerNrp || '');
+          const calleeNrp = normalizeNrp(d.calleeNrp || '');
+          const fromNrp = normalizeNrp(d.fromNrp || '');
+          const toNrp = normalizeNrp(d.toNrp || '');
+          const peerNrp =
+            callerNrp === this.myNrp
+              ? calleeNrp || (fromNrp === this.myNrp ? toNrp : fromNrp)
+              : callerNrp;
+
+          if (ch.type === 'removed') {
+            if (peerNrp && this.extraMeshPeers.has(peerNrp)) {
+              this.removeMeshPeer(peerNrp);
+            }
+            return;
+          }
+
+          if (d.status === 'hangup') {
+            if (peerNrp && this.extraMeshPeers.has(peerNrp)) {
+              this.removeMeshPeer(peerNrp);
+            }
+            return;
+          }
+
+          if (Array.isArray(d.participants)) {
+            this.syncMeshParticipantsFromRemote(roomId, d.participants);
+          }
+
+          // Auto-accept incoming Offer directed to me in waau_calls/{roomId}/peers/{pairId}
+          if (
+            (calleeNrp === this.myNrp || toNrp === this.myNrp) &&
+            callerNrp &&
+            callerNrp !== this.myNrp &&
+            d.offer?.sdp &&
+            !this.hasCallPeer(callerNrp) &&
+            !this.pendingMeshPeerInits.has(callerNrp)
+          ) {
+            const pairId =
+              typeof d.pairId === 'string' && d.pairId
+                ? d.pairId
+                : ch.doc.id;
+            void this.listenForMeshPeerOffer(callerNrp, roomId, pairId);
+          }
+        });
+      },
+      () => {}
+    );
+  }
+
   private syncMeshParticipantsFromRemote(roomId: string, participants: string[]) {
     if (!roomId || !Array.isArray(participants)) return;
     if (!this.activeRoomId) this.activeRoomId = roomId;
     if (this.activeRoomId !== roomId) return;
+
+    this.startRoomPeersListener(roomId);
 
     const cleanList = Array.from(
       new Set(
@@ -5809,9 +5950,15 @@ export class P2PManager {
     if (this.isEndingCall || (!this.localStream && !this.firestorePc && !this.activeCallPeerNrp)) return;
 
     for (const otherNrp of cleanList) {
-      if (otherNrp === this.myNrp || this.hasCallPeer(otherNrp)) continue;
-      // Deterministic pair initiator on waau_calls/{roomId}/peers/{fromNrp}_to_{toNrp}:
-      // smaller NRP initiates offer; larger NRP listens as callee on the exact pair doc
+      if (
+        otherNrp === this.myNrp ||
+        this.hasCallPeer(otherNrp) ||
+        this.pendingMeshPeerInits.has(otherNrp)
+      ) {
+        continue;
+      }
+      // Strict anti-glare rule on waau_calls/{roomId}/peers/{fromNrp}_to_{toNrp}:
+      // Smaller NRP ALWAYS creates Offer; larger NRP ALWAYS waits for Offer and sends Answer automatically.
       if (this.myNrp < otherNrp) {
         void this.initiateMeshPeerCall(otherNrp, roomId, cleanList, false);
       } else {
@@ -5825,7 +5972,13 @@ export class P2PManager {
     if (!this.activeRoomId) return;
     const entries = Array.from(this.queuedMeshInvites.entries());
     for (const [callId, entry] of entries) {
-      if (entry.data?.roomId === this.activeRoomId) {
+      const entryParticipants: string[] = Array.isArray(entry.data?.participants)
+        ? entry.data.participants.map((n: any) => normalizeNrp(String(n || '')))
+        : [];
+      if (
+        entry.data?.roomId === this.activeRoomId ||
+        entryParticipants.includes(this.myNrp)
+      ) {
         this.queuedMeshInvites.delete(callId);
         void this.answerExtraMeshCall(callId, entry.data);
       }
@@ -5884,7 +6037,8 @@ export class P2PManager {
           this.syncMeshParticipantsFromRemote(d.roomId, d.participants);
         }
         if (role === 'caller' && d.status === 'ringing' && sess.status === 'calling') {
-          sess.status = 'ringing';
+          // Internal room mesh pairs (pairId set) auto-connect silently without ringing UI
+          sess.status = sess.pairId ? 'connecting' : 'ringing';
           this.emitAllCallPeers();
         }
 
@@ -6178,7 +6332,7 @@ export class P2PManager {
       role,
       pc,
       remoteStream: null,
-      status: role === 'caller' ? 'calling' : 'connecting',
+      status: role === 'caller' ? (pairId ? 'connecting' : 'calling') : 'connecting',
       callUnsub: null,
       candUnsub: null,
       statsInterval: null,
@@ -6196,6 +6350,17 @@ export class P2PManager {
       processedCandidateIds: new Set(),
       processedCandidateKeys: new Set(),
     };
+
+    const existing = this.extraMeshPeers.get(peerNrp);
+    if (existing && existing !== sess) {
+      if (existing.callUnsub) existing.callUnsub();
+      if (existing.candUnsub) existing.candUnsub();
+      if (existing.statsInterval) clearInterval(existing.statsInterval);
+      if (existing.iceRestartTimer) clearTimeout(existing.iceRestartTimer);
+      try {
+        existing.pc.close();
+      } catch {}
+    }
 
     this.extraMeshPeers.set(peerNrp, sess);
     this.emitAllCallPeers();
@@ -6253,34 +6418,45 @@ export class P2PManager {
     pairId: string
   ) {
     const cleanPeer = normalizeNrp(peerNrp);
-    if (!cleanPeer || cleanPeer === this.myNrp || this.hasCallPeer(cleanPeer) || this.isEndingCall) {
+    if (
+      !cleanPeer ||
+      cleanPeer === this.myNrp ||
+      this.hasCallPeer(cleanPeer) ||
+      this.pendingMeshPeerInits.has(cleanPeer) ||
+      this.isEndingCall
+    ) {
       return;
     }
 
-    const callIsVideo = this.activeFirestoreCallType === 'video';
-    const readyStream = await this.ensureLocalStream(callIsVideo, true);
-    if (this.hasCallPeer(cleanPeer) || this.isEndingCall) return;
+    this.pendingMeshPeerInits.add(cleanPeer);
+    try {
+      const callIsVideo = this.activeFirestoreCallType === 'video';
+      const readyStream = await this.ensureLocalStream(callIsVideo, true);
+      if (this.hasCallPeer(cleanPeer) || this.isEndingCall) return;
 
-    const docRef = doc(db, 'waau_calls', roomId, 'peers', pairId);
-    const docPath = `waau_calls/${roomId}/peers/${pairId}`;
-    const callId = `${roomId}_${pairId}`.slice(0, 120);
-    const meta = this.lookupPeerMeta(cleanPeer);
+      const docRef = doc(db, 'waau_calls', roomId, 'peers', pairId);
+      const docPath = `waau_calls/${roomId}/peers/${pairId}`;
+      const callId = `${roomId}_${pairId}`.slice(0, 120);
+      const meta = this.lookupPeerMeta(cleanPeer);
 
-    const sess = this.createMeshSessionPeerConnection(
-      cleanPeer,
-      callId,
-      roomId,
-      pairId,
-      docRef,
-      docPath,
-      'callee',
-      meta,
-      readyStream,
-      callIsVideo
-    );
-    this.attachMeshDocListeners(sess);
-    if (callIsVideo) {
-      await this.applyGroupVideoResolutionLimit();
+      const sess = this.createMeshSessionPeerConnection(
+        cleanPeer,
+        callId,
+        roomId,
+        pairId,
+        docRef,
+        docPath,
+        'callee',
+        meta,
+        readyStream,
+        callIsVideo
+      );
+      this.attachMeshDocListeners(sess);
+      if (callIsVideo) {
+        await this.applyGroupVideoResolutionLimit();
+      }
+    } finally {
+      this.pendingMeshPeerInits.delete(cleanPeer);
     }
   }
 
@@ -6291,188 +6467,210 @@ export class P2PManager {
     ringTarget: boolean = false
   ) {
     const cleanTarget = normalizeNrp(targetNrp);
-    if (!cleanTarget || cleanTarget === this.myNrp || this.hasCallPeer(cleanTarget) || this.isEndingCall) {
+    if (
+      !cleanTarget ||
+      cleanTarget === this.myNrp ||
+      this.hasCallPeer(cleanTarget) ||
+      this.pendingMeshPeerInits.has(cleanTarget) ||
+      this.isEndingCall
+    ) {
       return;
     }
 
-    const callIsVideo = this.activeFirestoreCallType === 'video';
-    const isGroup = participants.length > 2 || this.roomParticipants.length > 2;
-    const readyStream = await this.ensureLocalStream(callIsVideo, isGroup);
-    if (this.hasCallPeer(cleanTarget) || this.isEndingCall) return;
-
-    const meta = this.lookupPeerMeta(cleanTarget);
-
-    // When ringing an idle new participant (ringTarget=true), create a top-level waau_calls invite
-    // so their calleeNrp listener + FCM push wakes them up immediately.
-    // For peer-to-peer mesh links between room members (ringTarget=false), isolate signaling in
-    // waau_calls/{roomId}/peers/{fromNrp}_to_{toNrp}.
-    const usePairSubcollection = !ringTarget;
-    const fromNrp = this.myNrp < cleanTarget ? this.myNrp : cleanTarget;
-    const toNrp = this.myNrp < cleanTarget ? cleanTarget : this.myNrp;
-    const pairId = `${fromNrp}_to_${toNrp}`;
-    const callId = usePairSubcollection
-      ? `${roomId}_${pairId}`.slice(0, 120)
-      : `call_${this.myNrp}_${cleanTarget}_${Date.now()}`.slice(0, 120);
-    const docRef = usePairSubcollection
-      ? doc(db, 'waau_calls', roomId, 'peers', pairId)
-      : doc(db, 'waau_calls', callId);
-    const docPath = usePairSubcollection
-      ? `waau_calls/${roomId}/peers/${pairId}`
-      : `waau_calls/${callId}`;
-
-    const sess = this.createMeshSessionPeerConnection(
-      cleanTarget,
-      callId,
-      usePairSubcollection ? roomId : '',
-      usePairSubcollection ? pairId : '',
-      docRef,
-      docPath,
-      'caller',
-      meta,
-      readyStream,
-      callIsVideo
-    );
-
-    if (ringTarget) {
-      void this.sendFcmRingSignal(cleanTarget, this.activeFirestoreCallType);
-    }
-
+    this.pendingMeshPeerInits.add(cleanTarget);
     try {
-      this.ensureVideoTransceiversSendRecv(sess.pc, readyStream, callIsVideo);
+      const callIsVideo = this.activeFirestoreCallType === 'video';
+      const isGroup = participants.length > 2 || this.roomParticipants.length > 2;
+      const readyStream = await this.ensureLocalStream(callIsVideo, isGroup);
+      if (this.hasCallPeer(cleanTarget) || this.isEndingCall) return;
 
-      const offerDesc = await sess.pc.createOffer({
-        offerToReceiveAudio: true,
-        offerToReceiveVideo: callIsVideo,
-      });
-      const offer = { type: offerDesc.type, sdp: offerDesc.sdp || '' };
-      sess.lastSentLocalOfferSdp = offer.sdp;
+      const meta = this.lookupPeerMeta(cleanTarget);
 
-      const payload: Record<string, any> = usePairSubcollection
-        ? {
-            pairId,
-            roomId,
-            fromNrp,
-            toNrp,
-            participants: participants.slice(0, 4),
-            callerNrp: this.myNrp,
-            calleeNrp: cleanTarget,
-            callerName: (this.myProfile?.name || `Prajurit (${this.myNrp})`).slice(0, 100),
-            callerRank: (this.myProfile?.rank || 'Prajurit AU').slice(0, 60),
-            callType: this.activeFirestoreCallType,
-            status: 'ringing',
-            offer,
-            callerIce: [],
-            calleeIce: [],
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          }
-        : {
-            callId,
-            roomId,
-            participants: participants.slice(0, 4),
-            callerNrp: this.myNrp,
-            calleeNrp: cleanTarget,
-            callerName: (this.myProfile?.name || `Prajurit (${this.myNrp})`).slice(0, 100),
-            callerRank: (this.myProfile?.rank || 'Prajurit AU').slice(0, 60),
-            callType: this.activeFirestoreCallType,
-            status: 'ringing',
-            offer,
-            callerIce: [],
-            calleeIce: [],
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          };
-      if (this.myProfile?.avatar && this.myProfile.avatar.length <= 28000) {
-        payload.callerAvatar = this.myProfile.avatar;
+      // When ringing an idle new participant (ringTarget=true), create a top-level waau_calls invite
+      // so their calleeNrp listener + FCM push wakes them up immediately.
+      // For peer-to-peer mesh links between room members (ringTarget=false), isolate signaling in
+      // waau_calls/{roomId}/peers/{fromNrp}_to_{toNrp}.
+      const usePairSubcollection = !ringTarget;
+      const fromNrp = this.myNrp < cleanTarget ? this.myNrp : cleanTarget;
+      const toNrp = this.myNrp < cleanTarget ? cleanTarget : this.myNrp;
+      const pairId = `${fromNrp}_to_${toNrp}`;
+      const callId = usePairSubcollection
+        ? `${roomId}_${pairId}`.slice(0, 120)
+        : `call_${this.myNrp}_${cleanTarget}_${Date.now()}`.slice(0, 120);
+      const docRef = usePairSubcollection
+        ? doc(db, 'waau_calls', roomId, 'peers', pairId)
+        : doc(db, 'waau_calls', callId);
+      const docPath = usePairSubcollection
+        ? `waau_calls/${roomId}/peers/${pairId}`
+        : `waau_calls/${callId}`;
+
+      const sess = this.createMeshSessionPeerConnection(
+        cleanTarget,
+        callId,
+        usePairSubcollection ? roomId : '',
+        usePairSubcollection ? pairId : '',
+        docRef,
+        docPath,
+        'caller',
+        meta,
+        readyStream,
+        callIsVideo
+      );
+
+      if (ringTarget) {
+        void this.sendFcmRingSignal(cleanTarget, this.activeFirestoreCallType);
       }
 
-      // Write doc BEFORE attaching onSnapshot listeners to avoid premature !snap.exists() tear-down
-      await setDoc(docRef, payload);
-      sess.callDocCreated = true;
-      this.attachMeshDocListeners(sess);
+      try {
+        this.ensureVideoTransceiversSendRecv(sess.pc, readyStream, callIsVideo);
 
-      await sess.pc.setLocalDescription(offerDesc);
-      if (callIsVideo && isGroup) {
-        await this.applyGroupVideoResolutionLimit();
+        const offerDesc = await sess.pc.createOffer({
+          offerToReceiveAudio: true,
+          offerToReceiveVideo: callIsVideo,
+        });
+        const offer = { type: offerDesc.type, sdp: offerDesc.sdp || '' };
+        sess.lastSentLocalOfferSdp = offer.sdp;
+
+        const payload: Record<string, any> = usePairSubcollection
+          ? {
+              pairId,
+              roomId,
+              fromNrp,
+              toNrp,
+              participants: participants.slice(0, 4),
+              callerNrp: this.myNrp,
+              calleeNrp: cleanTarget,
+              callerName: (this.myProfile?.name || `Prajurit (${this.myNrp})`).slice(0, 100),
+              callerRank: (this.myProfile?.rank || 'Prajurit AU').slice(0, 60),
+              callType: this.activeFirestoreCallType,
+              status: 'ringing',
+              offer,
+              callerIce: [],
+              calleeIce: [],
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }
+          : {
+              callId,
+              roomId,
+              participants: participants.slice(0, 4),
+              callerNrp: this.myNrp,
+              calleeNrp: cleanTarget,
+              callerName: (this.myProfile?.name || `Prajurit (${this.myNrp})`).slice(0, 100),
+              callerRank: (this.myProfile?.rank || 'Prajurit AU').slice(0, 60),
+              callType: this.activeFirestoreCallType,
+              status: 'ringing',
+              offer,
+              callerIce: [],
+              calleeIce: [],
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            };
+        if (this.myProfile?.avatar && this.myProfile.avatar.length <= 28000) {
+          payload.callerAvatar = this.myProfile.avatar;
+        }
+
+        // Write doc BEFORE attaching onSnapshot listeners to avoid premature !snap.exists() tear-down
+        await setDoc(docRef, payload);
+        sess.callDocCreated = true;
+        this.attachMeshDocListeners(sess);
+
+        await sess.pc.setLocalDescription(offerDesc);
+        if (callIsVideo && isGroup) {
+          await this.applyGroupVideoResolutionLimit();
+        }
+        for (const c of sess.bufferedLocalIceCandidates.splice(0)) {
+          await this.writeMeshIceCandidate(sess, c);
+        }
+        this.startMeshSessionMonitor(sess);
+      } catch (err) {
+        console.error('Failed initiating mesh peer call:', err);
+        this.removeMeshPeer(cleanTarget);
       }
-      for (const c of sess.bufferedLocalIceCandidates.splice(0)) {
-        await this.writeMeshIceCandidate(sess, c);
-      }
-      this.startMeshSessionMonitor(sess);
-    } catch (err) {
-      console.error('Failed initiating mesh peer call:', err);
-      this.removeMeshPeer(cleanTarget);
+    } finally {
+      this.pendingMeshPeerInits.delete(cleanTarget);
     }
   }
 
   private async answerExtraMeshCall(callId: string, data: any) {
     const callerNrp = normalizeNrp(data.callerNrp || '');
-    if (!callerNrp || callerNrp === this.myNrp || this.hasCallPeer(callerNrp) || this.isEndingCall) {
+    if (
+      !callerNrp ||
+      callerNrp === this.myNrp ||
+      this.hasCallPeer(callerNrp) ||
+      this.pendingMeshPeerInits.has(callerNrp) ||
+      this.isEndingCall
+    ) {
       return;
     }
 
-    const callIsVideo = data.callType === 'video' || this.activeFirestoreCallType === 'video';
-    const readyStream = await this.ensureLocalStream(callIsVideo, true);
-    if (this.hasCallPeer(callerNrp) || this.isEndingCall) return;
-
-    const meta = {
-      peerName: data.callerName || this.lookupPeerMeta(callerNrp).peerName,
-      rank: data.callerRank || this.lookupPeerMeta(callerNrp).rank,
-      avatar: data.callerAvatar || this.lookupPeerMeta(callerNrp).avatar,
-    };
-    const docRef = doc(db, 'waau_calls', callId);
-    const sess = this.createMeshSessionPeerConnection(
-      callerNrp,
-      callId,
-      '',
-      '',
-      docRef,
-      `waau_calls/${callId}`,
-      'callee',
-      meta,
-      readyStream,
-      callIsVideo
-    );
-    sess.callDocCreated = true;
-    this.attachMeshDocListeners(sess);
-
-    if (Array.isArray(data.callerIce)) {
-      data.callerIce.forEach((raw: any) => this.processMeshIceCandidate(sess, raw));
-    }
-
+    this.pendingMeshPeerInits.add(callerNrp);
     try {
-      sess.isSettingRemoteDesc = true;
-      sess.isRemoteDescReady = false;
-      sess.lastAppliedRemoteSdp = data.offer.sdp;
-      await sess.pc.setRemoteDescription(
-        new RTCSessionDescription({ type: (data.offer.type || 'offer') as RTCSdpType, sdp: data.offer.sdp })
-      );
-      sess.isRemoteDescReady = true;
-      for (const c of sess.pendingRemoteIceCandidates.splice(0)) {
-        await sess.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
-      }
-      this.ensureVideoTransceiversSendRecv(sess.pc, readyStream, callIsVideo);
+      const callIsVideo = data.callType === 'video' || this.activeFirestoreCallType === 'video';
+      const readyStream = await this.ensureLocalStream(callIsVideo, true);
+      if (this.hasCallPeer(callerNrp) || this.isEndingCall) return;
 
-      const ans = await sess.pc.createAnswer();
-      sess.lastSentLocalAnswerSdp = ans.sdp || '';
-      await sess.pc.setLocalDescription(ans);
-      if (callIsVideo) {
-        await this.applyGroupVideoResolutionLimit();
+      const meta = {
+        peerName: data.callerName || this.lookupPeerMeta(callerNrp).peerName,
+        rank: data.callerRank || this.lookupPeerMeta(callerNrp).rank,
+        avatar: data.callerAvatar || this.lookupPeerMeta(callerNrp).avatar,
+      };
+      const docRef = doc(db, 'waau_calls', callId);
+      const sess = this.createMeshSessionPeerConnection(
+        callerNrp,
+        callId,
+        '',
+        '',
+        docRef,
+        `waau_calls/${callId}`,
+        'callee',
+        meta,
+        readyStream,
+        callIsVideo
+      );
+      sess.callDocCreated = true;
+      this.attachMeshDocListeners(sess);
+
+      if (Array.isArray(data.callerIce)) {
+        data.callerIce.forEach((raw: any) => this.processMeshIceCandidate(sess, raw));
       }
-      await updateDoc(docRef, {
-        answer: { type: ans.type, sdp: ans.sdp || '' },
-        status: 'answered',
-        updatedAt: serverTimestamp(),
-      });
-      for (const c of sess.bufferedLocalIceCandidates.splice(0)) {
-        await this.writeMeshIceCandidate(sess, c);
+
+      try {
+        sess.isSettingRemoteDesc = true;
+        sess.isRemoteDescReady = false;
+        sess.lastAppliedRemoteSdp = data.offer.sdp;
+        await sess.pc.setRemoteDescription(
+          new RTCSessionDescription({ type: (data.offer.type || 'offer') as RTCSdpType, sdp: data.offer.sdp })
+        );
+        sess.isRemoteDescReady = true;
+        for (const c of sess.pendingRemoteIceCandidates.splice(0)) {
+          await sess.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+        }
+        this.ensureVideoTransceiversSendRecv(sess.pc, readyStream, callIsVideo);
+
+        const ans = await sess.pc.createAnswer();
+        sess.lastSentLocalAnswerSdp = ans.sdp || '';
+        await sess.pc.setLocalDescription(ans);
+        if (callIsVideo) {
+          await this.applyGroupVideoResolutionLimit();
+        }
+        await updateDoc(docRef, {
+          answer: { type: ans.type, sdp: ans.sdp || '' },
+          status: 'answered',
+          updatedAt: serverTimestamp(),
+        });
+        for (const c of sess.bufferedLocalIceCandidates.splice(0)) {
+          await this.writeMeshIceCandidate(sess, c);
+        }
+        this.startMeshSessionMonitor(sess);
+      } catch (err) {
+        console.error('Failed answering extra mesh call:', err);
+        this.removeMeshPeer(callerNrp);
+      } finally {
+        sess.isSettingRemoteDesc = false;
       }
-      this.startMeshSessionMonitor(sess);
-    } catch (err) {
-      console.error('Failed answering extra mesh call:', err);
-      this.removeMeshPeer(callerNrp);
     } finally {
-      sess.isSettingRemoteDesc = false;
+      this.pendingMeshPeerInits.delete(callerNrp);
     }
   }
 
@@ -6495,6 +6693,7 @@ export class P2PManager {
     if (!this.activeRoomId) {
       this.activeRoomId = `room_${Date.now()}_${this.myNrp}`;
     }
+    this.startRoomPeersListener(this.activeRoomId);
 
     // Preserve first participant's remoteStream into remoteStreamsByNrp when moving 1-on-1 -> group
     if (this.activeCallPeerNrp && this.remoteStream) {
@@ -6612,6 +6811,8 @@ export class P2PManager {
   cleanupCallTracks() {
     this.clearCallRetryTimers();
     this.clearCallMonitor();
+    this.stopRoomPeersListener();
+    this.pendingMeshPeerInits.clear();
     this.isCallConnected = false;
     this.isMediaActuallyConnected = false;
     this.hasPeerSignaledCall = false;
