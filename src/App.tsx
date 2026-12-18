@@ -1388,13 +1388,8 @@ export default function App() {
   const handleStartCall = async (peerNrp: string, name: string, type: 'voice' | 'video') => {
     p2pManager.unlockAudioPlaybackNow();
     try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error('Perangkat atau browser tidak mendukung akses mikrofon/kamera.');
-      }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: type === 'video',
-      });
+      // LiveKit manages camera/mic acquisition cleanly for all calls (2-4 participants)
+      const stream = new MediaStream();
 
       callConnectedAtRef.current = null;
       setCallParticipants([]);
@@ -1417,7 +1412,7 @@ export default function App() {
         remoteStream: null,
       });
     } catch (e: any) {
-      console.error('Failed to access media devices for call:', e);
+      console.error('Failed to start LiveKit call:', e);
     }
   };
 
@@ -1453,27 +1448,8 @@ export default function App() {
     } catch (e) {}
 
     try {
-      const isIncomingGroup = p2pManager.isIncomingGroupCall();
-      let stream: MediaStream;
-      if (isIncomingGroup) {
-        // Group calls join LiveKit directly so LiveKit manages camera/mic acquisition cleanly
-        stream = new MediaStream();
-      } else {
-        const videoConstraint: boolean | MediaTrackConstraints = isVideoCall
-          ? { facingMode: 'user' }
-          : false;
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: true,
-            video: videoConstraint,
-          });
-        } catch {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: true,
-            video: isVideoCall,
-          });
-        }
-      }
+      // LiveKit manages camera/mic acquisition cleanly for all calls (2-4 participants)
+      const stream = new MediaStream();
 
       callConnectedAtRef.current = null;
       setCallParticipants([]);

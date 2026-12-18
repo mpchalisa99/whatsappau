@@ -1994,8 +1994,8 @@ export class P2PManager {
     if (data.status === 'hangup') {
       this.endedFirestoreCallIds.add(callId);
       this.queuedMeshInvites.delete(callId);
-      if (this.isLiveKitGroupActive && this.incomingFirestoreCall?.callId !== callId) {
-        // Group call runs in LiveKit SFU; ignore individual legacy hangup docs once joined
+      if (this.isMultiPeerGroupActive && this.incomingFirestoreCall?.callId !== callId) {
+        // Group call (3-4 peers) runs in LiveKit SFU; ignore individual hangup docs once joined
         void this.deleteFirestoreCall(callId);
         return;
       }
@@ -2315,6 +2315,12 @@ export class P2PManager {
       callDocRef,
       async (snap) => {
         if (!snap.exists()) {
+          if (this.isMultiPeerGroupActive) {
+            if (this.activeFirestoreCallId === callId) {
+              this.activeFirestoreCallId = '';
+            }
+            return;
+          }
           if (this.activeFirestoreCallId === callId && !this.isEndingCall) {
             this.endedFirestoreCallIds.add(callId);
             this.handleRemoteCallTerminated(peerNrp);
@@ -2327,8 +2333,8 @@ export class P2PManager {
 
         if (data.status === 'hangup') {
           this.endedFirestoreCallIds.add(callId);
-          if (this.isLiveKitGroupActive) {
-            // Once upgraded to LiveKit group room, other participants leave via LiveKit ParticipantDisconnected
+          if (this.isMultiPeerGroupActive) {
+            // Once upgraded to LiveKit group room (3-4 peers), other participants leave via LiveKit ParticipantDisconnected
             void this.deleteFirestoreCall(callId);
             return;
           }
@@ -2339,28 +2345,53 @@ export class P2PManager {
           return;
         }
 
+        // Notify caller UI immediately when callee answers the LiveKit call
+        if (data.status === 'answered' && !this.callAnsweredAt) {
+          this.hasPeerSignaledCall = true;
+          this.callAnsweredAt = Date.now();
+          if (this.primaryPeerCallStatus !== 'connected') {
+            this.primaryPeerCallStatus = 'connecting';
+          }
+          this.clearCallRetryTimers();
+          soundManager.stopAllRingtones();
+          this.onCallSignalCallback?.(peerNrp, 'ANSWERED');
+          this.emitAllCallPeers();
+        }
+
         // Handle mid-call voice -> video upgrade notification from peer
         if (data.callType === 'video' && this.activeFirestoreCallType !== 'video') {
           this.handleRemoteUpgradedToVideo();
         }
 
-        // Handle room participant expansion or upgrade_to_livekit -> switch immediately to LiveKit Cloud
+        // Handle LiveKit room join or participant expansion (2-4 participants)
         if (
           data.mode === 'livekit' ||
           data.livekitRoomName ||
           (data.roomId && Array.isArray(data.participants) && data.participants.length > 2)
         ) {
           const targetLkRoom = String(
-            data.livekitRoomName || data.roomId || this.livekitRoomName || this.activeRoomId || `waau-group-${Date.now()}`
+            data.livekitRoomName || data.roomId || this.livekitRoomName || this.activeRoomId || `waau-${Date.now()}`
           );
-          const participantsList = Array.isArray(data.participants)
+          const participantsList: string[] = Array.isArray(data.participants)
             ? data.participants
             : this.roomParticipants;
-          void this.joinLiveKitRoom(
-            targetLkRoom,
-            data.callType === 'video' ? 'video' : this.activeFirestoreCallType,
-            participantsList
-          );
+          const hasNewParticipants = participantsList.some((p) => {
+            const cleanP = normalizeNrp(String(p || ''));
+            return /^[0-9]{6}$/.test(cleanP) && !this.roomParticipants.includes(cleanP);
+          });
+          const needsVideoUpgrade =
+            data.callType === 'video' && this.activeFirestoreCallType !== 'video';
+          if (
+            targetLkRoom !== this.livekitRoomName ||
+            hasNewParticipants ||
+            needsVideoUpgrade
+          ) {
+            void this.joinLiveKitRoom(
+              targetLkRoom,
+              data.callType === 'video' ? 'video' : this.activeFirestoreCallType,
+              participantsList
+            );
+          }
           return;
         }
         if (data.roomId && Array.isArray(data.participants)) {
@@ -3343,108 +3374,41 @@ export class P2PManager {
       this.roomParticipants = [incoming.callerNrp, this.myNrp];
     }
 
-    const isVideoCall = incoming.callType === 'video';
-    const isGroupCall =
-      incoming.mode === 'livekit' ||
-      Boolean(incoming.livekitRoomName) ||
-      this.roomParticipants.length > 2 ||
-      incoming.offer?.sdp === 'livekit-group-invite';
-    if (isGroupCall) {
-      // Group calls (3-8 participants) run 100% on LiveKit Cloud SFU without WebRTC Mesh
-      if (stream) {
-        stream.getTracks().forEach((t) => {
-          try {
-            t.stop();
-          } catch {}
-        });
-      }
-      this.localStream = null;
-      this.incomingFirestoreCall = null;
-      this.endedFirestoreCallIds.add(callId);
-      void updateDoc(doc(db, 'waau_calls', callId), {
-        status: 'answered',
-        answer: { type: 'answer', sdp: 'livekit-group-joined' },
-        calleeIce: [],
-        updatedAt: serverTimestamp(),
-      }).catch(() => {});
-      setTimeout(() => void this.deleteFirestoreCall(callId), 2000);
-      await this.joinLiveKitRoom(
-        resolvedLkRoom || `waau-group-${Date.now()}`,
-        incoming.callType,
-        this.roomParticipants
-      );
-      return;
-    }
-    this.startRoomPeersListener(this.activeRoomId);
-    const readyStream = await this.ensureLocalStream(isVideoCall, isGroupCall);
-    if (this.isEndingCall) return;
+    const isDedicatedGroupInvite =
+      incoming.offer?.sdp === 'livekit-group-invite' || callId.startsWith('lk_');
 
-    // Attach pc (including onicecandidate) & Firestore listeners BEFORE setRemoteDescription / setLocalDescription
-    const pc = this.createFirestorePeerConnection(
-      callId,
-      incoming.callerNrp,
-      readyStream,
-      incoming.callType,
-      'callee'
-    );
-
-    this.subscribeToFirestoreCallDoc(callId, incoming.callerNrp, 'callee');
-    this.subscribeToFirestoreCandidates(callId, 'callee');
-
-    if (Array.isArray(incoming.callerIce)) {
-      this.ingestRemoteIceArray(pc, incoming.callerIce);
-    }
-
-    try {
-      this.isSettingRemoteDesc = true;
-      this.isRemoteDescReady = false;
-      this.lastAppliedRemoteSdp = incoming.offer.sdp;
-      await pc.setRemoteDescription(new RTCSessionDescription(incoming.offer));
-      this.isRemoteDescReady = true;
-      await this.flushPendingRemoteIceCandidates(pc);
-
-      this.ensureVideoTransceiversSendRecv(pc, readyStream, isVideoCall);
-
-      const answerDesc = await pc.createAnswer();
-      this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
-      await pc.setLocalDescription(answerDesc);
-
-      if (isGroupCall && isVideoCall) {
-        await this.applyGroupVideoResolutionLimit();
-      }
-
-      // Pure JSON plain object { type, sdp }
-      const answer = {
-        type: answerDesc.type,
-        sdp: answerDesc.sdp || '',
-      };
-
-      const callDocRef = doc(db, 'waau_calls', callId);
-      await updateDoc(callDocRef, {
-        answer,
-        status: 'answered',
-        updatedAt: serverTimestamp(),
+    // ALL calls (both 1-on-1 [2 participants] and Group [3-4 participants]) run 100% on LiveKit Cloud
+    if (stream) {
+      stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
       });
-
-      this.incomingFirestoreCall = null;
-      this.startFirestoreConnectMonitor(pc, incoming.callerNrp);
-      this.evaluateFirestorePcState(pc, incoming.callerNrp);
-      this.emitAllCallPeers();
-
-      // Drain any queued mesh room invites and initiate connections to other room participants
-      if (this.activeRoomId && this.roomParticipants.length > 2) {
-        this.syncMeshParticipantsFromRemote(this.activeRoomId, this.roomParticipants);
-      }
-      this.drainQueuedMeshInvites();
-    } catch (error) {
-      try {
-        handleFirestoreError(error, OperationType.UPDATE, `waau_calls/${callId}`);
-      } catch (e) {
-        console.error('Failed answering Firestore call:', e);
-      }
-    } finally {
-      this.isSettingRemoteDesc = false;
     }
+    this.localStream = null;
+    this.incomingFirestoreCall = null;
+
+    void updateDoc(doc(db, 'waau_calls', callId), {
+      status: 'answered',
+      answer: { type: 'answer', sdp: 'livekit-joined' },
+      calleeIce: [],
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+
+    if (isDedicatedGroupInvite) {
+      // Dedicated group invite doc for 3rd/4th peer can be cleaned up shortly after answering
+      this.endedFirestoreCallIds.add(callId);
+      setTimeout(() => void this.deleteFirestoreCall(callId), 2000);
+    } else {
+      // Keep primary 1-on-1 waau_calls doc alive so either peer can hang up or invite + Peserta cleanly
+      this.subscribeToFirestoreCallDoc(callId, incoming.callerNrp, 'callee');
+    }
+
+    await this.joinLiveKitRoom(
+      resolvedLkRoom || `waau-${Date.now()}`,
+      incoming.callType,
+      this.roomParticipants
+    );
   }
 
   private async deleteFirestoreCall(callId: string): Promise<void> {
@@ -3816,7 +3780,7 @@ export class P2PManager {
 
   private handleRemoteCallTerminated(peerNrp: string) {
     const cleanPeer = normalizeNrp(peerNrp);
-    if (this.isLiveKitGroupActive) {
+    if (this.isMultiPeerGroupActive) {
       return;
     }
     // In a multi-peer mesh call (>1 remote peer), only remove the leaving peer and keep the rest alive
@@ -4492,7 +4456,7 @@ export class P2PManager {
             void this.joinLiveKitRoom(targetLkRoom, targetType, list);
           }
         } else if (data.action === 'HANGUP') {
-          if (this.isLiveKitGroupActive) {
+          if (this.isMultiPeerGroupActive) {
             return;
           }
           if (typeof data.sentAt === 'number' && Date.now() - data.sentAt > 10000) {
@@ -4752,9 +4716,9 @@ export class P2PManager {
     const cleanNrp = normalizeNrp(peerNrp);
     if (!cleanNrp) return;
 
-    // Sync Firestore call state if an active Firestore call matches this peer (skip during LiveKit group mode)
+    // Sync Firestore call state if an active Firestore call matches this peer (skip during 3-4 peer LiveKit group mode)
     if (
-      !this.isLiveKitGroupActive &&
+      !this.isMultiPeerGroupActive &&
       this.activeFirestoreCallId &&
       (!this.activeCallPeerNrp || this.activeCallPeerNrp === cleanNrp)
     ) {
@@ -4770,7 +4734,7 @@ export class P2PManager {
             setTimeout(() => void this.deleteFirestoreCall(callId), 800);
           });
       }
-    } else if (action === 'HANGUP' && !this.isLiveKitGroupActive && this.myNrp) {
+    } else if (action === 'HANGUP' && !this.isMultiPeerGroupActive && this.myNrp) {
       // Also clean up any pending ringing call doc from this caller
       try {
         const q = query(
@@ -5500,15 +5464,18 @@ export class P2PManager {
     }
 
     if (stream) {
-      this.localStream = stream;
+      stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
+      });
     }
+    this.localStream = null;
 
     const callId = `call_${this.myNrp}_${cleanNrp}_${Date.now()}`.slice(0, 120);
-    if (!this.activeRoomId) {
-      this.activeRoomId = `room_${Date.now()}_${this.myNrp}`;
-    }
+    const livekitRoomName = `waau-${Date.now()}`;
+    this.activeRoomId = livekitRoomName;
     this.roomParticipants = [this.myNrp, cleanNrp];
-    this.startRoomPeersListener(this.activeRoomId);
     this.activeFirestoreCallId = callId;
     this.activeFirestoreCallType = type;
     this.firestoreCallRole = 'caller';
@@ -5517,29 +5484,12 @@ export class P2PManager {
     this.bufferedLocalIceCandidates = [];
     this.emitAllCallPeers();
 
-    const readyStream = await this.ensureLocalStream(type === 'video', false);
-    if (this.isEndingCall) return;
-
-    const pc = this.createFirestorePeerConnection(callId, cleanNrp, readyStream, type, 'caller');
-    this.ensureVideoTransceiversSendRecv(pc, readyStream, type === 'video');
-
     try {
-      const offerDesc = await pc.createOffer({
-        offerToReceiveAudio: true,
-        offerToReceiveVideo: type === 'video',
-      });
-      if (this.firestorePc !== pc || this.isEndingCall) return;
-
-      // Pure JSON plain object { type, sdp }
-      const offer = {
-        type: offerDesc.type,
-        sdp: offerDesc.sdp || '',
-      };
-      this.lastSentLocalOfferSdp = offer.sdp;
-
       const callPayload: Record<string, any> = {
         callId,
-        roomId: this.activeRoomId,
+        roomId: livekitRoomName,
+        mode: 'livekit',
+        livekitRoomName,
         participants: this.roomParticipants,
         callerNrp: this.myNrp,
         calleeNrp: cleanNrp,
@@ -5547,7 +5497,7 @@ export class P2PManager {
         callerRank: (this.myProfile?.rank || 'Prajurit AU').slice(0, 60),
         callType: type,
         status: 'ringing',
-        offer,
+        offer: { type: 'offer', sdp: 'livekit-call' },
         callerIce: [],
         calleeIce: [],
         createdAt: serverTimestamp(),
@@ -5557,21 +5507,18 @@ export class P2PManager {
         callPayload.callerAvatar = this.myProfile.avatar;
       }
 
-      // Create waau_calls doc and attach listeners BEFORE setLocalDescription()
       await setDoc(doc(db, 'waau_calls', callId), callPayload);
       this.callDocCreated = true;
 
       this.subscribeToFirestoreCallDoc(callId, cleanNrp, 'caller');
-      this.subscribeToFirestoreCandidates(callId, 'caller');
+      if (this.isEndingCall) return;
 
-      if (this.firestorePc !== pc || this.isEndingCall) return;
-      await pc.setLocalDescription(offerDesc);
-      await this.flushBufferedLocalIceCandidates(callId, 'caller');
+      await this.joinLiveKitRoom(livekitRoomName, type, this.roomParticipants);
     } catch (error) {
       try {
         handleFirestoreError(error, OperationType.CREATE, `waau_calls/${callId}`);
       } catch (e) {
-        console.error('Failed creating Firestore call offer:', e);
+        console.error('Failed creating Firestore LiveKit call:', e);
       }
       if (!this.isEndingCall) {
         this.handleRemoteCallTerminated(cleanNrp);
@@ -5743,6 +5690,12 @@ export class P2PManager {
     if (this.livekitRoom) {
       this.activeFirestoreCallType = 'video';
       this.livekitDesiredCamEnabled = true;
+      if (this.activeFirestoreCallId && !this.endedFirestoreCallIds.has(this.activeFirestoreCallId)) {
+        void updateDoc(doc(db, 'waau_calls', this.activeFirestoreCallId), {
+          callType: 'video',
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       try {
         (window as any).AndroidBridge?.setCallState?.(true, true);
         (window as any).AndroidBridge?.prepareHardwareCallSession?.(true);
@@ -5929,6 +5882,10 @@ export class P2PManager {
 
   public get isLiveKitGroupActive(): boolean {
     return Boolean(this.livekitRoom || this.livekitRoomName || this.isJoiningLiveKit);
+  }
+
+  public get isMultiPeerGroupActive(): boolean {
+    return this.isLiveKitGroupActive && this.roomParticipants.length > 2;
   }
 
   public getLiveKitStatus(): {
@@ -6235,6 +6192,14 @@ export class P2PManager {
 
     this.remoteStreamsByNrp = nextRemoteStreams;
     this.livekitVideoTracksByNrp = nextVideoTracks;
+
+    const remoteHasUnmutedVideo = remoteList.some(
+      (p) => Boolean(p.videoTrack) && !p.isVideoMuted
+    );
+    if (remoteHasUnmutedVideo && this.activeFirestoreCallType !== 'video') {
+      this.activeFirestoreCallType = 'video';
+      this.onCallTypeChangedCallback?.('video');
+    }
 
     if (room.remoteParticipants.size > 0) {
       this.livekitHadRemoteParticipant = true;
@@ -7620,22 +7585,21 @@ export class P2PManager {
   hangup(peerNrp: string) {
     const cleanNrp = normalizeNrp(peerNrp);
     this.isEndingCall = true;
-    if (!this.isLiveKitGroupActive) {
+    if (!this.isMultiPeerGroupActive) {
       void this.sendCallSignal(cleanNrp, 'HANGUP');
-    } else {
-      // Cancel any unanswered group invites we sent without killing the LiveKit room for others
-      for (const inv of this.livekitInvitedCalls) {
-        if (!this.endedFirestoreCallIds.has(inv.callId)) {
-          this.endedFirestoreCallIds.add(inv.callId);
-          void updateDoc(doc(db, 'waau_calls', inv.callId), {
-            status: 'hangup',
-            updatedAt: serverTimestamp(),
-          })
-            .catch(() => {})
-            .finally(() => {
-              setTimeout(() => void this.deleteFirestoreCall(inv.callId), 800);
-            });
-        }
+    }
+    // Cancel any unanswered group invites we sent without killing the LiveKit room for others
+    for (const inv of this.livekitInvitedCalls) {
+      if (!this.endedFirestoreCallIds.has(inv.callId)) {
+        this.endedFirestoreCallIds.add(inv.callId);
+        void updateDoc(doc(db, 'waau_calls', inv.callId), {
+          status: 'hangup',
+          updatedAt: serverTimestamp(),
+        })
+          .catch(() => {})
+          .finally(() => {
+            setTimeout(() => void this.deleteFirestoreCall(inv.callId), 800);
+          });
       }
     }
 
@@ -7724,7 +7688,9 @@ export class P2PManager {
     this.hasAppliedGroupVideoConstraint = false;
 
     // Disconnect & clean up LiveKit Cloud room if active
-    const wasLiveKit = Boolean(this.livekitRoom || this.livekitRoomName);
+    const wasMultiPeerLiveKit = Boolean(
+      (this.livekitRoom || this.livekitRoomName) && this.roomParticipants.length > 2
+    );
     this.isJoiningLiveKit = false;
     this.livekitError = '';
     this.livekitHadRemoteParticipant = false;
@@ -7767,9 +7733,16 @@ export class P2PManager {
     }
 
     const callIdToCleanup = this.activeFirestoreCallId;
-    if (callIdToCleanup && !wasLiveKit) {
+    if (callIdToCleanup && !wasMultiPeerLiveKit) {
       this.endedFirestoreCallIds.add(callIdToCleanup);
-      setTimeout(() => void this.deleteFirestoreCall(callIdToCleanup), 1000);
+      void updateDoc(doc(db, 'waau_calls', callIdToCleanup), {
+        status: 'hangup',
+        updatedAt: serverTimestamp(),
+      })
+        .catch(() => {})
+        .finally(() => {
+          setTimeout(() => void this.deleteFirestoreCall(callIdToCleanup), 1000);
+        });
     }
     this.cleanupFirestoreCallStateOnly();
     this.emitRemoteStreamsByNrp();

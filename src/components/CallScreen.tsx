@@ -355,8 +355,16 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             status: callStatus,
           },
         ];
-  const isGroupGrid = effectiveRemotePeers.length >= 2 || livekitStatus.active;
+  const isGroupGrid = effectiveRemotePeers.length >= 2;
   const totalParticipants = Math.max(1 + effectiveRemotePeers.length, livekitStatus.active ? livekitStatus.participantCount : 1);
+  const primaryRemotePeer = effectiveRemotePeers[0];
+  const primaryRemoteVideoTrack = primaryRemotePeer?.videoTrack || null;
+  const hasPrimaryRemoteVideo = Boolean(
+    !primaryRemotePeer?.isVideoMuted &&
+      (primaryRemoteVideoTrack ||
+        (effectiveRemoteStream &&
+          (effectiveRemoteStream.getVideoTracks().length > 0 || !livekitStatus.active)))
+  );
   const hasLocalVideoTrack = Boolean(
     (localLiveKitTrack && !isVideoOff) || (localStream && localStream.getVideoTracks().length > 0)
   );
@@ -476,6 +484,37 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   }, [localLiveKitTrack, localStream, type, isGroupGrid, hasLocalVideoTrack, isVideoOff, remoteStreamVersion]);
 
   useEffect(() => {
+    if (isGroupGrid || type !== 'video') return;
+    const el = remoteVideoRef.current;
+    if (!el) return;
+
+    if (primaryRemoteVideoTrack && typeof primaryRemoteVideoTrack.attach === 'function') {
+      el.muted = false;
+      el.volume = 1.0;
+      el.playsInline = true;
+      el.autoplay = true;
+      el.setAttribute('playsinline', '');
+      el.setAttribute('autoplay', '');
+      try {
+        primaryRemoteVideoTrack.attach(el);
+      } catch {}
+      el.play().catch((err: any) => {
+        if (err?.name === 'NotAllowedError') {
+          setAudioBlocked(true);
+          el.muted = true;
+          el.play().catch(() => {});
+        }
+      });
+      return () => {
+        try {
+          primaryRemoteVideoTrack.detach(el);
+        } catch {}
+      };
+    }
+  }, [primaryRemoteVideoTrack, isGroupGrid, type, hasPrimaryRemoteVideo, remoteStreamVersion, playUnlockSeq]);
+
+  useEffect(() => {
+    if (primaryRemoteVideoTrack) return;
     const streamToBind = effectiveRemoteStream;
     if (!streamToBind) return;
     playRemoteMedia();
@@ -487,7 +526,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     return () => {
       streamToBind.removeEventListener('addtrack', handleAddTrack);
     };
-  }, [effectiveRemoteStream, type, callStatus, isGroupGrid, remoteStreamVersion]);
+  }, [primaryRemoteVideoTrack, effectiveRemoteStream, type, callStatus, isGroupGrid, remoteStreamVersion]);
 
   useEffect(() => {
     try {
@@ -551,9 +590,9 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         void handleUpgradeVideoClick();
         return;
       }
-      const nextOff = !isVideoOff;
-      setIsVideoOff(nextOff);
-      void p2pManager.setLiveKitCameraEnabled(!nextOff);
+      const nextEnable = !hasLocalVideoTrack || isVideoOff;
+      setIsVideoOff(!nextEnable);
+      void p2pManager.setLiveKitCameraEnabled(nextEnable);
       return;
     }
     if (!localStream) return;
@@ -675,20 +714,20 @@ export const CallScreen: React.FC<CallScreenProps> = ({
 
             {(isGroupGrid || livekitStatus.active || Boolean(livekitStatus.error)) && (
               <span
-                className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border truncate max-w-[140px] ${
+                className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border truncate max-w-[165px] ${
                   livekitStatus.error
                     ? 'bg-red-500/20 text-red-300 border-red-400/45'
                     : livekitStatus.connected
                     ? 'bg-[#00A884]/20 text-[#25D366] border-[#00A884]/45'
                     : 'bg-amber-500/20 text-amber-300 border-amber-400/45'
                 }`}
-                title={livekitStatus.error || (livekitStatus.connected ? 'LiveKit Connected' : 'LiveKit Connecting')}
+                title={livekitStatus.error || (livekitStatus.connected ? 'LiveKit Connected' : 'Menghubungkan LiveKit...')}
               >
                 {livekitStatus.error
-                  ? `LK ERR ${livekitStatus.error}`
+                  ? `LK ERR: ${livekitStatus.error}`
                   : livekitStatus.connected
                   ? `LK OK (${livekitStatus.participantCount})`
-                  : 'LK...'}
+                  : 'Menghubungkan LiveKit...'}
               </span>
             )}
           </div>
@@ -726,7 +765,11 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           {callStatus === 'calling' && 'Memanggil...'}
           {callStatus === 'ringing' && 'Berdering...'}
           {callStatus === 'connecting' &&
-            (livekitStatus.active ? 'Menghubungkan LiveKit...' : 'Menghubungkan audio P2P...')}
+            (livekitStatus.error
+              ? `LK ERR: ${livekitStatus.error}`
+              : livekitStatus.connected
+              ? `LK OK (${livekitStatus.participantCount})`
+              : 'Menghubungkan LiveKit...')}
           {callStatus === 'connected' && formatDuration(durationSeconds)}
         </p>
         {participantNotice && (
@@ -805,7 +848,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           </div>
         ) : type === 'video' ? (
           <div className="w-full h-full max-w-md bg-black rounded-3xl overflow-hidden relative border border-[#222D34] shadow-2xl flex items-center justify-center">
-            {effectiveRemoteStream ? (
+            {hasPrimaryRemoteVideo ? (
               <video
                 ref={remoteVideoRef}
                 data-waau-call-media="true"
@@ -829,12 +872,26 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                     {getInitial(peerName)}
                   </div>
                 )}
-                <span className="text-xs text-gray-400 animate-pulse">Menghubungkan video P2P...</span>
+                <span
+                  className={`text-xs font-medium px-3 py-1 rounded-full ${
+                    livekitStatus.error
+                      ? 'bg-red-500/20 text-red-300'
+                      : livekitStatus.connected
+                      ? 'bg-[#00A884]/20 text-[#25D366]'
+                      : 'bg-amber-500/20 text-amber-300 animate-pulse'
+                  }`}
+                >
+                  {livekitStatus.error
+                    ? `LK ERR: ${livekitStatus.error}`
+                    : livekitStatus.connected
+                    ? `LK OK (${livekitStatus.participantCount})`
+                    : 'Menghubungkan LiveKit...'}
+                </span>
               </div>
             )}
 
             {/* Picture-in-picture local camera stream */}
-            {!isVideoOff && localStream && hasLocalVideoTrack && (
+            {!isVideoOff && hasLocalVideoTrack && (
               <div className="absolute bottom-3 right-3 w-20 h-28 sm:w-28 sm:h-40 bg-gray-900 rounded-2xl border-2 border-white/25 overflow-hidden shadow-2xl">
                 <video
                   ref={localVideoRef}
@@ -866,13 +923,27 @@ export const CallScreen: React.FC<CallScreenProps> = ({
               </div>
             )}
             {callStatus === 'connecting' && (
-              <span className="mt-3 text-xs font-semibold text-amber-300 bg-amber-500/10 px-3.5 py-1 rounded-full border border-amber-400/20">
-                Menyambungkan Jalur Suara...
+              <span
+                className={`mt-3 text-xs font-semibold px-3.5 py-1 rounded-full border ${
+                  livekitStatus.error
+                    ? 'text-red-300 bg-red-500/10 border-red-400/25'
+                    : livekitStatus.connected
+                    ? 'text-[#25D366] bg-[#00A884]/10 border-[#00A884]/25'
+                    : 'text-amber-300 bg-amber-500/10 border-amber-400/20'
+                }`}
+              >
+                {livekitStatus.error
+                  ? `LK ERR: ${livekitStatus.error}`
+                  : livekitStatus.connected
+                  ? `LK OK (${livekitStatus.participantCount})`
+                  : 'Menghubungkan LiveKit...'}
               </span>
             )}
             {callStatus === 'connected' && (
               <span className="mt-3 text-xs font-semibold text-[#25D366] bg-[#00A884]/10 px-3.5 py-1 rounded-full border border-[#00A884]/25">
-                Audio P2P Aktif
+                {livekitStatus.error
+                  ? `LK ERR: ${livekitStatus.error}`
+                  : `LK OK (${livekitStatus.participantCount})`}
               </span>
             )}
           </div>
