@@ -261,6 +261,8 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   const [isUpgradingVideo, setIsUpgradingVideo] = useState(false);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [playUnlockSeq, setPlayUnlockSeq] = useState(0);
+  const [connectingSeconds, setConnectingSeconds] = useState(0);
+  const [failureReason, setFailureReason] = useState('');
 
   // Add-participant modal state
   const [showAddParticipant, setShowAddParticipant] = useState(false);
@@ -433,6 +435,26 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       (window as any).AndroidBridge?.setSpeakerphoneOn?.(isSpeakerOn);
     } catch (e) {}
   }, [isSpeakerOn, callStatus]);
+
+  useEffect(() => {
+    if (callStatus === 'connected') {
+      setConnectingSeconds(0);
+      setFailureReason('');
+      return;
+    }
+    setConnectingSeconds(0);
+    setFailureReason('');
+    const timer = setInterval(() => {
+      setConnectingSeconds((s) => {
+        const next = s + 1;
+        if (next > 10) {
+          setFailureReason(p2pManager.getCallFailureReason());
+        }
+        return next;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [callStatus, peerNrp]);
 
   useEffect(() => {
     if (callStatus !== 'connected') {
@@ -742,7 +764,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                   </div>
                 )}
                 <span className="text-xs font-medium px-3 py-1 rounded-full text-center bg-amber-500/20 text-amber-300 animate-pulse">
-                  Menghubungkan video...
+                  {connectingSeconds > 10 && failureReason ? failureReason : 'Menghubungkan video...'}
                 </span>
               </div>
             )}
@@ -785,9 +807,11 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                 {getInitial(peerName)}
               </div>
             )}
-            {callStatus === 'connecting' && (
+            {(callStatus === 'connecting' || (connectingSeconds > 10 && callStatus !== 'connected')) && (
               <span className="mt-3 text-xs font-semibold px-3.5 py-1 rounded-full border text-center text-amber-300 bg-amber-500/10 border-amber-400/20">
-                Menghubungkan audio P2P...
+                {connectingSeconds > 10 && failureReason
+                  ? failureReason
+                  : 'Menghubungkan audio P2P...'}
               </span>
             )}
             {callStatus === 'connected' && (

@@ -139,6 +139,11 @@ export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
     credential: 'jz4e3VoO6O/htql5ufg7yHTaU/g=',
   },
   {
+    urls: 'turns:free.expressturn.com:5349?transport=tcp',
+    username: '000000002112639321',
+    credential: 'jz4e3VoO6O/htql5ufg7yHTaU/g=',
+  },
+  {
     urls: 'turn:relay1.expressturn.com:3478',
     username: '000000002112639321',
     credential: 'jz4e3VoO6O/htql5ufg7yHTaU/g=',
@@ -2019,48 +2024,9 @@ export class P2PManager {
       if (this.incomingFirestoreCall?.callId === callId && Array.isArray(data.callerIce)) {
         this.incomingFirestoreCall.callerIce = data.callerIce;
       }
-      if (this.firestorePc && Array.isArray(data.callerIce)) {
-        this.ingestRemoteIceArray(this.firestorePc, data.callerIce);
-      }
-      if (
-        this.firestorePc &&
-        offerObj.sdp !== this.lastAppliedRemoteSdp &&
-        offerObj.sdp !== this.lastSentLocalOfferSdp &&
-        this.firestorePc.signalingState !== 'closed' &&
-        !this.isSettingRemoteDesc
-      ) {
-        try {
-          this.isSettingRemoteDesc = true;
-          this.isRemoteDescReady = false;
-          if (this.firestorePc.signalingState !== 'stable') {
-            await this.firestorePc.setLocalDescription({ type: 'rollback' });
-          }
-          await this.firestorePc.setRemoteDescription(new RTCSessionDescription(offerObj));
-          this.lastAppliedRemoteSdp = offerObj.sdp;
-          this.isRemoteDescReady = true;
-          await this.flushPendingRemoteIceCandidates(this.firestorePc);
-          const reOfferIsVideo = data.callType === 'video' || this.activeFirestoreCallType === 'video';
-          const readyStream = await this.ensureLocalStream(
-            reOfferIsVideo,
-            this.roomParticipants.length > 2
-          );
-          this.ensureVideoTransceiversSendRecv(this.firestorePc, readyStream, reOfferIsVideo);
-          const answerDesc = await this.firestorePc.createAnswer();
-          await this.firestorePc.setLocalDescription(answerDesc);
-          this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
-          if (this.roomParticipants.length > 2 && reOfferIsVideo) {
-            await this.applyGroupVideoResolutionLimit();
-          }
-          await updateDoc(doc(db, 'waau_calls', callId), {
-            answer: { type: answerDesc.type, sdp: answerDesc.sdp || '' },
-            renegotiateBy: this.myNrp,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          console.error('Error handling re-offer on callee:', err);
-        } finally {
-          this.isSettingRemoteDesc = false;
-        }
+      // Once firestorePc is created, subscribeToFirestoreCallDoc handles all SDP updates & ICE
+      if (this.firestorePc) {
+        return;
       }
       return;
     }
@@ -2996,7 +2962,7 @@ export class P2PManager {
       }
     }, 500);
 
-    // 5-second automatic restartIce() if still stuck in 'checking'
+    // 6-second automatic restartIce() fallback if still in 'checking', 'failed', or 'new'
     this.firestoreIceRestartTimer = setTimeout(() => {
       this.firestoreIceRestartTimer = null;
       if (
@@ -3008,9 +2974,13 @@ export class P2PManager {
       ) {
         return;
       }
-      if (pc.iceConnectionState === 'checking' || pc.iceConnectionState === 'new') {
+      if (
+        pc.iceConnectionState === 'checking' ||
+        pc.iceConnectionState === 'failed' ||
+        pc.iceConnectionState === 'new'
+      ) {
         this.hasRun5sIceRestart = true;
-        console.warn('WebRTC stuck at checking at 5s -> calling pc.restartIce()');
+        console.warn('WebRTC stuck at 6s -> calling pc.restartIce()', pc.iceConnectionState);
         try {
           if (typeof (pc as any).restartIce === 'function') {
             (pc as any).restartIce();
@@ -3020,7 +2990,7 @@ export class P2PManager {
           void this.triggerFirestoreIceRestart(pc);
         }
       }
-    }, 5000);
+    }, 6000);
 
     // 15-second diagnostic alert if still stuck connecting after answering
     this.firestoreConnectWatchdogTimer = setTimeout(async () => {
@@ -3205,7 +3175,7 @@ export class P2PManager {
     this.startRoomPeersListener(this.activeRoomId);
 
     const readyStream = await this.ensureLocalStream(isVideoCall, isGroupCall);
-    if (this.isEndingCall) return;
+    if (this.isEndingCall || this.activeFirestoreCallId !== callId) return;
 
     const pc = this.createFirestorePeerConnection(
       callId,
@@ -3216,9 +3186,6 @@ export class P2PManager {
     );
     this.incomingFirestoreCall = null;
 
-    this.subscribeToFirestoreCallDoc(callId, incoming.callerNrp, 'callee');
-    this.subscribeToFirestoreCandidates(callId, 'callee');
-
     if (Array.isArray(incoming.callerIce)) {
       this.ingestRemoteIceArray(pc, incoming.callerIce);
     }
@@ -3226,10 +3193,12 @@ export class P2PManager {
     try {
       this.isSettingRemoteDesc = true;
       this.isRemoteDescReady = false;
+      this.subscribeToFirestoreCandidates(callId, 'callee');
       await pc.setRemoteDescription(new RTCSessionDescription(incoming.offer));
       this.lastAppliedRemoteSdp = incoming.offer.sdp;
       this.isRemoteDescReady = true;
       await this.flushPendingRemoteIceCandidates(pc);
+      this.subscribeToFirestoreCallDoc(callId, incoming.callerNrp, 'callee');
 
       this.ensureVideoTransceiversSendRecv(pc, readyStream, isVideoCall);
       const answerDesc = await pc.createAnswer();
@@ -3261,6 +3230,30 @@ export class P2PManager {
     } finally {
       this.isSettingRemoteDesc = false;
     }
+  }
+
+  public getCallFailureReason(): string {
+    if (this.isMediaActuallyConnected || this.isEndingCall) return '';
+    const pc = this.firestorePc;
+    if (!pc) {
+      return this.firestoreCallRole === 'caller' ? 'Menunggu Answer' : 'ICE: connecting';
+    }
+    const hasRemoteDesc = Boolean(pc.currentRemoteDescription || pc.remoteDescription);
+    if (this.firestoreCallRole === 'caller' && !hasRemoteDesc) {
+      return 'Menunggu Answer';
+    }
+    const ice = pc.iceConnectionState;
+    const conn = pc.connectionState;
+    if (ice === 'failed' || conn === 'failed') {
+      return 'ICE: failed';
+    }
+    if (ice === 'disconnected' || conn === 'disconnected') {
+      return 'ICE: disconnected';
+    }
+    if ((ice === 'checking' || ice === 'new') && !this.hasLocalRelayCandidate && !this.hasRemoteRelayCandidate) {
+      return 'TURN timeout';
+    }
+    return `ICE: ${ice}`;
   }
 
   private async deleteFirestoreCall(callId: string): Promise<void> {
@@ -5318,7 +5311,7 @@ export class P2PManager {
     try {
       await ensureSilentAnonymousAuth();
       const readyStream = await this.ensureLocalStream(type === 'video', false);
-      if (this.isEndingCall) return;
+      if (this.isEndingCall || this.activeFirestoreCallId !== callId) return;
 
       const pc = this.createFirestorePeerConnection(callId, cleanNrp, readyStream, type, 'caller');
       this.ensureVideoTransceiversSendRecv(pc, readyStream, type === 'video');
