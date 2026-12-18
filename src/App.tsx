@@ -948,23 +948,19 @@ export default function App() {
         setRemoteStreamVersion((v) => v + 1);
         setCallParticipants(peers);
         setRemoteStreamsByNrp((prev) => {
-          const next: Record<string, MediaStream> = p2pManager.isLiveKitGroupActive
-            ? { ...p2pManager.remoteStreamsByNrp }
-            : {
-                ...prev,
-                ...p2pManager.remoteStreamsByNrp,
-              };
-          if (!p2pManager.isLiveKitGroupActive) {
-            const firstPeerNrp = normalizeNrp(
-              peers[0]?.peerNrp || activeCallRef.current?.peerNrp || ''
-            );
-            const firstFallbackStream =
-              peers[0]?.remoteStream ||
-              activeCallRef.current?.remoteStream ||
-              p2pManager.remoteStream;
-            if (firstPeerNrp && firstFallbackStream && !next[firstPeerNrp]) {
-              next[firstPeerNrp] = firstFallbackStream;
-            }
+          const next: Record<string, MediaStream> = {
+            ...prev,
+            ...p2pManager.remoteStreamsByNrp,
+          };
+          const firstPeerNrp = normalizeNrp(
+            peers[0]?.peerNrp || activeCallRef.current?.peerNrp || ''
+          );
+          const firstFallbackStream =
+            peers[0]?.remoteStream ||
+            activeCallRef.current?.remoteStream ||
+            p2pManager.remoteStream;
+          if (firstPeerNrp && firstFallbackStream && !next[firstPeerNrp]) {
+            next[firstPeerNrp] = firstFallbackStream;
           }
           peers.forEach((p) => {
             const cleanNrp = normalizeNrp(p.peerNrp);
@@ -1388,8 +1384,21 @@ export default function App() {
   const handleStartCall = async (peerNrp: string, name: string, type: 'voice' | 'video') => {
     p2pManager.unlockAudioPlaybackNow();
     try {
-      // LiveKit manages camera/mic acquisition cleanly for all calls (2-4 participants)
-      const stream = new MediaStream();
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('Perangkat atau browser tidak mendukung akses mikrofon/kamera.');
+      }
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: type === 'video' ? { facingMode: 'user' } : false,
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: type === 'video',
+        });
+      }
 
       callConnectedAtRef.current = null;
       setCallParticipants([]);
@@ -1412,7 +1421,7 @@ export default function App() {
         remoteStream: null,
       });
     } catch (e: any) {
-      console.error('Failed to start LiveKit call:', e);
+      console.error('Failed to access media devices for call:', e);
     }
   };
 
@@ -1448,8 +1457,21 @@ export default function App() {
     } catch (e) {}
 
     try {
-      // LiveKit manages camera/mic acquisition cleanly for all calls (2-4 participants)
-      const stream = new MediaStream();
+      const videoConstraint: boolean | MediaTrackConstraints = isVideoCall
+        ? { facingMode: 'user' }
+        : false;
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: videoConstraint,
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: isVideoCall,
+        });
+      }
 
       callConnectedAtRef.current = null;
       setCallParticipants([]);
