@@ -6,9 +6,12 @@ import {
   type VideoCaptureOptions,
 } from 'livekit-client';
 
-export const LIVEKIT_URL =
+export const LIVEKIT_URL = (
   (import.meta.env.VITE_LIVEKIT_URL || '').trim() ||
-  'wss://zoom-diskomlek-1fm77w0s.livekit.cloud';
+  'wss://zoom-diskomlek-1fm77w0s.livekit.cloud'
+)
+  .replace(/\s+/g, '')
+  .replace(/\/+$/, '');
 
 const LIVEKIT_API_KEY =
   (import.meta.env.VITE_LIVEKIT_API_KEY || '').trim() || 'APIdDyVZGKigPHD';
@@ -19,29 +22,100 @@ const LIVEKIT_API_SECRET =
 
 export const GROUP_CALL_MAX_PARTICIPANTS = 4;
 
+function toBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function createJwtWithWebCrypto(
+  payload: Record<string, any>,
+  secret: string
+): Promise<string> {
+  const encoder = new TextEncoder();
+  const headerB64 = toBase64Url(encoder.encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
+  const payloadB64 = toBase64Url(encoder.encode(JSON.stringify(payload)));
+  const signingInput = `${headerB64}.${payloadB64}`;
+
+  if (!globalThis.crypto?.subtle) {
+    throw new Error('Web Crypto subtle API tidak tersedia untuk membuat token LiveKit.');
+  }
+
+  const cryptoKey = await globalThis.crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: { name: 'SHA-256' } },
+    false,
+    ['sign']
+  );
+  const signature = await globalThis.crypto.subtle.sign(
+    'HMAC',
+    cryptoKey,
+    encoder.encode(signingInput)
+  );
+  return `${signingInput}.${toBase64Url(new Uint8Array(signature))}`;
+}
+
 export async function createLiveKitRoomToken(
   roomName: string,
   myNrp: string,
   myName: string
 ): Promise<string> {
-  const secretKey = new TextEncoder().encode(LIVEKIT_API_SECRET);
   const nowSec = Math.floor(Date.now() / 1000);
-  return await new SignJWT({
-    name: myName || String(myNrp),
-    video: {
-      roomJoin: true,
-      room: roomName,
-      canPublish: true,
-      canSubscribe: true,
-    },
-  })
-    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-    .setIssuer(LIVEKIT_API_KEY)
-    .setSubject(String(myNrp))
-    .setIssuedAt(nowSec)
-    .setNotBefore(nowSec - 10)
-    .setExpirationTime(nowSec + 2 * 60 * 60)
-    .sign(secretKey);
+  const nbf = nowSec - 60;
+  const exp = nowSec + 7200;
+  const identity = String(myNrp);
+  const participantName = myName || identity;
+  const videoGrant = {
+    roomJoin: true,
+    room: roomName,
+    canPublish: true,
+    canSubscribe: true,
+    canPublishData: true,
+  };
+
+  try {
+    const secretKey = new TextEncoder().encode(LIVEKIT_API_SECRET);
+    const jwtPromise = new SignJWT({
+      name: participantName,
+      video: videoGrant,
+    })
+      .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+      .setIssuer(LIVEKIT_API_KEY)
+      .setSubject(identity)
+      .setIssuedAt(nowSec)
+      .setNotBefore(nbf)
+      .setExpirationTime(exp)
+      .sign(secretKey);
+
+    const token = await Promise.race([
+      jwtPromise,
+      new Promise<string>((_, reject) =>
+        setTimeout(() => reject(new Error('jose SignJWT timeout')), 3000)
+      ),
+    ]);
+
+    if (typeof token === 'string' && token.split('.').length === 3) {
+      return token;
+    }
+    throw new Error('Format token jose tidak valid');
+  } catch (joseErr) {
+    console.warn('jose SignJWT fallback to Web Crypto HMAC SHA-256:', joseErr);
+    return await createJwtWithWebCrypto(
+      {
+        iss: LIVEKIT_API_KEY,
+        sub: identity,
+        name: participantName,
+        nbf,
+        exp,
+        iat: nowSec,
+        video: videoGrant,
+      },
+      LIVEKIT_API_SECRET
+    );
+  }
 }
 
 export function getGroupVideoCaptureOptions(

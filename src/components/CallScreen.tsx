@@ -369,9 +369,9 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     (localLiveKitTrack && !isVideoOff) || (localStream && localStream.getVideoTracks().length > 0)
   );
 
-  // Auto-enable speaker when upgrading from voice to video
+  // Auto-enable speaker and keep camera active (not slashed) on video call start/upgrade
   useEffect(() => {
-    if (prevTypeRef.current === 'voice' && type === 'video') {
+    if (type === 'video') {
       setIsSpeakerOn(true);
       setIsVideoOff(false);
     }
@@ -590,9 +590,9 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         void handleUpgradeVideoClick();
         return;
       }
-      const nextEnable = !hasLocalVideoTrack || isVideoOff;
-      setIsVideoOff(!nextEnable);
-      void p2pManager.setLiveKitCameraEnabled(nextEnable);
+      const nextOff = !isVideoOff;
+      setIsVideoOff(nextOff);
+      void p2pManager.setLiveKitCameraEnabled(!nextOff);
       return;
     }
     if (!localStream) return;
@@ -714,20 +714,25 @@ export const CallScreen: React.FC<CallScreenProps> = ({
 
             {(isGroupGrid || livekitStatus.active || Boolean(livekitStatus.error)) && (
               <span
-                className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border truncate max-w-[165px] ${
+                className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border whitespace-nowrap flex-shrink-0 ${
                   livekitStatus.error
                     ? 'bg-red-500/20 text-red-300 border-red-400/45'
                     : livekitStatus.connected
                     ? 'bg-[#00A884]/20 text-[#25D366] border-[#00A884]/45'
                     : 'bg-amber-500/20 text-amber-300 border-amber-400/45'
                 }`}
-                title={livekitStatus.error || (livekitStatus.connected ? 'LiveKit Connected' : 'Menghubungkan LiveKit...')}
+                title={
+                  livekitStatus.error ||
+                  (livekitStatus.connected
+                    ? `LK OK (${livekitStatus.participantCount})`
+                    : livekitStatus.stage || 'LK: Sambung Server...')
+                }
               >
                 {livekitStatus.error
-                  ? `LK ERR: ${livekitStatus.error}`
+                  ? 'LK ERR'
                   : livekitStatus.connected
                   ? `LK OK (${livekitStatus.participantCount})`
-                  : 'Menghubungkan LiveKit...'}
+                  : 'LK...'}
               </span>
             )}
           </div>
@@ -761,16 +766,26 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         <p className="text-xs text-gray-400 mt-0.5 tabular-nums truncate max-w-full px-2">
           {headerSubtitle}
         </p>
+        {livekitStatus.error && (
+          <p className="mt-1 text-xs font-medium text-red-300 bg-red-500/15 border border-red-400/35 px-3 py-1 rounded-xl text-center max-w-full break-words">
+            {livekitStatus.error}
+          </p>
+        )}
         <p className="text-sm font-medium text-gray-200 mt-1 tabular-nums">
-          {callStatus === 'calling' && 'Memanggil...'}
-          {callStatus === 'ringing' && 'Berdering...'}
-          {callStatus === 'connecting' &&
-            (livekitStatus.error
-              ? `LK ERR: ${livekitStatus.error}`
-              : livekitStatus.connected
-              ? `LK OK (${livekitStatus.participantCount})`
-              : 'Menghubungkan LiveKit...')}
-          {callStatus === 'connected' && formatDuration(durationSeconds)}
+          {livekitStatus.error
+            ? 'LK ERR'
+            : livekitStatus.connected
+            ? callStatus === 'connected'
+              ? formatDuration(durationSeconds)
+              : callStatus === 'calling'
+              ? `Memanggil... (LK OK ${livekitStatus.participantCount})`
+              : `LK OK (${livekitStatus.participantCount})`
+            : livekitStatus.stage ||
+              (callStatus === 'calling'
+                ? 'LK: Buat Token...'
+                : callStatus === 'ringing'
+                ? 'Berdering...'
+                : 'LK: Sambung Server...')}
         </p>
         {participantNotice && (
           <span className="mt-1.5 text-[11px] font-medium text-[#25D366] bg-[#00A884]/15 border border-[#00A884]/30 px-3 py-0.5 rounded-full">
@@ -873,7 +888,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                   </div>
                 )}
                 <span
-                  className={`text-xs font-medium px-3 py-1 rounded-full ${
+                  className={`text-xs font-medium px-3 py-1 rounded-full text-center max-w-[90%] break-words ${
                     livekitStatus.error
                       ? 'bg-red-500/20 text-red-300'
                       : livekitStatus.connected
@@ -885,7 +900,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                     ? `LK ERR: ${livekitStatus.error}`
                     : livekitStatus.connected
                     ? `LK OK (${livekitStatus.participantCount})`
-                    : 'Menghubungkan LiveKit...'}
+                    : livekitStatus.stage || 'LK: Sambung Server...'}
                 </span>
               </div>
             )}
@@ -924,7 +939,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             )}
             {callStatus === 'connecting' && (
               <span
-                className={`mt-3 text-xs font-semibold px-3.5 py-1 rounded-full border ${
+                className={`mt-3 text-xs font-semibold px-3.5 py-1 rounded-full border text-center max-w-[90%] break-words ${
                   livekitStatus.error
                     ? 'text-red-300 bg-red-500/10 border-red-400/25'
                     : livekitStatus.connected
@@ -936,11 +951,17 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                   ? `LK ERR: ${livekitStatus.error}`
                   : livekitStatus.connected
                   ? `LK OK (${livekitStatus.participantCount})`
-                  : 'Menghubungkan LiveKit...'}
+                  : livekitStatus.stage || 'LK: Sambung Server...'}
               </span>
             )}
             {callStatus === 'connected' && (
-              <span className="mt-3 text-xs font-semibold text-[#25D366] bg-[#00A884]/10 px-3.5 py-1 rounded-full border border-[#00A884]/25">
+              <span
+                className={`mt-3 text-xs font-semibold px-3.5 py-1 rounded-full border ${
+                  livekitStatus.error
+                    ? 'text-red-300 bg-red-500/10 border-red-400/25'
+                    : 'text-[#25D366] bg-[#00A884]/10 border-[#00A884]/25'
+                }`}
+              >
                 {livekitStatus.error
                   ? `LK ERR: ${livekitStatus.error}`
                   : `LK OK (${livekitStatus.participantCount})`}
@@ -1014,16 +1035,16 @@ export const CallScreen: React.FC<CallScreenProps> = ({
               onClick={toggleVideo}
               disabled={isUpgradingVideo}
               className="flex flex-col items-center gap-1 min-w-0 group disabled:opacity-60"
-              title={!hasLocalVideoTrack || isVideoOff ? 'Nyalakan Kamera' : 'Matikan Kamera'}
+              title={isVideoOff ? 'Nyalakan Kamera' : 'Matikan Kamera'}
             >
               <span
                 className={`w-12 h-12 sm:w-14 sm:h-14 rounded-full flex items-center justify-center transition-all shadow-md active:scale-95 ${
-                  !hasLocalVideoTrack || isVideoOff
+                  isVideoOff
                     ? 'bg-white text-[#111B21]'
                     : 'bg-[#202C33] text-white hover:bg-[#2A3942]'
                 }`}
               >
-                {!hasLocalVideoTrack || isVideoOff ? (
+                {isVideoOff ? (
                   <VideoOff className="w-5 h-5 sm:w-6 sm:h-6" />
                 ) : (
                   <Video className="w-5 h-5 sm:w-6 sm:h-6" />

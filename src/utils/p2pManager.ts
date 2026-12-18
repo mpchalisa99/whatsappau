@@ -338,6 +338,7 @@ export class P2PManager {
   private livekitRoomName: string = '';
   private isJoiningLiveKit: boolean = false;
   private livekitError: string = '';
+  private livekitStage: string = '';
   private livekitHadRemoteParticipant: boolean = false;
   private livekitRemoteAudioEls: Map<string, HTMLMediaElement> = new Map();
   private livekitVideoTracksByNrp: Record<string, any> = {};
@@ -416,6 +417,7 @@ export class P2PManager {
     active: boolean;
     connected: boolean;
     connecting: boolean;
+    stage: string;
     error: string;
     participantCount: number;
     roomName: string;
@@ -5892,6 +5894,7 @@ export class P2PManager {
     active: boolean;
     connected: boolean;
     connecting: boolean;
+    stage: string;
     error: string;
     participantCount: number;
     roomName: string;
@@ -5906,6 +5909,7 @@ export class P2PManager {
       active,
       connected,
       connecting,
+      stage: this.livekitStage,
       error: this.livekitError,
       participantCount,
       roomName: this.livekitRoomName || this.activeRoomId,
@@ -6294,6 +6298,7 @@ export class P2PManager {
 
     this.isJoiningLiveKit = true;
     this.livekitError = '';
+    this.livekitStage = 'LK: Buat Token...';
     this.livekitHadRemoteParticipant = false;
     this.livekitRoomName = roomName;
     this.livekitDesiredMicEnabled = true;
@@ -6304,20 +6309,26 @@ export class P2PManager {
 
     const room = createLiveKitGroupRoom();
     this.livekitRoom = room;
+    let hasEverConnected = false;
     this.emitLiveKitStatus();
     this.syncAllLiveKitParticipants();
 
     room.on(RoomEvent.ConnectionStateChanged, () => {
       if (this.livekitRoom !== room) return;
       if (room.state === ConnectionState.Connected) {
+        hasEverConnected = true;
         this.livekitError = '';
+        this.livekitStage = '';
       }
       this.emitLiveKitStatus();
       this.syncAllLiveKitParticipants();
     });
     room.on(RoomEvent.Connected, () => {
       if (this.livekitRoom !== room) return;
+      hasEverConnected = true;
       this.livekitError = '';
+      this.livekitStage = '';
+      this.emitLiveKitStatus();
       this.syncAllLiveKitParticipants();
     });
     room.on(RoomEvent.ParticipantConnected, (participant) => {
@@ -6386,8 +6397,16 @@ export class P2PManager {
     room.on(RoomEvent.LocalTrackUnpublished, () => {
       if (this.livekitRoom === room) this.syncAllLiveKitParticipants();
     });
-    room.on(RoomEvent.Disconnected, () => {
+    room.on(RoomEvent.Disconnected, (reason) => {
       if (this.livekitRoom !== room) return;
+      if (!hasEverConnected) {
+        if (!this.livekitError && reason !== undefined) {
+          this.livekitError = `Koneksi LiveKit terputus (reason: ${String(reason)})`;
+        }
+        this.livekitStage = '';
+        this.emitLiveKitStatus();
+        return;
+      }
       this.emitLiveKitStatus();
       if (!this.isEndingCall) {
         this.handleLiveKitRoomDisconnected();
@@ -6395,6 +6414,9 @@ export class P2PManager {
     });
 
     try {
+      // Tahap 1: Buat Token JWT
+      this.livekitStage = 'LK: Buat Token...';
+      this.emitLiveKitStatus();
       const displayName = this.myProfile?.name || `Prajurit (${this.myNrp})`;
       const token = await createLiveKitRoomToken(roomName, this.myNrp, displayName);
       if (this.isEndingCall || this.livekitRoom !== room) {
@@ -6402,36 +6424,81 @@ export class P2PManager {
         return;
       }
 
-      await room.connect(LIVEKIT_URL, token, { autoSubscribe: true });
+      // Tahap 2: Sambungkan ke Server LiveKit terlebih dahulu (timeout 10 detik)
+      this.livekitStage = 'LK: Sambung Server...';
+      this.emitLiveKitStatus();
+      let connectTimeoutId: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          room.connect(LIVEKIT_URL, token, { autoSubscribe: true }),
+          new Promise<never>((_resolve, reject) => {
+            connectTimeoutId = setTimeout(() => {
+              reject(new Error(`Timeout 10s menyambung server LiveKit (${LIVEKIT_URL})`));
+            }, 10000);
+          }),
+        ]);
+      } finally {
+        if (connectTimeoutId) {
+          clearTimeout(connectTimeoutId);
+          connectTimeoutId = null;
+        }
+      }
+
       if (this.isEndingCall || this.livekitRoom !== room) {
         await room.disconnect().catch(() => {});
         this.isJoiningLiveKit = false;
         return;
       }
 
-      // Immediately sync all participants & tracks already inside the LiveKit room
+      // Tahap 3: Terhubung! Langsung tampilkan hijau LK OK dan pasang semua track remote yang sudah ada
+      hasEverConnected = true;
+      this.livekitError = '';
+      this.livekitStage = '';
+      this.emitLiveKitStatus();
       this.syncAllLiveKitParticipants();
 
-      await room.localParticipant.setMicrophoneEnabled(this.livekitDesiredMicEnabled).catch((err) => {
-        console.warn('LiveKit enable mic warning:', err);
-      });
+      // Nyalakan mikrofon dan kamera di try/catch terpisah agar tidak menghambat status LK OK
+      try {
+        await room.localParticipant.setMicrophoneEnabled(this.livekitDesiredMicEnabled);
+      } catch (micErr) {
+        console.warn('LiveKit enable mic warning:', micErr);
+      }
 
       if (this.livekitDesiredCamEnabled) {
-        await room.localParticipant
-          .setCameraEnabled(true, getGroupVideoCaptureOptions(this.livekitFacingMode))
-          .catch(async () => {
-            await room.localParticipant.setCameraEnabled(true).catch((err) => {
-              console.warn('LiveKit enable cam warning:', err);
-            });
-          });
+        try {
+          await room.localParticipant.setCameraEnabled(
+            true,
+            getGroupVideoCaptureOptions(this.livekitFacingMode)
+          );
+        } catch (camErr) {
+          console.warn('LiveKit enable cam warning:', camErr);
+          try {
+            await room.localParticipant.setCameraEnabled(true);
+          } catch (camFallbackErr) {
+            console.warn('LiveKit enable cam fallback warning:', camFallbackErr);
+          }
+        }
       }
 
       this.syncAllLiveKitParticipants();
       this.emitLiveKitStatus();
     } catch (err: any) {
-      console.error('Failed connecting to LiveKit group room:', err);
-      const rawMsg = err instanceof Error ? err.message : String(err || 'Connect failed');
-      this.livekitError = rawMsg.slice(0, 42);
+      console.error('Failed connecting to LiveKit room:', err);
+      const rawMsg =
+        err instanceof Error && err.message
+          ? err.message
+          : typeof err === 'string'
+          ? err
+          : 'Gagal menyambung ke server LiveKit';
+      this.livekitStage = '';
+      this.livekitError = rawMsg;
+      if (this.livekitRoom === room) {
+        try {
+          room.removeAllListeners();
+          void room.disconnect();
+        } catch {}
+        this.livekitRoom = null;
+      }
       this.emitLiveKitStatus();
     } finally {
       this.isJoiningLiveKit = false;
@@ -7693,6 +7760,7 @@ export class P2PManager {
     );
     this.isJoiningLiveKit = false;
     this.livekitError = '';
+    this.livekitStage = '';
     this.livekitHadRemoteParticipant = false;
     this.livekitRoomName = '';
     this.livekitVideoTracksByNrp = {};
