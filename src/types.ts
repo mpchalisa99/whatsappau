@@ -58,6 +58,10 @@ export interface CallParticipant {
   rank: string;
   avatar: string;
   remoteStream: MediaStream | null;
+  videoTrack?: any;
+  audioTrack?: any;
+  isVideoMuted?: boolean;
+  isAudioMuted?: boolean;
   status: 'calling' | 'ringing' | 'connecting' | 'connected';
 }
 

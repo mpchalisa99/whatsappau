@@ -36,6 +36,22 @@ import {
 } from './crypto';
 import { saveFileToLocalDb, getFileObjectUrlFromLocalDb } from './fileStorage';
 import { soundManager } from './audio';
+import {
+  ConnectionState,
+  Room,
+  RoomEvent,
+  Track,
+  type RemoteParticipant,
+  type RemoteTrack,
+  type RemoteTrackPublication,
+} from 'livekit-client';
+import {
+  LIVEKIT_URL,
+  applyLiveKitSubscriptionQuality,
+  createLiveKitGroupRoom,
+  createLiveKitRoomToken,
+  getGroupVideoCaptureOptions,
+} from './livekitGroup';
 
 const MASTER_NRP_MAP = masterNrp as Record<string, string>;
 
@@ -315,6 +331,19 @@ export class P2PManager {
   private primaryPeerCallStatus: 'calling' | 'ringing' | 'connecting' | 'connected' = 'calling';
   private hasAppliedGroupVideoConstraint: boolean = false;
 
+  // LiveKit Cloud SFU Group Call State (3-8 participants)
+  private livekitRoom: Room | null = null;
+  private livekitRoomName: string = '';
+  private isJoiningLiveKit: boolean = false;
+  private livekitHadRemoteParticipant: boolean = false;
+  private livekitRemoteAudioEls: Map<string, HTMLMediaElement> = new Map();
+  private livekitVideoTracksByNrp: Record<string, any> = {};
+  private livekitLocalVideoTrack: any = null;
+  private livekitInvitedCalls: Array<{ callId: string; targetNrp: string }> = [];
+  private livekitDesiredMicEnabled: boolean = true;
+  private livekitDesiredCamEnabled: boolean = false;
+  private livekitFacingMode: 'user' | 'environment' = 'user';
+
   // Background KeepAlive (AudioContext micro-oscillator + Web Lock)
   private bgAudioCtx: AudioContext | null = null;
   private bgOscillator: OscillatorNode | null = null;
@@ -380,6 +409,12 @@ export class P2PManager {
   private onCallMediaConnectedCallback?: (peerNrp: string) => void;
   private onCallTypeChangedCallback?: (callType: 'voice' | 'video') => void;
   private onCallPeersChangedCallback?: (peers: CallParticipant[]) => void;
+  private onLiveKitStatusChangedCallback?: (status: {
+    active: boolean;
+    connected: boolean;
+    participantCount: number;
+    roomName: string;
+  }) => void;
 
   private retryTimer: any = null;
   private connectGuardTimer: any = null;
@@ -623,6 +658,12 @@ export class P2PManager {
       if (sess.remoteStream) {
         this.attachMeshPeerAudioElement(peerNrp, sess.remoteStream);
       }
+    });
+    this.livekitRemoteAudioEls.forEach((lkAudioEl) => {
+      lkAudioEl.muted = false;
+      lkAudioEl.volume = 1.0;
+      (lkAudioEl as any).playsInline = true;
+      lkAudioEl.play().catch(() => {});
     });
     const mediaEls = document.querySelectorAll(
       'video[data-waau-call-media="true"], video[data-peer-nrp]'
@@ -1263,6 +1304,12 @@ export class P2PManager {
       onCallMediaConnected?: (peerNrp: string) => void;
       onCallTypeChanged?: (callType: 'voice' | 'video') => void;
       onCallPeersChanged?: (peers: CallParticipant[]) => void;
+      onLiveKitStatusChanged?: (status: {
+        active: boolean;
+        connected: boolean;
+        participantCount: number;
+        roomName: string;
+      }) => void;
     }
   ) {
     this.myNrp = normalizeNrp(nrp);
@@ -1289,6 +1336,7 @@ export class P2PManager {
     this.onCallMediaConnectedCallback = callbacks.onCallMediaConnected;
     this.onCallTypeChangedCallback = callbacks.onCallTypeChanged;
     this.onCallPeersChangedCallback = callbacks.onCallPeersChanged;
+    this.onLiveKitStatusChangedCallback = callbacks.onLiveKitStatusChanged;
 
     this.ensureRemoteAudioElement();
     void ensureSilentAnonymousAuth().then(() => {
@@ -1941,6 +1989,11 @@ export class P2PManager {
     if (data.status === 'hangup') {
       this.endedFirestoreCallIds.add(callId);
       this.queuedMeshInvites.delete(callId);
+      if (this.isLiveKitGroupActive && this.incomingFirestoreCall?.callId !== callId) {
+        // Group call runs in LiveKit SFU; ignore individual legacy hangup docs once joined
+        void this.deleteFirestoreCall(callId);
+        return;
+      }
       if (this.extraMeshPeers.has(callerNrp)) {
         this.removeMeshPeer(callerNrp);
       } else if (this.activeFirestoreCallId === callId || this.incomingFirestoreCall?.callId === callId) {
@@ -2056,12 +2109,27 @@ export class P2PManager {
       return;
     }
 
-    // Mesh Group Auto-Accept: If we are in an active call/room and receive an offer from a peer in the same room,
-    // NEVER show "Berdering..." and NEVER reject as busy — auto-accept & answer silently in the background.
+    // Group call auto-accept: if already in an active LiveKit room or upgrading into one, join/sync without ringing
     const isInActiveCallSession = Boolean(
-      this.localStream || this.firestorePc || this.activeCallPeerNrp || this.callAnsweredAt > 0
+      this.isLiveKitGroupActive || this.localStream || this.firestorePc || this.activeCallPeerNrp || this.callAnsweredAt > 0
     );
     if (!this.isEndingCall && isInActiveCallSession && isSameGroupContext) {
+      if (incomingParticipants.length > 2 || offerObj.sdp === 'livekit-group-invite') {
+        const targetRoomName = incomingRoomId || this.livekitRoomName || this.activeRoomId || `room_${Date.now()}_${callerNrp}`;
+        void updateDoc(doc(db, 'waau_calls', callId), {
+          status: 'answered',
+          answer: { type: 'answer', sdp: 'livekit-group-joined' },
+          calleeIce: [],
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+        setTimeout(() => void this.deleteFirestoreCall(callId), 2000);
+        void this.connectToLiveKitRoom(
+          targetRoomName,
+          data.callType === 'video' ? 'video' : this.activeFirestoreCallType,
+          incomingParticipants.length > 0 ? incomingParticipants : this.roomParticipants
+        );
+        return;
+      }
       if (!this.activeRoomId && incomingRoomId) {
         this.activeRoomId = incomingRoomId;
         this.startRoomPeersListener(incomingRoomId);
@@ -2201,6 +2269,11 @@ export class P2PManager {
 
         if (data.status === 'hangup') {
           this.endedFirestoreCallIds.add(callId);
+          if (this.isLiveKitGroupActive) {
+            // Once upgraded to LiveKit group room, other participants leave via LiveKit ParticipantDisconnected
+            void this.deleteFirestoreCall(callId);
+            return;
+          }
           if (this.activeFirestoreCallId === callId && !this.isEndingCall) {
             this.handleRemoteCallTerminated(peerNrp);
           }
@@ -2213,8 +2286,16 @@ export class P2PManager {
           this.handleRemoteUpgradedToVideo();
         }
 
-        // Handle room participant expansion (mesh up to 4 people)
+        // Handle room participant expansion (3-8 participants -> switch cleanly to LiveKit Cloud)
         if (data.roomId && Array.isArray(data.participants)) {
+          if (data.participants.length > 2) {
+            void this.connectToLiveKitRoom(
+              data.roomId,
+              data.callType === 'video' ? 'video' : this.activeFirestoreCallType,
+              data.participants
+            );
+            return;
+          }
           this.syncMeshParticipantsFromRemote(data.roomId, data.participants);
         }
 
@@ -2511,9 +2592,10 @@ export class P2PManager {
   }
 
   public isIncomingGroupCall(): boolean {
-    return (
+    return Boolean(
       (this.incomingFirestoreCall?.participants?.length || 0) > 2 ||
-      this.roomParticipants.length > 2
+        this.incomingFirestoreCall?.offer?.sdp === 'livekit-group-invite' ||
+        this.roomParticipants.length > 2
     );
   }
 
@@ -3190,7 +3272,34 @@ export class P2PManager {
     this.startRoomPeersListener(this.activeRoomId);
 
     const isVideoCall = incoming.callType === 'video';
-    const isGroupCall = this.roomParticipants.length > 2;
+    const isGroupCall =
+      this.roomParticipants.length > 2 || incoming.offer?.sdp === 'livekit-group-invite';
+    if (isGroupCall) {
+      // Group calls (3-8 participants) run 100% on LiveKit Cloud SFU without WebRTC Mesh
+      if (stream) {
+        stream.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {}
+        });
+      }
+      this.localStream = null;
+      this.incomingFirestoreCall = null;
+      this.endedFirestoreCallIds.add(callId);
+      void updateDoc(doc(db, 'waau_calls', callId), {
+        status: 'answered',
+        answer: { type: 'answer', sdp: 'livekit-group-joined' },
+        calleeIce: [],
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+      setTimeout(() => void this.deleteFirestoreCall(callId), 2000);
+      await this.connectToLiveKitRoom(
+        this.activeRoomId,
+        incoming.callType,
+        this.roomParticipants
+      );
+      return;
+    }
     const readyStream = await this.ensureLocalStream(isVideoCall, isGroupCall);
     if (this.isEndingCall) return;
 
@@ -3631,6 +3740,9 @@ export class P2PManager {
 
   private handleRemoteCallTerminated(peerNrp: string) {
     const cleanPeer = normalizeNrp(peerNrp);
+    if (this.isLiveKitGroupActive) {
+      return;
+    }
     // In a multi-peer mesh call (>1 remote peer), only remove the leaving peer and keep the rest alive
     if (this.extraMeshPeers.has(cleanPeer)) {
       this.removeMeshPeer(cleanPeer);
@@ -4294,6 +4406,9 @@ export class P2PManager {
             void this.checkMediaConnected(this.activeCall, peerNrp);
           }
         } else if (data.action === 'HANGUP') {
+          if (this.isLiveKitGroupActive) {
+            return;
+          }
           if (typeof data.sentAt === 'number' && Date.now() - data.sentAt > 10000) {
             return;
           }
@@ -4551,8 +4666,9 @@ export class P2PManager {
     const cleanNrp = normalizeNrp(peerNrp);
     if (!cleanNrp) return;
 
-    // Sync Firestore call state if an active Firestore call matches this peer
+    // Sync Firestore call state if an active Firestore call matches this peer (skip during LiveKit group mode)
     if (
+      !this.isLiveKitGroupActive &&
       this.activeFirestoreCallId &&
       (!this.activeCallPeerNrp || this.activeCallPeerNrp === cleanNrp)
     ) {
@@ -4568,7 +4684,7 @@ export class P2PManager {
             setTimeout(() => void this.deleteFirestoreCall(callId), 800);
           });
       }
-    } else if (action === 'HANGUP' && this.myNrp) {
+    } else if (action === 'HANGUP' && !this.isLiveKitGroupActive && this.myNrp) {
       // Also clean up any pending ringing call doc from this caller
       try {
         const q = query(
@@ -5433,6 +5549,36 @@ export class P2PManager {
   }
 
   async switchCamera(targetFacingMode: 'user' | 'environment'): Promise<MediaStream | null> {
+    this.livekitFacingMode = targetFacingMode;
+    if (this.livekitRoom) {
+      try {
+        const camPub = this.livekitRoom.localParticipant.getTrackPublication(Track.Source.Camera);
+        const camTrack = camPub?.track as any;
+        if (camTrack && typeof camTrack.restartTrack === 'function') {
+          await camTrack.restartTrack(getGroupVideoCaptureOptions(targetFacingMode));
+        } else if (this.livekitDesiredCamEnabled) {
+          await this.livekitRoom.localParticipant.setCameraEnabled(false);
+          await this.livekitRoom.localParticipant.setCameraEnabled(
+            true,
+            getGroupVideoCaptureOptions(targetFacingMode)
+          );
+        }
+        this.syncAllLiveKitParticipants();
+        return this.localStream;
+      } catch (err) {
+        console.warn('LiveKit switchCamera fallback:', err);
+        try {
+          await this.livekitRoom.localParticipant.setCameraEnabled(false);
+          await this.livekitRoom.localParticipant.setCameraEnabled(
+            true,
+            getGroupVideoCaptureOptions(targetFacingMode)
+          );
+          this.syncAllLiveKitParticipants();
+          return this.localStream;
+        } catch {}
+      }
+    }
+
     if (!this.localStream) return null;
 
     const prevVideoTracks = this.localStream.getVideoTracks();
@@ -5508,6 +5654,27 @@ export class P2PManager {
   }
 
   public async upgradeCallToVideo(): Promise<MediaStream | null> {
+    if (this.livekitRoom) {
+      this.activeFirestoreCallType = 'video';
+      this.livekitDesiredCamEnabled = true;
+      try {
+        (window as any).AndroidBridge?.setCallState?.(true, true);
+        (window as any).AndroidBridge?.prepareHardwareCallSession?.(true);
+        (window as any).AndroidBridge?.setSpeakerphoneOn?.(true);
+      } catch (e) {}
+      try {
+        await this.livekitRoom.localParticipant.setCameraEnabled(
+          true,
+          getGroupVideoCaptureOptions(this.livekitFacingMode)
+        );
+      } catch {
+        await this.livekitRoom.localParticipant.setCameraEnabled(true).catch(() => {});
+      }
+      this.syncAllLiveKitParticipants();
+      this.onCallTypeChangedCallback?.('video');
+      return this.localStream;
+    }
+
     if (!this.localStream) return null;
 
     const isGroupCall = this.getActiveCallParticipantNrps().length > 2;
@@ -5648,16 +5815,593 @@ export class P2PManager {
     const set = new Set<string>();
     if (this.myNrp) set.add(this.myNrp);
     if (this.activeCallPeerNrp) set.add(normalizeNrp(this.activeCallPeerNrp));
+    this.roomParticipants.forEach((n) => set.add(normalizeNrp(n)));
     this.extraMeshPeers.forEach((_v, k) => set.add(normalizeNrp(k)));
+    if (this.livekitRoom) {
+      this.livekitRoom.remoteParticipants.forEach((p) => {
+        const clean = normalizeNrp(p.identity);
+        if (clean) set.add(clean);
+      });
+    }
     return Array.from(set).filter((n) => /^[0-9]{6}$/.test(n));
   }
 
   private hasCallPeer(nrp: string): boolean {
     const clean = normalizeNrp(nrp);
+    if (this.livekitRoom) {
+      let found = false;
+      this.livekitRoom.remoteParticipants.forEach((p) => {
+        if (normalizeNrp(p.identity) === clean) found = true;
+      });
+      if (found) return true;
+    }
     return (
       normalizeNrp(this.activeCallPeerNrp) === clean ||
       this.extraMeshPeers.has(clean)
     );
+  }
+
+  public get isLiveKitGroupActive(): boolean {
+    return Boolean(this.livekitRoom || this.livekitRoomName || this.isJoiningLiveKit);
+  }
+
+  public getLiveKitStatus(): {
+    active: boolean;
+    connected: boolean;
+    participantCount: number;
+    roomName: string;
+  } {
+    const active = this.isLiveKitGroupActive;
+    const connected = this.livekitRoom?.state === ConnectionState.Connected;
+    const participantCount = this.livekitRoom
+      ? this.livekitRoom.remoteParticipants.size + 1
+      : Math.max(1, this.roomParticipants.length);
+    return {
+      active,
+      connected,
+      participantCount,
+      roomName: this.livekitRoomName || this.activeRoomId,
+    };
+  }
+
+  public getLiveKitLocalVideoTrack(): any {
+    return this.livekitLocalVideoTrack;
+  }
+
+  public getLiveKitVideoTracksByNrp(): Record<string, any> {
+    return { ...this.livekitVideoTracksByNrp };
+  }
+
+  private emitLiveKitStatus() {
+    const status = this.getLiveKitStatus();
+    this.onLiveKitStatusChangedCallback?.(status);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('waau-livekit-state', { detail: status }));
+    }
+  }
+
+  public async setLiveKitMicrophoneEnabled(enabled: boolean): Promise<boolean> {
+    this.livekitDesiredMicEnabled = enabled;
+    if (!this.livekitRoom) return false;
+    try {
+      await this.livekitRoom.localParticipant.setMicrophoneEnabled(enabled);
+      this.syncAllLiveKitParticipants();
+      return true;
+    } catch (err) {
+      console.warn('LiveKit setMicrophoneEnabled error:', err);
+      return false;
+    }
+  }
+
+  public async setLiveKitCameraEnabled(enabled: boolean): Promise<boolean> {
+    this.livekitDesiredCamEnabled = enabled;
+    if (!this.livekitRoom) return false;
+    try {
+      if (enabled) {
+        await this.livekitRoom.localParticipant
+          .setCameraEnabled(true, getGroupVideoCaptureOptions(this.livekitFacingMode))
+          .catch(async () => {
+            await this.livekitRoom?.localParticipant.setCameraEnabled(true);
+          });
+      } else {
+        await this.livekitRoom.localParticipant.setCameraEnabled(false);
+      }
+      this.syncAllLiveKitParticipants();
+      return true;
+    } catch (err) {
+      console.warn('LiveKit setCameraEnabled error:', err);
+      return false;
+    }
+  }
+
+  private closeLegacyWebRtcForLiveKit() {
+    this.clearCallRetryTimers();
+    this.clearCallMonitor();
+    this.clearFirestoreConnectMonitors();
+    this.stopRoomPeersListener();
+    this.pendingMeshPeerInits.clear();
+    this.queuedMeshInvites.clear();
+
+    if (this.firestorePc) {
+      try {
+        this.firestorePc.getSenders().forEach((sender) => {
+          try {
+            sender.track?.stop();
+          } catch {}
+        });
+      } catch {}
+      try {
+        this.firestorePc.close();
+      } catch {}
+      this.firestorePc = null;
+    }
+
+    for (const [pNrp, sess] of Array.from(this.extraMeshPeers.entries())) {
+      this.extraMeshPeers.delete(pNrp);
+      if (sess.callUnsub) sess.callUnsub();
+      if (sess.candUnsub) sess.candUnsub();
+      if (sess.statsInterval) clearInterval(sess.statsInterval);
+      if (sess.iceRestartTimer) clearTimeout(sess.iceRestartTimer);
+      try {
+        sess.pc.getSenders().forEach((s) => {
+          try {
+            s.track?.stop();
+          } catch {}
+        });
+      } catch {}
+      try {
+        sess.pc.close();
+      } catch {}
+      this.removeMeshPeerAudioElement(pNrp);
+    }
+
+    if (this.activeCall) {
+      const callToClose = this.activeCall;
+      this.activeCall = null;
+      try {
+        const pc: RTCPeerConnection | undefined = (callToClose as any).peerConnection;
+        if (pc && typeof pc.getSenders === 'function') {
+          pc.getSenders().forEach((s) => {
+            try {
+              s.track?.stop();
+            } catch {}
+          });
+        }
+      } catch {}
+      try {
+        callToClose.removeAllListeners?.();
+        callToClose.close();
+      } catch {}
+    }
+
+    if (this.localStream) {
+      this.localStream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
+      });
+      this.localStream = null;
+    }
+
+    this.attachStreamToRemoteAudioElement(null, 'voice');
+  }
+
+  private ensureLiveKitRemoteAudioAttached(peerNrp: string, track: RemoteTrack) {
+    if (typeof document === 'undefined' || !track || track.kind !== Track.Kind.Audio) return;
+    const key = `${peerNrp}_${track.sid || track.mediaStreamTrack?.id || 'audio'}`;
+    const existingEl = this.livekitRemoteAudioEls.get(key);
+    if (existingEl && document.body.contains(existingEl)) {
+      existingEl.muted = false;
+      existingEl.volume = 1.0;
+      (existingEl as any).playsInline = true;
+      existingEl.play().catch(() => {});
+      return;
+    }
+    try {
+      const audioEl = track.attach() as HTMLAudioElement;
+      audioEl.autoplay = true;
+      (audioEl as any).playsInline = true;
+      audioEl.setAttribute('playsinline', '');
+      audioEl.setAttribute('autoplay', '');
+      audioEl.setAttribute('data-waau-call-media', 'true');
+      audioEl.setAttribute('data-livekit-peer-nrp', peerNrp);
+      audioEl.muted = false;
+      audioEl.volume = 1.0;
+      audioEl.style.display = 'none';
+      document.body.appendChild(audioEl);
+      audioEl.play().catch(() => {});
+      this.livekitRemoteAudioEls.set(key, audioEl);
+    } catch (err) {
+      console.warn('LiveKit remote audio attach error:', err);
+    }
+  }
+
+  private cleanupRemoteAudioForTrack(peerNrp: string, track: RemoteTrack) {
+    const key = `${peerNrp}_${track.sid || track.mediaStreamTrack?.id || 'audio'}`;
+    const el = this.livekitRemoteAudioEls.get(key);
+    if (el) {
+      try {
+        track.detach(el);
+      } catch {}
+      el.remove();
+      this.livekitRemoteAudioEls.delete(key);
+    }
+  }
+
+  private cleanupRemoteAudioForPeer(peerNrp: string) {
+    const prefix = `${peerNrp}_`;
+    for (const [key, el] of Array.from(this.livekitRemoteAudioEls.entries())) {
+      if (key.startsWith(prefix)) {
+        try {
+          el.srcObject = null;
+          el.remove();
+        } catch {}
+        this.livekitRemoteAudioEls.delete(key);
+      }
+    }
+  }
+
+  private syncAllLiveKitParticipants() {
+    const room = this.livekitRoom;
+    if (!room || this.isEndingCall) return;
+
+    applyLiveKitSubscriptionQuality(room);
+
+    // Sync local participant tracks
+    let localVideo: any = null;
+    const localMediaTracks: MediaStreamTrack[] = [];
+    room.localParticipant.trackPublications.forEach((pub) => {
+      if (pub.kind === Track.Kind.Video && pub.track && !pub.isMuted) {
+        localVideo = pub.track;
+      }
+      if (pub.track?.mediaStreamTrack && pub.track.mediaStreamTrack.readyState === 'live') {
+        localMediaTracks.push(pub.track.mediaStreamTrack);
+      }
+    });
+    this.livekitLocalVideoTrack = localVideo;
+    this.localStream = localMediaTracks.length > 0 ? new MediaStream(localMediaTracks) : null;
+    this.onLocalStreamUpdatedCallback?.(this.localStream || new MediaStream());
+
+    // Sync ALL remote participants currently in the room (not just TrackSubscribed!)
+    const nextRemoteStreams: Record<string, MediaStream> = {};
+    const nextVideoTracks: Record<string, any> = {};
+    const remoteList: CallParticipant[] = [];
+    const seenNrps = new Set<string>();
+
+    room.remoteParticipants.forEach((participant: RemoteParticipant) => {
+      const peerNrp = normalizeNrp(participant.identity);
+      if (!peerNrp || peerNrp === this.myNrp) return;
+      seenNrps.add(peerNrp);
+
+      const mediaTracks: MediaStreamTrack[] = [];
+      let videoTrack: any = null;
+      let audioTrack: any = null;
+      let isVideoMuted = true;
+      let isAudioMuted = true;
+
+      participant.trackPublications.forEach((pub) => {
+        if (pub.kind === Track.Kind.Video) {
+          if (pub.track) {
+            videoTrack = pub.track;
+            isVideoMuted = pub.isMuted;
+            if (pub.track.mediaStreamTrack) {
+              mediaTracks.push(pub.track.mediaStreamTrack);
+            }
+          }
+        } else if (pub.kind === Track.Kind.Audio) {
+          if (pub.track) {
+            audioTrack = pub.track;
+            isAudioMuted = pub.isMuted;
+            this.ensureLiveKitRemoteAudioAttached(peerNrp, pub.track as RemoteTrack);
+            if (pub.track.mediaStreamTrack) {
+              mediaTracks.push(pub.track.mediaStreamTrack);
+            }
+          }
+        }
+      });
+
+      const stream = mediaTracks.length > 0 ? new MediaStream(mediaTracks) : null;
+      if (stream) {
+        nextRemoteStreams[peerNrp] = stream;
+      }
+      if (videoTrack) {
+        nextVideoTracks[peerNrp] = videoTrack;
+      }
+
+      const meta = this.lookupPeerMeta(peerNrp);
+      remoteList.push({
+        peerNrp,
+        peerName: participant.name || meta.peerName,
+        rank: meta.rank,
+        avatar: meta.avatar,
+        remoteStream: stream,
+        videoTrack,
+        audioTrack,
+        isVideoMuted,
+        isAudioMuted,
+        status: 'connected',
+      });
+    });
+
+    // Include invited NRPs not yet joined in room as ringing/connecting tiles (up to 7 remote)
+    for (const rawNrp of this.roomParticipants) {
+      if (remoteList.length >= 7) break;
+      const clean = normalizeNrp(rawNrp);
+      if (!clean || clean === this.myNrp || seenNrps.has(clean)) continue;
+      seenNrps.add(clean);
+      const meta = this.lookupPeerMeta(clean);
+      remoteList.push({
+        peerNrp: clean,
+        peerName: meta.peerName,
+        rank: meta.rank,
+        avatar: meta.avatar,
+        remoteStream: null,
+        videoTrack: null,
+        audioTrack: null,
+        status: 'ringing',
+      });
+    }
+
+    this.remoteStreamsByNrp = nextRemoteStreams;
+    this.livekitVideoTracksByNrp = nextVideoTracks;
+
+    if (room.remoteParticipants.size > 0) {
+      this.livekitHadRemoteParticipant = true;
+      soundManager.stopAllRingtones();
+      this.isCallConnected = true;
+      this.isMediaActuallyConnected = true;
+      this.primaryPeerCallStatus = 'connected';
+      const firstConnected = remoteList.find((p) => p.status === 'connected');
+      if (firstConnected) {
+        this.activeCallPeerNrp = firstConnected.peerNrp;
+        this.remoteStream = firstConnected.remoteStream || null;
+        this.onCallMediaConnectedCallback?.(firstConnected.peerNrp);
+      }
+    } else if (remoteList[0]) {
+      this.activeCallPeerNrp = remoteList[0].peerNrp;
+    }
+
+    this.onRemoteStreamsChangedCallback?.({ ...this.remoteStreamsByNrp });
+    this.onCallPeersChangedCallback?.(remoteList);
+    this.emitLiveKitStatus();
+  }
+
+  private handleLiveKitEmptyAfterPeersLeft() {
+    if (this.isEndingCall) return;
+    const lastPeer = this.activeCallPeerNrp || 'group';
+    this.isEndingCall = true;
+    soundManager.stopAllRingtones();
+    this.cleanupCallTracks();
+    this.onCallSignalCallback?.(lastPeer, 'HANGUP');
+  }
+
+  private handleLiveKitRoomDisconnected() {
+    if (this.isEndingCall) return;
+    const lastPeer = this.activeCallPeerNrp || 'group';
+    this.isEndingCall = true;
+    soundManager.stopAllRingtones();
+    this.cleanupCallTracks();
+    this.onCallSignalCallback?.(lastPeer, 'HANGUP');
+  }
+
+  private async connectToLiveKitRoom(
+    roomName: string,
+    callType: 'voice' | 'video',
+    participantsList: string[]
+  ): Promise<void> {
+    if (!roomName || !this.myNrp || this.isEndingCall) return;
+
+    const normalizedList = Array.from(
+      new Set(
+        participantsList
+          .map((n) => normalizeNrp(String(n || '')))
+          .filter((n) => /^[0-9]{6}$/.test(n))
+      )
+    ).slice(0, 8);
+    if (!normalizedList.includes(this.myNrp) && normalizedList.length < 8) {
+      normalizedList.unshift(this.myNrp);
+    }
+    this.roomParticipants = normalizedList;
+    this.activeRoomId = roomName;
+    this.activeFirestoreCallType = callType;
+
+    // If already connected or connecting to this same LiveKit room, just sync participants & upgrade video if needed
+    if (this.livekitRoom && this.livekitRoomName === roomName) {
+      if (callType === 'video' && !this.livekitDesiredCamEnabled) {
+        await this.setLiveKitCameraEnabled(true);
+      }
+      this.syncAllLiveKitParticipants();
+      return;
+    }
+
+    if (this.isJoiningLiveKit && this.livekitRoomName === roomName) {
+      this.emitLiveKitStatus();
+      return;
+    }
+
+    // Disconnect any previous LiveKit room if roomName changed
+    if (this.livekitRoom) {
+      try {
+        this.livekitRoom.removeAllListeners();
+        await this.livekitRoom.disconnect();
+      } catch {}
+      this.livekitRoom = null;
+    }
+
+    this.isJoiningLiveKit = true;
+    this.livekitHadRemoteParticipant = false;
+    this.livekitRoomName = roomName;
+    this.livekitDesiredMicEnabled = true;
+    this.livekitDesiredCamEnabled = callType === 'video';
+
+    // CRITICAL: Tear down 1-on-1 WebRTC PeerConnection & free Android hardware camera BEFORE LiveKit connects
+    this.closeLegacyWebRtcForLiveKit();
+
+    const room = createLiveKitGroupRoom();
+    this.livekitRoom = room;
+    this.emitLiveKitStatus();
+    this.syncAllLiveKitParticipants();
+
+    room.on(RoomEvent.ConnectionStateChanged, () => {
+      if (this.livekitRoom !== room) return;
+      this.emitLiveKitStatus();
+      this.syncAllLiveKitParticipants();
+    });
+    room.on(RoomEvent.Connected, () => {
+      if (this.livekitRoom !== room) return;
+      this.syncAllLiveKitParticipants();
+    });
+    room.on(RoomEvent.ParticipantConnected, (participant) => {
+      if (this.livekitRoom !== room) return;
+      const n = normalizeNrp(participant.identity);
+      if (n && !this.roomParticipants.includes(n) && this.roomParticipants.length < 8) {
+        this.roomParticipants = [...this.roomParticipants, n];
+      }
+      this.syncAllLiveKitParticipants();
+    });
+    room.on(RoomEvent.ParticipantDisconnected, (participant) => {
+      if (this.livekitRoom !== room) return;
+      const n = normalizeNrp(participant.identity);
+      if (n) {
+        this.cleanupRemoteAudioForPeer(n);
+        delete this.remoteStreamsByNrp[n];
+        delete this.livekitVideoTracksByNrp[n];
+        this.roomParticipants = this.roomParticipants.filter((id) => id !== n);
+      }
+      this.syncAllLiveKitParticipants();
+      if (this.livekitHadRemoteParticipant && room.remoteParticipants.size === 0 && !this.isEndingCall) {
+        this.handleLiveKitEmptyAfterPeersLeft();
+      }
+    });
+    room.on(RoomEvent.TrackPublished, (pub) => {
+      if (this.livekitRoom !== room) return;
+      if (pub.kind === Track.Kind.Video && !pub.isSubscribed) {
+        try {
+          (pub as RemoteTrackPublication).setSubscribed(true);
+        } catch {}
+      }
+      this.syncAllLiveKitParticipants();
+    });
+    room.on(RoomEvent.TrackSubscribed, (track, _pub, participant) => {
+      if (this.livekitRoom !== room) return;
+      if (track.kind === Track.Kind.Audio) {
+        this.ensureLiveKitRemoteAudioAttached(
+          normalizeNrp(participant.identity),
+          track as RemoteTrack
+        );
+      }
+      this.syncAllLiveKitParticipants();
+    });
+    room.on(RoomEvent.TrackUnsubscribed, (track, _pub, participant) => {
+      if (this.livekitRoom !== room) return;
+      if (track.kind === Track.Kind.Audio) {
+        try {
+          track.detach().forEach((el) => el.remove());
+        } catch {}
+        this.cleanupRemoteAudioForTrack(
+          normalizeNrp(participant.identity),
+          track as RemoteTrack
+        );
+      }
+      this.syncAllLiveKitParticipants();
+    });
+    room.on(RoomEvent.TrackMuted, () => {
+      if (this.livekitRoom === room) this.syncAllLiveKitParticipants();
+    });
+    room.on(RoomEvent.TrackUnmuted, () => {
+      if (this.livekitRoom === room) this.syncAllLiveKitParticipants();
+    });
+    room.on(RoomEvent.LocalTrackPublished, () => {
+      if (this.livekitRoom === room) this.syncAllLiveKitParticipants();
+    });
+    room.on(RoomEvent.LocalTrackUnpublished, () => {
+      if (this.livekitRoom === room) this.syncAllLiveKitParticipants();
+    });
+    room.on(RoomEvent.Disconnected, () => {
+      if (this.livekitRoom !== room) return;
+      this.emitLiveKitStatus();
+      if (!this.isEndingCall) {
+        this.handleLiveKitRoomDisconnected();
+      }
+    });
+
+    try {
+      const displayName = this.myProfile?.name || `Prajurit (${this.myNrp})`;
+      const token = await createLiveKitRoomToken(roomName, this.myNrp, displayName);
+      if (this.isEndingCall || this.livekitRoom !== room) {
+        this.isJoiningLiveKit = false;
+        return;
+      }
+
+      await room.connect(LIVEKIT_URL, token, { autoSubscribe: true });
+      if (this.isEndingCall || this.livekitRoom !== room) {
+        await room.disconnect().catch(() => {});
+        this.isJoiningLiveKit = false;
+        return;
+      }
+
+      // Immediately sync all participants & tracks already inside the LiveKit room
+      this.syncAllLiveKitParticipants();
+
+      await room.localParticipant.setMicrophoneEnabled(this.livekitDesiredMicEnabled).catch((err) => {
+        console.warn('LiveKit enable mic warning:', err);
+      });
+
+      if (this.livekitDesiredCamEnabled) {
+        await room.localParticipant
+          .setCameraEnabled(true, getGroupVideoCaptureOptions(this.livekitFacingMode))
+          .catch(async () => {
+            await room.localParticipant.setCameraEnabled(true).catch((err) => {
+              console.warn('LiveKit enable cam warning:', err);
+            });
+          });
+      }
+
+      this.syncAllLiveKitParticipants();
+      this.emitLiveKitStatus();
+    } catch (err) {
+      console.error('Failed connecting to LiveKit group room:', err);
+      this.emitLiveKitStatus();
+    } finally {
+      this.isJoiningLiveKit = false;
+    }
+  }
+
+  private async sendLiveKitGroupInvite(
+    targetNrp: string,
+    roomName: string,
+    participants: string[]
+  ): Promise<void> {
+    const cleanTarget = normalizeNrp(targetNrp);
+    if (!cleanTarget || !roomName || !this.myNrp) return;
+    const callId = `lk_${roomName}_${cleanTarget}_${Date.now()}`.slice(0, 120);
+    this.livekitInvitedCalls.push({ callId, targetNrp: cleanTarget });
+    void this.sendFcmRingSignal(cleanTarget, this.activeFirestoreCallType);
+
+    const payload: Record<string, any> = {
+      callId,
+      roomId: roomName,
+      participants: participants.slice(0, 8),
+      callerNrp: this.myNrp,
+      calleeNrp: cleanTarget,
+      callerName: (this.myProfile?.name || `Prajurit (${this.myNrp})`).slice(0, 100),
+      callerRank: (this.myProfile?.rank || 'Prajurit AU').slice(0, 60),
+      callType: this.activeFirestoreCallType,
+      status: 'ringing',
+      offer: { type: 'offer', sdp: 'livekit-group-invite' },
+      callerIce: [],
+      calleeIce: [],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (this.myProfile?.avatar && this.myProfile.avatar.length <= 28000) {
+      payload.callerAvatar = this.myProfile.avatar;
+    }
+    try {
+      await setDoc(doc(db, 'waau_calls', callId), payload);
+    } catch (err) {
+      console.error('Failed sending LiveKit group invite:', err);
+    }
   }
 
   private emitRemoteStreamsByNrp() {
@@ -5949,9 +6693,8 @@ export class P2PManager {
     }
 
     if (cleanList.length > 2) {
-      void this.applyGroupVideoResolutionLimit();
-      this.emitRemoteStreamsByNrp();
-      this.emitAllCallPeers();
+      void this.connectToLiveKitRoom(roomId, this.activeFirestoreCallType, cleanList);
+      return;
     }
 
     if (this.isEndingCall || (!this.localStream && !this.firestorePc && !this.activeCallPeerNrp)) return;
@@ -6686,70 +7429,65 @@ export class P2PManager {
     if (!cleanTarget || !/^[0-9]{6}$/.test(cleanTarget) || cleanTarget === this.myNrp) {
       return { ok: false, error: 'NRP peserta tidak valid.' };
     }
-    if (this.hasCallPeer(cleanTarget)) {
-      return { ok: false, error: 'Peserta sudah terhubung dalam panggilan ini.' };
+    if (this.hasCallPeer(cleanTarget) || this.roomParticipants.includes(cleanTarget)) {
+      return { ok: false, error: 'Peserta sudah ada dalam panggilan ini.' };
     }
     const currentNrps = this.getActiveCallParticipantNrps();
     if (currentNrps.length >= 8) {
       return { ok: false, error: 'Maksimal 8 peserta dalam satu ruang panggilan.' };
     }
-    if (!this.localStream) {
+    if (!this.localStream && !this.livekitRoom && !this.firestorePc && !this.activeCallPeerNrp) {
       return { ok: false, error: 'Panggilan belum aktif.' };
     }
 
-    if (!this.activeRoomId) {
-      this.activeRoomId = `room_${Date.now()}_${this.myNrp}`;
-    }
-    this.startRoomPeersListener(this.activeRoomId);
-
-    // Preserve first participant's remoteStream into remoteStreamsByNrp when moving 1-on-1 -> group
-    if (this.activeCallPeerNrp && this.remoteStream) {
-      const cleanPrimary = normalizeNrp(this.activeCallPeerNrp);
-      if (cleanPrimary) {
-        this.remoteStreamsByNrp[cleanPrimary] = this.remoteStream;
-      }
-    }
-
+    const livekitRoomName =
+      this.livekitRoomName || this.activeRoomId || `room_${Date.now()}_${this.myNrp}`;
+    this.activeRoomId = livekitRoomName;
     const updatedParticipants = Array.from(new Set([...currentNrps, cleanTarget])).slice(0, 8);
     this.roomParticipants = updatedParticipants;
 
-    if (updatedParticipants.length > 2) {
-      await this.applyGroupVideoResolutionLimit();
-      this.emitRemoteStreamsByNrp();
-    }
-
-    // Broadcast updated participants list to existing connected peers
+    // Tell existing 1-on-1 peer (HP2) to leave WebRTC and join the shared LiveKit room
     if (this.activeFirestoreCallId && !this.endedFirestoreCallIds.has(this.activeFirestoreCallId)) {
       void updateDoc(doc(db, 'waau_calls', this.activeFirestoreCallId), {
-        roomId: this.activeRoomId,
+        roomId: livekitRoomName,
         participants: updatedParticipants,
         updatedAt: serverTimestamp(),
       }).catch(() => {});
     }
-    for (const sess of this.extraMeshPeers.values()) {
-      if (!this.endedFirestoreCallIds.has(sess.callId)) {
-        const updateFields: Record<string, any> = sess.pairId
-          ? {
-              participants: updatedParticipants,
-              updatedAt: serverTimestamp(),
-            }
-          : {
-              roomId: this.activeRoomId,
-              participants: updatedParticipants,
-              updatedAt: serverTimestamp(),
-            };
-        void updateDoc(sess.docRef, updateFields).catch(() => {});
-      }
-    }
 
-    await this.initiateMeshPeerCall(cleanTarget, this.activeRoomId, updatedParticipants, true);
+    // Switch HP1 cleanly to LiveKit (closes 1-on-1 WebRTC PeerConnection & skips P2P Mesh)
+    await this.connectToLiveKitRoom(
+      livekitRoomName,
+      this.activeFirestoreCallType,
+      updatedParticipants
+    );
+
+    // Ring the invited participant (HP3..HP8) with lightweight Firestore invite pointing to livekitRoomName
+    await this.sendLiveKitGroupInvite(cleanTarget, livekitRoomName, updatedParticipants);
     return { ok: true };
   }
 
   hangup(peerNrp: string) {
     const cleanNrp = normalizeNrp(peerNrp);
     this.isEndingCall = true;
-    void this.sendCallSignal(cleanNrp, 'HANGUP');
+    if (!this.isLiveKitGroupActive) {
+      void this.sendCallSignal(cleanNrp, 'HANGUP');
+    } else {
+      // Cancel any unanswered group invites we sent without killing the LiveKit room for others
+      for (const inv of this.livekitInvitedCalls) {
+        if (!this.endedFirestoreCallIds.has(inv.callId)) {
+          this.endedFirestoreCallIds.add(inv.callId);
+          void updateDoc(doc(db, 'waau_calls', inv.callId), {
+            status: 'hangup',
+            updatedAt: serverTimestamp(),
+          })
+            .catch(() => {})
+            .finally(() => {
+              setTimeout(() => void this.deleteFirestoreCall(inv.callId), 800);
+            });
+        }
+      }
+    }
 
     // Hang up & delete any extra mesh call docs too
     for (const sess of this.extraMeshPeers.values()) {
@@ -6835,6 +7573,34 @@ export class P2PManager {
     this.primaryPeerCallStatus = 'calling';
     this.hasAppliedGroupVideoConstraint = false;
 
+    // Disconnect & clean up LiveKit Cloud room if active
+    const wasLiveKit = Boolean(this.livekitRoom || this.livekitRoomName);
+    this.isJoiningLiveKit = false;
+    this.livekitHadRemoteParticipant = false;
+    this.livekitRoomName = '';
+    this.livekitVideoTracksByNrp = {};
+    this.livekitLocalVideoTrack = null;
+    this.livekitInvitedCalls = [];
+    this.livekitDesiredMicEnabled = true;
+    this.livekitDesiredCamEnabled = false;
+    this.livekitFacingMode = 'user';
+    for (const el of this.livekitRemoteAudioEls.values()) {
+      try {
+        el.srcObject = null;
+        el.remove();
+      } catch {}
+    }
+    this.livekitRemoteAudioEls.clear();
+    if (this.livekitRoom) {
+      const roomToClose = this.livekitRoom;
+      this.livekitRoom = null;
+      try {
+        roomToClose.removeAllListeners();
+        void roomToClose.disconnect();
+      } catch {}
+    }
+    this.emitLiveKitStatus();
+
     for (const [pNrp, sess] of Array.from(this.extraMeshPeers.entries())) {
       this.extraMeshPeers.delete(pNrp);
       this.endedFirestoreCallIds.add(sess.callId);
@@ -6850,7 +7616,7 @@ export class P2PManager {
     }
 
     const callIdToCleanup = this.activeFirestoreCallId;
-    if (callIdToCleanup) {
+    if (callIdToCleanup && !wasLiveKit) {
       this.endedFirestoreCallIds.add(callIdToCleanup);
       setTimeout(() => void this.deleteFirestoreCall(callIdToCleanup), 1000);
     }

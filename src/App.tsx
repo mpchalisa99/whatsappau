@@ -853,7 +853,7 @@ export default function App() {
           }
 
           const curActive = activeCallRef.current;
-          if (curActive && normalizeNrp(curActive.peerNrp) === cleanPeer) {
+          if (curActive && (normalizeNrp(curActive.peerNrp) === cleanPeer || peerNrp === 'group')) {
             const durationSec = callConnectedAtRef.current
               ? Math.max(1, Math.floor((Date.now() - callConnectedAtRef.current) / 1000))
               : 0;
@@ -948,19 +948,23 @@ export default function App() {
         setRemoteStreamVersion((v) => v + 1);
         setCallParticipants(peers);
         setRemoteStreamsByNrp((prev) => {
-          const next: Record<string, MediaStream> = {
-            ...prev,
-            ...p2pManager.remoteStreamsByNrp,
-          };
-          const firstPeerNrp = normalizeNrp(
-            peers[0]?.peerNrp || activeCallRef.current?.peerNrp || ''
-          );
-          const firstFallbackStream =
-            peers[0]?.remoteStream ||
-            activeCallRef.current?.remoteStream ||
-            p2pManager.remoteStream;
-          if (firstPeerNrp && firstFallbackStream && !next[firstPeerNrp]) {
-            next[firstPeerNrp] = firstFallbackStream;
+          const next: Record<string, MediaStream> = p2pManager.isLiveKitGroupActive
+            ? { ...p2pManager.remoteStreamsByNrp }
+            : {
+                ...prev,
+                ...p2pManager.remoteStreamsByNrp,
+              };
+          if (!p2pManager.isLiveKitGroupActive) {
+            const firstPeerNrp = normalizeNrp(
+              peers[0]?.peerNrp || activeCallRef.current?.peerNrp || ''
+            );
+            const firstFallbackStream =
+              peers[0]?.remoteStream ||
+              activeCallRef.current?.remoteStream ||
+              p2pManager.remoteStream;
+            if (firstPeerNrp && firstFallbackStream && !next[firstPeerNrp]) {
+              next[firstPeerNrp] = firstFallbackStream;
+            }
           }
           peers.forEach((p) => {
             const cleanNrp = normalizeNrp(p.peerNrp);
@@ -1449,28 +1453,26 @@ export default function App() {
     } catch (e) {}
 
     try {
-      const isGroupVideo = isVideoCall && p2pManager.isIncomingGroupCall();
-      const videoConstraint: boolean | MediaTrackConstraints = isVideoCall
-        ? isGroupVideo
-          ? {
-              facingMode: 'user',
-              width: { ideal: 480, max: 480 },
-              height: { ideal: 360, max: 360 },
-              frameRate: { ideal: 15, max: 15 },
-            }
-          : { facingMode: 'user' }
-        : false;
+      const isIncomingGroup = p2pManager.isIncomingGroupCall();
       let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: true,
-          video: videoConstraint,
-        });
-      } catch {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: true,
-          video: isVideoCall,
-        });
+      if (isIncomingGroup) {
+        // Group calls join LiveKit directly so LiveKit manages camera/mic acquisition cleanly
+        stream = new MediaStream();
+      } else {
+        const videoConstraint: boolean | MediaTrackConstraints = isVideoCall
+          ? { facingMode: 'user' }
+          : false;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+            video: videoConstraint,
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+            video: isVideoCall,
+          });
+        }
       }
 
       callConnectedAtRef.current = null;
