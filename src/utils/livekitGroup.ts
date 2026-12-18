@@ -17,7 +17,7 @@ const LIVEKIT_API_SECRET =
   (import.meta.env.VITE_LIVEKIT_API_SECRET || '').trim() ||
   'ieWRWJT9jm4nE1OSIn0erlo6HEbI9LDzqqOCWdAAH1q';
 
-export const GROUP_CALL_MAX_PARTICIPANTS = 8;
+export const GROUP_CALL_MAX_PARTICIPANTS = 4;
 
 export async function createLiveKitRoomToken(
   roomName: string,
@@ -40,7 +40,7 @@ export async function createLiveKitRoomToken(
     .setSubject(String(myNrp))
     .setIssuedAt(nowSec)
     .setNotBefore(nowSec - 10)
-    .setExpirationTime(nowSec + 6 * 60 * 60)
+    .setExpirationTime(nowSec + 2 * 60 * 60)
     .sign(secretKey);
 }
 
@@ -66,7 +66,7 @@ export function createLiveKitGroupRoom(): Room {
     publishDefaults: {
       simulcast: true,
       videoEncoding: {
-        maxBitrate: 180_000,
+        maxBitrate: 200_000,
         maxFramerate: 15,
       },
     },

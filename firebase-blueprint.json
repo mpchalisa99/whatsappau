@@ -172,7 +172,7 @@
     },
     "WaauCall": {
       "title": "WaauCall",
-      "description": "Real-time WebRTC voice/video call signaling document supporting 1-on-1, mid-call video upgrade, and up to 8-participant mesh group calls.",
+      "description": "Real-time WebRTC voice/video call signaling document supporting 1-on-1, mid-call video upgrade, and up to 4-participant LiveKit group calls.",
       "type": "object",
       "properties": {
         "callId": {
@@ -196,7 +196,7 @@
         },
         "participants": {
           "type": "array",
-          "description": "Bounded list of up to 8 6-digit NRPs participating in the call room."
+          "description": "Bounded list of up to 4 6-digit NRPs participating in the call room."
         },
         "callerNrp": {
           "type": "string",

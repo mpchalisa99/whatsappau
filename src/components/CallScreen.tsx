@@ -643,7 +643,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     });
 
   const headerTitle = isGroupGrid
-    ? `Panggilan Grup (${totalParticipants}/8)`
+    ? `Panggilan Grup (${totalParticipants}/4)`
     : peerName;
 
   const headerSubtitle = isGroupGrid
@@ -693,7 +693,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             )}
           </div>
 
-          {onAddParticipant && totalParticipants < 8 && (
+          {onAddParticipant && totalParticipants < 4 && (
             <button
               type="button"
               onClick={() => {
@@ -702,16 +702,16 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                 setShowAddParticipant(true);
               }}
               className="flex items-center gap-1.5 text-[11px] sm:text-xs font-semibold bg-[#202C33] hover:bg-[#2A3942] text-[#00A884] px-3 py-1 rounded-full border border-[#00A884]/35 transition-colors flex-shrink-0 active:scale-95"
-              title="Tambah Peserta Panggilan (Maks 8)"
+              title="Tambah Peserta Panggilan (Maks 4)"
             >
               <UserPlus className="w-3.5 h-3.5" />
-              <span>+ Peserta ({totalParticipants}/8)</span>
+              <span>+ Peserta ({totalParticipants}/4)</span>
             </button>
           )}
-          {totalParticipants >= 8 && (
+          {totalParticipants >= 4 && (
             <div className="flex items-center gap-1 text-[11px] font-semibold bg-[#202C33] text-gray-300 px-2.5 py-1 rounded-full border border-[#222D34] flex-shrink-0">
               <Users className="w-3.5 h-3.5 text-[#00A884]" />
-              <span>8/8 Penuh</span>
+              <span>4/4 Penuh</span>
             </div>
           )}
         </div>
@@ -748,21 +748,9 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       {/* Center avatar / 1-on-1 video / multi-participant grid */}
       <div className="flex-1 min-h-0 flex items-center justify-center relative my-2.5 sm:my-4 overflow-hidden">
         {isGroupGrid ? (
-          <div
-            className={`w-full h-full max-w-md ${
-              totalParticipants > 4
-                ? 'overflow-y-auto overscroll-contain pr-0.5'
-                : 'overflow-hidden'
-            }`}
-          >
-            <div
-              className={`w-full grid grid-cols-2 gap-2.5 ${
-                totalParticipants > 4
-                  ? 'auto-rows-[172px] sm:auto-rows-[208px] pb-1'
-                  : 'h-full auto-rows-fr'
-              }`}
-            >
-              {effectiveRemotePeers.slice(0, 7).map((peer) => {
+          <div className="w-full h-full max-w-md overflow-hidden">
+            <div className="w-full h-full grid grid-cols-2 gap-2.5 auto-rows-fr">
+              {effectiveRemotePeers.slice(0, 3).map((peer) => {
                 const cleanPeerNrp = normalizeNrp(peer.peerNrp);
                 const tileStream =
                   (cleanPeerNrp ? remoteStreamsByNrp?.[cleanPeerNrp] : undefined) ||
@@ -1022,7 +1010,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
               <div>
                 <h3 className="text-sm font-bold text-white">Tambah Peserta Panggilan</h3>
                 <p className="text-[11px] text-gray-400">
-                  Pilih rekan dari direktori NRP (maksimal 8 orang)
+                  Pilih rekan dari direktori NRP (maksimal 4 orang)
                 </p>
               </div>
               <button

@@ -6214,9 +6214,9 @@ export class P2PManager {
       });
     });
 
-    // Include invited NRPs not yet joined in room as ringing/connecting tiles (up to 7 remote)
+    // Include invited NRPs not yet joined in room as ringing/connecting tiles (up to 3 remote)
     for (const rawNrp of this.roomParticipants) {
-      if (remoteList.length >= 7) break;
+      if (remoteList.length >= 3) break;
       const clean = normalizeNrp(rawNrp);
       if (!clean || clean === this.myNrp || seenNrps.has(clean)) continue;
       seenNrps.add(clean);
@@ -6296,8 +6296,8 @@ export class P2PManager {
           .map((n) => normalizeNrp(String(n || '')))
           .filter((n) => /^[0-9]{6}$/.test(n))
       )
-    ).slice(0, 8);
-    if (!normalizedList.includes(this.myNrp) && normalizedList.length < 8) {
+    ).slice(0, 4);
+    if (!normalizedList.includes(this.myNrp) && normalizedList.length < 4) {
       normalizedList.unshift(this.myNrp);
     }
     this.roomParticipants = normalizedList;
@@ -6358,7 +6358,7 @@ export class P2PManager {
     room.on(RoomEvent.ParticipantConnected, (participant) => {
       if (this.livekitRoom !== room) return;
       const n = normalizeNrp(participant.identity);
-      if (n && !this.roomParticipants.includes(n) && this.roomParticipants.length < 8) {
+      if (n && !this.roomParticipants.includes(n) && this.roomParticipants.length < 4) {
         this.roomParticipants = [...this.roomParticipants, n];
       }
       this.syncAllLiveKitParticipants();
@@ -6489,7 +6489,7 @@ export class P2PManager {
           action: 'UPGRADE_TO_LIVEKIT',
           mode: 'livekit',
           livekitRoomName,
-          participants: participants.slice(0, 8),
+          participants: participants.slice(0, 4),
           callType,
           fromNrp: this.myNrp,
           sentAt: Date.now(),
@@ -6514,7 +6514,7 @@ export class P2PManager {
       roomId: roomName,
       mode: 'livekit',
       livekitRoomName: roomName,
-      participants: participants.slice(0, 8),
+      participants: participants.slice(0, 4),
       callerNrp: this.myNrp,
       calleeNrp: cleanTarget,
       callerName: (this.myProfile?.name || `Prajurit (${this.myNrp})`).slice(0, 100),
@@ -6810,7 +6810,7 @@ export class P2PManager {
           .map((n) => normalizeNrp(String(n || '')))
           .filter((n) => /^[0-9]{6}$/.test(n))
       )
-    ).slice(0, 8);
+    ).slice(0, 4);
 
     if (cleanList.length > 2) {
       this.activeRoomId = roomId;
@@ -7569,8 +7569,8 @@ export class P2PManager {
       return { ok: false, error: 'Peserta sudah ada dalam panggilan ini.' };
     }
     const currentNrps = this.getActiveCallParticipantNrps();
-    if (currentNrps.length >= 8) {
-      return { ok: false, error: 'Maksimal 8 peserta dalam satu ruang panggilan.' };
+    if (currentNrps.length >= 4) {
+      return { ok: false, error: 'Maksimal 4 peserta dalam satu ruang panggilan.' };
     }
     if (!this.localStream && !this.livekitRoom && !this.firestorePc && !this.activeCallPeerNrp) {
       return { ok: false, error: 'Panggilan belum aktif.' };
@@ -7579,7 +7579,7 @@ export class P2PManager {
     const livekitRoomName =
       this.livekitRoomName || `waau-group-${Date.now()}`;
     this.activeRoomId = livekitRoomName;
-    const updatedParticipants = Array.from(new Set([...currentNrps, cleanTarget])).slice(0, 8);
+    const updatedParticipants = Array.from(new Set([...currentNrps, cleanTarget])).slice(0, 4);
     this.roomParticipants = updatedParticipants;
 
     // Tell existing 1-on-1 peer (HP2) via Firestore waau_calls AND DataChannel to switch to LiveKit immediately

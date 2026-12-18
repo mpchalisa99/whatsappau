@@ -171,7 +171,7 @@ service cloud.firestore {
     function isValidParticipantsArray(arr) {
       return arr is list
         && arr.size() >= 2
-        && arr.size() <= 8
+        && arr.size() <= 4
         && isValidNrp(arr[0]);
     }
 
@@ -298,7 +298,7 @@ service cloud.firestore {
             && incoming().status == 'answered'
             && 'answer' in incoming()
             && incoming().diff(existing()).affectedKeys().hasOnly(['answer', 'callType', 'renegotiateBy', 'updatedAt'])) ||
-          // Action: Update mesh group room or upgrade call to LiveKit Cloud group mode (max 8)
+          // Action: Update mesh group room or upgrade call to LiveKit Cloud group mode (max 4)
           ((existing().status == 'ringing' || existing().status == 'answered')
             && incoming().status == existing().status
             && incoming().diff(existing()).affectedKeys().hasOnly(['roomId', 'mode', 'livekitRoomName', 'participants', 'updatedAt'])) ||
