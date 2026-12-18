@@ -295,7 +295,6 @@ export class P2PManager {
   private hasLocalRelayCandidate: boolean = false;
   private hasRemoteRelayCandidate: boolean = false;
   private lastIceError: string = '';
-  private callStageDetail: string = '';
 
   // Automatic Registered NRP Directory (users + device_tokens + waau_profiles)
   private directoryUsersUnsub: Unsubscribe | null = null;
@@ -2040,7 +2039,6 @@ export class P2PManager {
           this.lastAppliedRemoteSdp = offerObj.sdp;
           this.isRemoteDescReady = true;
           await this.flushPendingRemoteIceCandidates(this.firestorePc);
-          this.updateCallStageDetail('Answer');
           const reOfferIsVideo = data.callType === 'video' || this.activeFirestoreCallType === 'video';
           const readyStream = await this.ensureLocalStream(
             reOfferIsVideo,
@@ -2255,7 +2253,6 @@ export class P2PManager {
               type: (data.answer.type || 'answer') as RTCSdpType,
               sdp: data.answer.sdp,
             };
-            this.updateCallStageDetail('Answer');
             await pc.setRemoteDescription(new RTCSessionDescription(answerObj));
             this.lastAppliedRemoteSdp = answerObj.sdp;
             this.isRemoteDescReady = true;
@@ -2310,7 +2307,6 @@ export class P2PManager {
             this.lastAppliedRemoteSdp = offerObj.sdp;
             this.isRemoteDescReady = true;
             await this.flushPendingRemoteIceCandidates(pc);
-            this.updateCallStageDetail('Answer');
             const reOfferIsVideo =
               data.callType === 'video' || this.activeFirestoreCallType === 'video';
             const readyStream = await this.ensureLocalStream(
@@ -2930,23 +2926,10 @@ export class P2PManager {
     }
   }
 
-  public getCallStageDetail(): string {
-    return this.callStageDetail;
-  }
-
-  private updateCallStageDetail(stage: string) {
-    if (this.callStageDetail === stage) return;
-    this.callStageDetail = stage;
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('waau-call-stage', { detail: stage }));
-    }
-  }
-
   private markFirestoreMediaConnected(pc: RTCPeerConnection, peerNrp: string) {
     if (this.firestorePc !== pc || this.isEndingCall) return;
     this.hasPeerSignaledCall = true;
     this.primaryPeerCallStatus = 'connected';
-    this.updateCallStageDetail('');
     this.clearFirestoreConnectMonitors();
     if (this.iceDisconnectedTimer) {
       clearTimeout(this.iceDisconnectedTimer);
@@ -2988,13 +2971,6 @@ export class P2PManager {
       if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
         this.markFirestoreMediaConnected(pc, peerNrp);
         return;
-      }
-      if (ice === 'failed' || conn === 'failed') {
-        this.updateCallStageDetail('ICE: failed');
-      } else if (ice === 'disconnected' || conn === 'disconnected') {
-        this.updateCallStageDetail('ICE: disconnected');
-      } else if (ice === 'checking') {
-        this.updateCallStageDetail('ICE: checking');
       }
 
       if (typeof pc.getStats === 'function') {
@@ -3104,16 +3080,6 @@ export class P2PManager {
     if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
       this.markFirestoreMediaConnected(pc, peerNrp);
       return;
-    }
-
-    if (ice === 'failed' || conn === 'failed') {
-      this.updateCallStageDetail('ICE: failed');
-    } else if (ice === 'disconnected' || conn === 'disconnected') {
-      this.updateCallStageDetail('ICE: disconnected');
-    } else if (ice === 'checking') {
-      this.updateCallStageDetail('ICE: checking');
-    } else if (ice === 'new' && (pc.currentRemoteDescription || pc.remoteDescription)) {
-      this.updateCallStageDetail('ICE: new');
     }
 
     if (ice === 'closed' || conn === 'closed') {
@@ -3258,7 +3224,6 @@ export class P2PManager {
     }
 
     try {
-      this.updateCallStageDetail('Answer');
       this.isSettingRemoteDesc = true;
       this.isRemoteDescReady = false;
       await pc.setRemoteDescription(new RTCSessionDescription(incoming.offer));
@@ -5348,7 +5313,6 @@ export class P2PManager {
     this.primaryPeerCallStatus = 'calling';
     this.callDocCreated = false;
     this.bufferedLocalIceCandidates = [];
-    this.updateCallStageDetail('Offer');
     this.emitAllCallPeers();
 
     try {
@@ -6840,7 +6804,6 @@ export class P2PManager {
     this.lastAppliedRemoteSdp = '';
     this.lastSentLocalOfferSdp = '';
     this.lastSentLocalAnswerSdp = '';
-    this.updateCallStageDetail('');
     this.attachStreamToRemoteAudioElement(null, 'voice');
   }
 

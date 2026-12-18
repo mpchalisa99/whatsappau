@@ -261,10 +261,6 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   const [isUpgradingVideo, setIsUpgradingVideo] = useState(false);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [playUnlockSeq, setPlayUnlockSeq] = useState(0);
-  const [callStageDetail, setCallStageDetail] = useState<string>(() =>
-    p2pManager.getCallStageDetail()
-  );
-  const [connectingSeconds, setConnectingSeconds] = useState(0);
 
   // Add-participant modal state
   const [showAddParticipant, setShowAddParticipant] = useState(false);
@@ -328,17 +324,6 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     window.addEventListener('waau-audio-unlocked', handleAudioUnlocked);
     return () => {
       window.removeEventListener('waau-audio-unlocked', handleAudioUnlocked);
-    };
-  }, []);
-
-  useEffect(() => {
-    const handleStage = (ev: Event) => {
-      const detail = (ev as CustomEvent<string>).detail;
-      setCallStageDetail(typeof detail === 'string' ? detail : p2pManager.getCallStageDetail());
-    };
-    window.addEventListener('waau-call-stage', handleStage);
-    return () => {
-      window.removeEventListener('waau-call-stage', handleStage);
     };
   }, []);
 
@@ -448,18 +433,6 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       (window as any).AndroidBridge?.setSpeakerphoneOn?.(isSpeakerOn);
     } catch (e) {}
   }, [isSpeakerOn, callStatus]);
-
-  useEffect(() => {
-    if (callStatus === 'connected') {
-      setConnectingSeconds(0);
-      return;
-    }
-    setConnectingSeconds(0);
-    const timer = setInterval(() => {
-      setConnectingSeconds((s) => s + 1);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [callStatus, peerNrp]);
 
   useEffect(() => {
     if (callStatus !== 'connected') {
@@ -651,11 +624,6 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         <p className="text-sm font-medium text-gray-200 mt-1 tabular-nums">
           {callStatus === 'connected'
             ? formatDuration(durationSeconds)
-            : connectingSeconds > 5
-            ? `Menghubungkan... (${
-                callStageDetail ||
-                (callStatus === 'calling' || callStatus === 'ringing' ? 'Offer' : 'ICE: checking')
-              })`
             : callStatus === 'calling'
             ? 'Memanggil...'
             : callStatus === 'ringing'
