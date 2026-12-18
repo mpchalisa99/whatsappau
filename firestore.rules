@@ -181,13 +181,15 @@ service cloud.firestore {
           'callType', 'status', 'offer', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'callId', 'roomId', 'participants', 'callerNrp', 'calleeNrp',
+          'callId', 'roomId', 'mode', 'livekitRoomName', 'participants', 'callerNrp', 'calleeNrp',
           'callerName', 'callerRank', 'callerAvatar', 'callType', 'status',
           'renegotiateBy', 'offer', 'answer', 'callerIce', 'calleeIce',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.callId)
         && (!('roomId' in data) || isValidId(data.roomId))
+        && (!('mode' in data) || data.mode in ['webrtc', 'livekit'])
+        && (!('livekitRoomName' in data) || isValidId(data.livekitRoomName))
         && (!('participants' in data) || isValidParticipantsArray(data.participants))
         && isValidNrp(data.callerNrp)
         && isValidNrp(data.calleeNrp)
@@ -296,7 +298,10 @@ service cloud.firestore {
             && incoming().status == 'answered'
             && 'answer' in incoming()
             && incoming().diff(existing()).affectedKeys().hasOnly(['answer', 'callType', 'renegotiateBy', 'updatedAt'])) ||
-          // Action: Update mesh group room participants list (max 8)
+          // Action: Update mesh group room or upgrade call to LiveKit Cloud group mode (max 8)
+          ((existing().status == 'ringing' || existing().status == 'answered')
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['roomId', 'mode', 'livekitRoomName', 'participants', 'updatedAt'])) ||
           ((existing().status == 'ringing' || existing().status == 'answered')
             && incoming().status == existing().status
             && incoming().diff(existing()).affectedKeys().hasOnly(['roomId', 'participants', 'updatedAt'])) ||

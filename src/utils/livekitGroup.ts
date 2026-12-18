@@ -7,13 +7,15 @@ import {
 } from 'livekit-client';
 
 export const LIVEKIT_URL =
-  import.meta.env.VITE_LIVEKIT_URL || 'wss://zoom-diskomlek-1fm77w0s.livekit.cloud';
+  (import.meta.env.VITE_LIVEKIT_URL || '').trim() ||
+  'wss://zoom-diskomlek-1fm77w0s.livekit.cloud';
 
 const LIVEKIT_API_KEY =
-  import.meta.env.VITE_LIVEKIT_API_KEY || 'APIdDyVZGKigPHD';
+  (import.meta.env.VITE_LIVEKIT_API_KEY || '').trim() || 'APIdDyVZGKigPHD';
 
 const LIVEKIT_API_SECRET =
-  import.meta.env.VITE_LIVEKIT_API_SECRET || 'ieWRWJT9jm4nE1OSIn0erlo6HEbI9LDzqqOCWdAAH1q';
+  (import.meta.env.VITE_LIVEKIT_API_SECRET || '').trim() ||
+  'ieWRWJT9jm4nE1OSIn0erlo6HEbI9LDzqqOCWdAAH1q';
 
 export const GROUP_CALL_MAX_PARTICIPANTS = 8;
 

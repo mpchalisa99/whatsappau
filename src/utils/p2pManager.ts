@@ -195,6 +195,8 @@ interface PendingAckItem {
 interface IncomingFirestoreCallState {
   callId: string;
   roomId?: string;
+  mode?: 'webrtc' | 'livekit';
+  livekitRoomName?: string;
   participants?: string[];
   callerNrp: string;
   callerName: string;
@@ -335,6 +337,7 @@ export class P2PManager {
   private livekitRoom: Room | null = null;
   private livekitRoomName: string = '';
   private isJoiningLiveKit: boolean = false;
+  private livekitError: string = '';
   private livekitHadRemoteParticipant: boolean = false;
   private livekitRemoteAudioEls: Map<string, HTMLMediaElement> = new Map();
   private livekitVideoTracksByNrp: Record<string, any> = {};
@@ -412,6 +415,8 @@ export class P2PManager {
   private onLiveKitStatusChangedCallback?: (status: {
     active: boolean;
     connected: boolean;
+    connecting: boolean;
+    error: string;
     participantCount: number;
     roomName: string;
   }) => void;
@@ -2004,6 +2009,13 @@ export class P2PManager {
     }
 
     const incomingRoomId = typeof data.roomId === 'string' ? data.roomId : '';
+    const incomingMode = data.mode === 'livekit' ? 'livekit' : undefined;
+    const incomingLiveKitRoom =
+      typeof data.livekitRoomName === 'string' && data.livekitRoomName
+        ? data.livekitRoomName
+        : incomingMode === 'livekit'
+        ? incomingRoomId
+        : '';
     const incomingParticipants: string[] = Array.isArray(data.participants)
       ? Array.from(
           new Set(
@@ -2016,6 +2028,7 @@ export class P2PManager {
 
     const isSameGroupContext = Boolean(
       (incomingRoomId && this.activeRoomId && incomingRoomId === this.activeRoomId) ||
+        (incomingLiveKitRoom && this.livekitRoomName && incomingLiveKitRoom === this.livekitRoomName) ||
         (this.activeRoomId && this.roomParticipants.includes(callerNrp)) ||
         (this.activeCallPeerNrp &&
           incomingParticipants.includes(this.myNrp) &&
@@ -2043,6 +2056,16 @@ export class P2PManager {
 
     // If this caller is already handled as an extra mesh peer, its per-peer snapshot handles updates
     if (this.extraMeshPeers.has(callerNrp)) {
+      if (incomingMode === 'livekit' || incomingLiveKitRoom || incomingParticipants.length > 2) {
+        const targetLkRoom =
+          incomingLiveKitRoom || incomingRoomId || this.livekitRoomName || this.activeRoomId || `waau-group-${Date.now()}`;
+        void this.joinLiveKitRoom(
+          targetLkRoom,
+          data.callType === 'video' ? 'video' : this.activeFirestoreCallType,
+          incomingParticipants.length > 0 ? incomingParticipants : this.roomParticipants
+        );
+        return;
+      }
       if (incomingRoomId && incomingParticipants.length > 0) {
         this.syncMeshParticipantsFromRemote(this.activeRoomId || incomingRoomId, incomingParticipants);
       }
@@ -2057,8 +2080,29 @@ export class P2PManager {
       if (data.callType === 'video' && this.activeFirestoreCallType !== 'video') {
         this.handleRemoteUpgradedToVideo();
       }
+      if (incomingMode === 'livekit' || incomingLiveKitRoom || incomingParticipants.length > 2) {
+        const targetLkRoom =
+          incomingLiveKitRoom || incomingRoomId || this.livekitRoomName || this.activeRoomId || `waau-group-${Date.now()}`;
+        if (this.incomingFirestoreCall?.callId === callId) {
+          this.incomingFirestoreCall.mode = 'livekit';
+          this.incomingFirestoreCall.livekitRoomName = targetLkRoom;
+          this.incomingFirestoreCall.roomId = targetLkRoom;
+          if (incomingParticipants.length > 0) {
+            this.incomingFirestoreCall.participants = incomingParticipants;
+            this.roomParticipants = incomingParticipants;
+          }
+        }
+        if (this.activeFirestoreCallId === callId && !this.incomingFirestoreCall) {
+          void this.joinLiveKitRoom(
+            targetLkRoom,
+            data.callType === 'video' ? 'video' : this.activeFirestoreCallType,
+            incomingParticipants.length > 0 ? incomingParticipants : this.roomParticipants
+          );
+          return;
+        }
+      }
       if (incomingRoomId && incomingParticipants.length > 0) {
-        this.syncMeshParticipantsFromRemote(this.activeRoomId || incomingRoomId, incomingParticipants);
+        this.syncMeshParticipantsFromRemote(incomingLiveKitRoom || incomingRoomId || this.activeRoomId, incomingParticipants);
       }
       if (this.incomingFirestoreCall?.callId === callId && Array.isArray(data.callerIce)) {
         this.incomingFirestoreCall.callerIce = data.callerIce;
@@ -2114,8 +2158,18 @@ export class P2PManager {
       this.isLiveKitGroupActive || this.localStream || this.firestorePc || this.activeCallPeerNrp || this.callAnsweredAt > 0
     );
     if (!this.isEndingCall && isInActiveCallSession && isSameGroupContext) {
-      if (incomingParticipants.length > 2 || offerObj.sdp === 'livekit-group-invite') {
-        const targetRoomName = incomingRoomId || this.livekitRoomName || this.activeRoomId || `room_${Date.now()}_${callerNrp}`;
+      if (
+        incomingMode === 'livekit' ||
+        Boolean(incomingLiveKitRoom) ||
+        incomingParticipants.length > 2 ||
+        offerObj.sdp === 'livekit-group-invite'
+      ) {
+        const targetRoomName =
+          incomingLiveKitRoom ||
+          incomingRoomId ||
+          this.livekitRoomName ||
+          this.activeRoomId ||
+          `waau-group-${Date.now()}`;
         void updateDoc(doc(db, 'waau_calls', callId), {
           status: 'answered',
           answer: { type: 'answer', sdp: 'livekit-group-joined' },
@@ -2123,7 +2177,7 @@ export class P2PManager {
           updatedAt: serverTimestamp(),
         }).catch(() => {});
         setTimeout(() => void this.deleteFirestoreCall(callId), 2000);
-        void this.connectToLiveKitRoom(
+        void this.joinLiveKitRoom(
           targetRoomName,
           data.callType === 'video' ? 'video' : this.activeFirestoreCallType,
           incomingParticipants.length > 0 ? incomingParticipants : this.roomParticipants
@@ -2161,8 +2215,10 @@ export class P2PManager {
 
     this.incomingFirestoreCall = {
       callId,
-      roomId: typeof data.roomId === 'string' ? data.roomId : undefined,
-      participants: Array.isArray(data.participants) ? data.participants : undefined,
+      roomId: incomingLiveKitRoom || incomingRoomId || undefined,
+      mode: incomingMode,
+      livekitRoomName: incomingLiveKitRoom || undefined,
+      participants: incomingParticipants.length > 0 ? incomingParticipants : undefined,
       callerNrp,
       callerName,
       callerRank,
@@ -2176,9 +2232,11 @@ export class P2PManager {
     this.firestoreCallRole = 'callee';
     this.activeCallPeerNrp = callerNrp;
     this.primaryPeerCallStatus = 'ringing';
-    if (incomingRoomId) {
-      this.activeRoomId = incomingRoomId;
-      this.startRoomPeersListener(incomingRoomId);
+    if (incomingLiveKitRoom || incomingRoomId) {
+      this.activeRoomId = incomingLiveKitRoom || incomingRoomId;
+      if (incomingMode !== 'livekit' && !incomingLiveKitRoom && incomingParticipants.length <= 2) {
+        this.startRoomPeersListener(this.activeRoomId);
+      }
     }
     if (incomingParticipants.length > 0) {
       this.roomParticipants = incomingParticipants;
@@ -2286,16 +2344,26 @@ export class P2PManager {
           this.handleRemoteUpgradedToVideo();
         }
 
-        // Handle room participant expansion (3-8 participants -> switch cleanly to LiveKit Cloud)
+        // Handle room participant expansion or upgrade_to_livekit -> switch immediately to LiveKit Cloud
+        if (
+          data.mode === 'livekit' ||
+          data.livekitRoomName ||
+          (data.roomId && Array.isArray(data.participants) && data.participants.length > 2)
+        ) {
+          const targetLkRoom = String(
+            data.livekitRoomName || data.roomId || this.livekitRoomName || this.activeRoomId || `waau-group-${Date.now()}`
+          );
+          const participantsList = Array.isArray(data.participants)
+            ? data.participants
+            : this.roomParticipants;
+          void this.joinLiveKitRoom(
+            targetLkRoom,
+            data.callType === 'video' ? 'video' : this.activeFirestoreCallType,
+            participantsList
+          );
+          return;
+        }
         if (data.roomId && Array.isArray(data.participants)) {
-          if (data.participants.length > 2) {
-            void this.connectToLiveKitRoom(
-              data.roomId,
-              data.callType === 'video' ? 'video' : this.activeFirestoreCallType,
-              data.participants
-            );
-            return;
-          }
           this.syncMeshParticipantsFromRemote(data.roomId, data.participants);
         }
 
@@ -2593,7 +2661,9 @@ export class P2PManager {
 
   public isIncomingGroupCall(): boolean {
     return Boolean(
-      (this.incomingFirestoreCall?.participants?.length || 0) > 2 ||
+      this.incomingFirestoreCall?.mode === 'livekit' ||
+        this.incomingFirestoreCall?.livekitRoomName ||
+        (this.incomingFirestoreCall?.participants?.length || 0) > 2 ||
         this.incomingFirestoreCall?.offer?.sdp === 'livekit-group-invite' ||
         this.roomParticipants.length > 2
     );
@@ -3230,6 +3300,8 @@ export class P2PManager {
             incoming = {
               callId,
               roomId: typeof d.roomId === 'string' ? d.roomId : undefined,
+              mode: d.mode === 'livekit' ? 'livekit' : undefined,
+              livekitRoomName: typeof d.livekitRoomName === 'string' ? d.livekitRoomName : undefined,
               participants: Array.isArray(d.participants) ? d.participants : undefined,
               callerNrp: normalizeNrp(d.callerNrp || ''),
               callerName: d.callerName || 'Prajurit',
@@ -3259,8 +3331,9 @@ export class P2PManager {
     this.activeCallPeerNrp = incoming.callerNrp;
     this.firestoreCallRole = 'callee';
     this.primaryPeerCallStatus = 'connecting';
-    if (incoming.roomId) {
-      this.activeRoomId = incoming.roomId;
+    const resolvedLkRoom = incoming.livekitRoomName || incoming.roomId || '';
+    if (resolvedLkRoom) {
+      this.activeRoomId = resolvedLkRoom;
     } else if (!this.activeRoomId) {
       this.activeRoomId = `room_${Date.now()}_${incoming.callerNrp}`;
     }
@@ -3269,11 +3342,13 @@ export class P2PManager {
     } else {
       this.roomParticipants = [incoming.callerNrp, this.myNrp];
     }
-    this.startRoomPeersListener(this.activeRoomId);
 
     const isVideoCall = incoming.callType === 'video';
     const isGroupCall =
-      this.roomParticipants.length > 2 || incoming.offer?.sdp === 'livekit-group-invite';
+      incoming.mode === 'livekit' ||
+      Boolean(incoming.livekitRoomName) ||
+      this.roomParticipants.length > 2 ||
+      incoming.offer?.sdp === 'livekit-group-invite';
     if (isGroupCall) {
       // Group calls (3-8 participants) run 100% on LiveKit Cloud SFU without WebRTC Mesh
       if (stream) {
@@ -3293,13 +3368,14 @@ export class P2PManager {
         updatedAt: serverTimestamp(),
       }).catch(() => {});
       setTimeout(() => void this.deleteFirestoreCall(callId), 2000);
-      await this.connectToLiveKitRoom(
-        this.activeRoomId,
+      await this.joinLiveKitRoom(
+        resolvedLkRoom || `waau-group-${Date.now()}`,
         incoming.callType,
         this.roomParticipants
       );
       return;
     }
+    this.startRoomPeersListener(this.activeRoomId);
     const readyStream = await this.ensureLocalStream(isVideoCall, isGroupCall);
     if (this.isEndingCall) return;
 
@@ -4404,6 +4480,16 @@ export class P2PManager {
           this.onCallSignalCallback?.(peerNrp, 'ANSWERED');
           if (this.activeCall && this.remoteStream) {
             void this.checkMediaConnected(this.activeCall, peerNrp);
+          }
+        } else if (data.action === 'UPGRADE_TO_LIVEKIT' && data.livekitRoomName) {
+          if (!this.isEndingCall) {
+            const targetLkRoom = String(data.livekitRoomName);
+            const targetType =
+              data.callType === 'video' ? 'video' : this.activeFirestoreCallType;
+            const list = Array.isArray(data.participants)
+              ? data.participants
+              : this.roomParticipants;
+            void this.joinLiveKitRoom(targetLkRoom, targetType, list);
           }
         } else if (data.action === 'HANGUP') {
           if (this.isLiveKitGroupActive) {
@@ -5848,17 +5934,22 @@ export class P2PManager {
   public getLiveKitStatus(): {
     active: boolean;
     connected: boolean;
+    connecting: boolean;
+    error: string;
     participantCount: number;
     roomName: string;
   } {
     const active = this.isLiveKitGroupActive;
     const connected = this.livekitRoom?.state === ConnectionState.Connected;
+    const connecting = active && !connected && !this.livekitError;
     const participantCount = this.livekitRoom
       ? this.livekitRoom.remoteParticipants.size + 1
       : Math.max(1, this.roomParticipants.length);
     return {
       active,
       connected,
+      connecting,
+      error: this.livekitError,
       participantCount,
       roomName: this.livekitRoomName || this.activeRoomId,
     };
@@ -6184,6 +6275,14 @@ export class P2PManager {
     this.onCallSignalCallback?.(lastPeer, 'HANGUP');
   }
 
+  public async joinLiveKitRoom(
+    roomName: string,
+    callType: 'voice' | 'video' = this.activeFirestoreCallType,
+    participantsList: string[] = this.roomParticipants
+  ): Promise<void> {
+    return this.connectToLiveKitRoom(roomName, callType, participantsList);
+  }
+
   private async connectToLiveKitRoom(
     roomName: string,
     callType: 'voice' | 'video',
@@ -6229,6 +6328,7 @@ export class P2PManager {
     }
 
     this.isJoiningLiveKit = true;
+    this.livekitError = '';
     this.livekitHadRemoteParticipant = false;
     this.livekitRoomName = roomName;
     this.livekitDesiredMicEnabled = true;
@@ -6244,11 +6344,15 @@ export class P2PManager {
 
     room.on(RoomEvent.ConnectionStateChanged, () => {
       if (this.livekitRoom !== room) return;
+      if (room.state === ConnectionState.Connected) {
+        this.livekitError = '';
+      }
       this.emitLiveKitStatus();
       this.syncAllLiveKitParticipants();
     });
     room.on(RoomEvent.Connected, () => {
       if (this.livekitRoom !== room) return;
+      this.livekitError = '';
       this.syncAllLiveKitParticipants();
     });
     room.on(RoomEvent.ParticipantConnected, (participant) => {
@@ -6359,11 +6463,38 @@ export class P2PManager {
 
       this.syncAllLiveKitParticipants();
       this.emitLiveKitStatus();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed connecting to LiveKit group room:', err);
+      const rawMsg = err instanceof Error ? err.message : String(err || 'Connect failed');
+      this.livekitError = rawMsg.slice(0, 42);
       this.emitLiveKitStatus();
     } finally {
       this.isJoiningLiveKit = false;
+    }
+  }
+
+  private sendUpgradeToLiveKitSignal(
+    targetNrp: string,
+    livekitRoomName: string,
+    participants: string[],
+    callType: 'voice' | 'video'
+  ) {
+    const cleanTarget = normalizeNrp(targetNrp);
+    if (!cleanTarget || cleanTarget === this.myNrp) return;
+    const conn = this.connections.get(cleanTarget);
+    if (this.isDataConnHealthy(conn)) {
+      try {
+        conn.send({
+          type: 'CALL_SIGNAL',
+          action: 'UPGRADE_TO_LIVEKIT',
+          mode: 'livekit',
+          livekitRoomName,
+          participants: participants.slice(0, 8),
+          callType,
+          fromNrp: this.myNrp,
+          sentAt: Date.now(),
+        });
+      } catch {}
     }
   }
 
@@ -6381,6 +6512,8 @@ export class P2PManager {
     const payload: Record<string, any> = {
       callId,
       roomId: roomName,
+      mode: 'livekit',
+      livekitRoomName: roomName,
       participants: participants.slice(0, 8),
       callerNrp: this.myNrp,
       calleeNrp: cleanTarget,
@@ -6670,10 +6803,6 @@ export class P2PManager {
 
   private syncMeshParticipantsFromRemote(roomId: string, participants: string[]) {
     if (!roomId || !Array.isArray(participants)) return;
-    if (!this.activeRoomId) this.activeRoomId = roomId;
-    if (this.activeRoomId !== roomId) return;
-
-    this.startRoomPeersListener(roomId);
 
     const cleanList = Array.from(
       new Set(
@@ -6682,6 +6811,18 @@ export class P2PManager {
           .filter((n) => /^[0-9]{6}$/.test(n))
       )
     ).slice(0, 8);
+
+    if (cleanList.length > 2) {
+      this.activeRoomId = roomId;
+      this.roomParticipants = cleanList;
+      void this.joinLiveKitRoom(roomId, this.activeFirestoreCallType, cleanList);
+      return;
+    }
+
+    if (!this.activeRoomId) this.activeRoomId = roomId;
+    if (this.activeRoomId !== roomId) return;
+
+    this.startRoomPeersListener(roomId);
     this.roomParticipants = cleanList;
 
     // Preserve first peer's remoteStream into remoteStreamsByNrp when upgrading 1-on-1 -> group
@@ -6690,11 +6831,6 @@ export class P2PManager {
       if (cleanPrimary && !this.remoteStreamsByNrp[cleanPrimary]) {
         this.remoteStreamsByNrp[cleanPrimary] = this.remoteStream;
       }
-    }
-
-    if (cleanList.length > 2) {
-      void this.connectToLiveKitRoom(roomId, this.activeFirestoreCallType, cleanList);
-      return;
     }
 
     if (this.isEndingCall || (!this.localStream && !this.firestorePc && !this.activeCallPeerNrp)) return;
@@ -7441,28 +7577,42 @@ export class P2PManager {
     }
 
     const livekitRoomName =
-      this.livekitRoomName || this.activeRoomId || `room_${Date.now()}_${this.myNrp}`;
+      this.livekitRoomName || `waau-group-${Date.now()}`;
     this.activeRoomId = livekitRoomName;
     const updatedParticipants = Array.from(new Set([...currentNrps, cleanTarget])).slice(0, 8);
     this.roomParticipants = updatedParticipants;
 
-    // Tell existing 1-on-1 peer (HP2) to leave WebRTC and join the shared LiveKit room
+    // Tell existing 1-on-1 peer (HP2) via Firestore waau_calls AND DataChannel to switch to LiveKit immediately
     if (this.activeFirestoreCallId && !this.endedFirestoreCallIds.has(this.activeFirestoreCallId)) {
       void updateDoc(doc(db, 'waau_calls', this.activeFirestoreCallId), {
+        mode: 'livekit',
+        livekitRoomName,
         roomId: livekitRoomName,
         participants: updatedParticipants,
         updatedAt: serverTimestamp(),
-      }).catch(() => {});
+      }).catch((err) => {
+        console.warn('waau_calls LiveKit upgrade update warning:', err);
+      });
+    }
+    for (const existingNrp of currentNrps) {
+      if (existingNrp && existingNrp !== this.myNrp && existingNrp !== cleanTarget) {
+        this.sendUpgradeToLiveKitSignal(
+          existingNrp,
+          livekitRoomName,
+          updatedParticipants,
+          this.activeFirestoreCallType
+        );
+      }
     }
 
-    // Switch HP1 cleanly to LiveKit (closes 1-on-1 WebRTC PeerConnection & skips P2P Mesh)
-    await this.connectToLiveKitRoom(
+    // Switch caller cleanly to LiveKit (closes 1-on-1 WebRTC PeerConnection & skips P2P Mesh)
+    await this.joinLiveKitRoom(
       livekitRoomName,
       this.activeFirestoreCallType,
       updatedParticipants
     );
 
-    // Ring the invited participant (HP3..HP8) with lightweight Firestore invite pointing to livekitRoomName
+    // Ring the invited participant (HP3..HP8) with Firestore invite pointing to livekitRoomName
     await this.sendLiveKitGroupInvite(cleanTarget, livekitRoomName, updatedParticipants);
     return { ok: true };
   }
@@ -7576,6 +7726,7 @@ export class P2PManager {
     // Disconnect & clean up LiveKit Cloud room if active
     const wasLiveKit = Boolean(this.livekitRoom || this.livekitRoomName);
     this.isJoiningLiveKit = false;
+    this.livekitError = '';
     this.livekitHadRemoteParticipant = false;
     this.livekitRoomName = '';
     this.livekitVideoTracksByNrp = {};

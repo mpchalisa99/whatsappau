@@ -667,9 +667,30 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       {/* Top Header info */}
       <div className="flex flex-col items-center pt-1 z-20 flex-shrink-0 w-full max-w-md mx-auto">
         <div className="w-full flex items-center justify-between gap-2 mb-2">
-          <div className="flex items-center gap-1.5 text-[11px] sm:text-xs text-[#00A884] font-semibold bg-[#00A884]/10 px-2.5 py-1 rounded-full border border-[#00A884]/20 min-w-0">
-            <Shield className="w-3.5 h-3.5 flex-shrink-0" />
-            <span className="truncate">AES-256-GCM</span>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <div className="flex items-center gap-1.5 text-[11px] sm:text-xs text-[#00A884] font-semibold bg-[#00A884]/10 px-2.5 py-1 rounded-full border border-[#00A884]/20 min-w-0 flex-shrink-0">
+              <Shield className="w-3.5 h-3.5 flex-shrink-0" />
+              <span className="truncate">AES-256-GCM</span>
+            </div>
+
+            {(isGroupGrid || livekitStatus.active || Boolean(livekitStatus.error)) && (
+              <span
+                className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border truncate max-w-[140px] ${
+                  livekitStatus.error
+                    ? 'bg-red-500/20 text-red-300 border-red-400/45'
+                    : livekitStatus.connected
+                    ? 'bg-[#00A884]/20 text-[#25D366] border-[#00A884]/45'
+                    : 'bg-amber-500/20 text-amber-300 border-amber-400/45'
+                }`}
+                title={livekitStatus.error || (livekitStatus.connected ? 'LiveKit Connected' : 'LiveKit Connecting')}
+              >
+                {livekitStatus.error
+                  ? `LK ERR ${livekitStatus.error}`
+                  : livekitStatus.connected
+                  ? `LK OK (${livekitStatus.participantCount})`
+                  : 'LK...'}
+              </span>
+            )}
           </div>
 
           {onAddParticipant && totalParticipants < 8 && (
@@ -701,28 +722,13 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         <p className="text-xs text-gray-400 mt-0.5 tabular-nums truncate max-w-full px-2">
           {headerSubtitle}
         </p>
-        <div className="flex items-center justify-center gap-2 mt-1">
-          <p className="text-sm font-medium text-gray-200 tabular-nums">
-            {callStatus === 'calling' && 'Memanggil...'}
-            {callStatus === 'ringing' && 'Berdering...'}
-            {callStatus === 'connecting' &&
-              (livekitStatus.active ? 'Menghubungkan LiveKit...' : 'Menghubungkan audio P2P...')}
-            {callStatus === 'connected' && formatDuration(durationSeconds)}
-          </p>
-          {(isGroupGrid || livekitStatus.active) && (
-            <span
-              className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full border ${
-                livekitStatus.connected
-                  ? 'bg-[#00A884]/15 text-[#25D366] border-[#00A884]/35'
-                  : 'bg-amber-500/15 text-amber-300 border-amber-400/35'
-              }`}
-            >
-              {livekitStatus.connected
-                ? `LIVEKIT OK (${livekitStatus.participantCount})`
-                : 'LIVEKIT CONNECTING...'}
-            </span>
-          )}
-        </div>
+        <p className="text-sm font-medium text-gray-200 mt-1 tabular-nums">
+          {callStatus === 'calling' && 'Memanggil...'}
+          {callStatus === 'ringing' && 'Berdering...'}
+          {callStatus === 'connecting' &&
+            (livekitStatus.active ? 'Menghubungkan LiveKit...' : 'Menghubungkan audio P2P...')}
+          {callStatus === 'connected' && formatDuration(durationSeconds)}
+        </p>
         {participantNotice && (
           <span className="mt-1.5 text-[11px] font-medium text-[#25D366] bg-[#00A884]/15 border border-[#00A884]/30 px-3 py-0.5 rounded-full">
             {participantNotice}

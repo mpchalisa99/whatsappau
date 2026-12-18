@@ -185,6 +185,15 @@
           "pattern": "^[a-zA-Z0-9_\\-]+$",
           "maxLength": 128
         },
+        "mode": {
+          "type": "string",
+          "enum": ["webrtc", "livekit"]
+        },
+        "livekitRoomName": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
         "participants": {
           "type": "array",
           "description": "Bounded list of up to 8 6-digit NRPs participating in the call room."
