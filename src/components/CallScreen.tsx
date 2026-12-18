@@ -261,6 +261,10 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   const [isUpgradingVideo, setIsUpgradingVideo] = useState(false);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [playUnlockSeq, setPlayUnlockSeq] = useState(0);
+  const [callStageDetail, setCallStageDetail] = useState<string>(() =>
+    p2pManager.getCallStageDetail()
+  );
+  const [connectingSeconds, setConnectingSeconds] = useState(0);
 
   // Add-participant modal state
   const [showAddParticipant, setShowAddParticipant] = useState(false);
@@ -327,6 +331,17 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     };
   }, []);
 
+  useEffect(() => {
+    const handleStage = (ev: Event) => {
+      const detail = (ev as CustomEvent<string>).detail;
+      setCallStageDetail(typeof detail === 'string' ? detail : p2pManager.getCallStageDetail());
+    };
+    window.addEventListener('waau-call-stage', handleStage);
+    return () => {
+      window.removeEventListener('waau-call-stage', handleStage);
+    };
+  }, []);
+
   const playRemoteMedia = () => {
     setAudioBlocked(false);
     setPlayUnlockSeq((n) => n + 1);
@@ -340,9 +355,12 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       if (videoElement.srcObject !== streamToPlay) {
         videoElement.srcObject = streamToPlay;
       }
+      videoElement.autoplay = true;
       videoElement.muted = false;
       videoElement.volume = 1.0;
       videoElement.playsInline = true;
+      videoElement.setAttribute('playsinline', '');
+      videoElement.setAttribute('autoplay', '');
       videoElement
         .play()
         .then(() => setAudioBlocked(false))
@@ -398,12 +416,29 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     if (!streamToBind) return;
     playRemoteMedia();
 
-    const handleAddTrack = () => {
+    const boundTracks = new Set<MediaStreamTrack>();
+    const onTrackUnmute = () => {
       playRemoteMedia();
     };
+    const bindTracks = () => {
+      streamToBind.getTracks().forEach((track) => {
+        if (boundTracks.has(track)) return;
+        boundTracks.add(track);
+        track.addEventListener('unmute', onTrackUnmute);
+      });
+    };
+    const handleAddTrack = () => {
+      bindTracks();
+      playRemoteMedia();
+    };
+
+    bindTracks();
     streamToBind.addEventListener('addtrack', handleAddTrack);
     return () => {
       streamToBind.removeEventListener('addtrack', handleAddTrack);
+      boundTracks.forEach((track) => {
+        track.removeEventListener('unmute', onTrackUnmute);
+      });
     };
   }, [effectiveRemoteStream, type, callStatus, isGroupGrid, remoteStreamVersion]);
 
@@ -413,6 +448,18 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       (window as any).AndroidBridge?.setSpeakerphoneOn?.(isSpeakerOn);
     } catch (e) {}
   }, [isSpeakerOn, callStatus]);
+
+  useEffect(() => {
+    if (callStatus === 'connected') {
+      setConnectingSeconds(0);
+      return;
+    }
+    setConnectingSeconds(0);
+    const timer = setInterval(() => {
+      setConnectingSeconds((s) => s + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [callStatus, peerNrp]);
 
   useEffect(() => {
     if (callStatus !== 'connected') {
@@ -604,6 +651,11 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         <p className="text-sm font-medium text-gray-200 mt-1 tabular-nums">
           {callStatus === 'connected'
             ? formatDuration(durationSeconds)
+            : connectingSeconds > 5
+            ? `Menghubungkan... (${
+                callStageDetail ||
+                (callStatus === 'calling' || callStatus === 'ringing' ? 'Offer' : 'ICE: checking')
+              })`
             : callStatus === 'calling'
             ? 'Memanggil...'
             : callStatus === 'ringing'

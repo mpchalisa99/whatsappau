@@ -126,6 +126,7 @@ void testConnection();
 
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:free.expressturn.com:3478' },
   {
     urls: 'turn:free.expressturn.com:3478',
@@ -294,6 +295,7 @@ export class P2PManager {
   private hasLocalRelayCandidate: boolean = false;
   private hasRemoteRelayCandidate: boolean = false;
   private lastIceError: string = '';
+  private callStageDetail: string = '';
 
   // Automatic Registered NRP Directory (users + device_tokens + waau_profiles)
   private directoryUsersUnsub: Unsubscribe | null = null;
@@ -1482,6 +1484,14 @@ export class P2PManager {
 
   private startFirestoreListeners() {
     if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
+    if (!auth.currentUser) {
+      void ensureSilentAnonymousAuth().then(() => {
+        if (this.myNrp && !this.isFirestoreSignalingActive) {
+          this.startFirestoreListeners();
+        }
+      });
+      return;
+    }
     this.stopFirestoreListeners();
 
     this.isFirestoreSignalingActive = true;
@@ -2026,10 +2036,11 @@ export class P2PManager {
           if (this.firestorePc.signalingState !== 'stable') {
             await this.firestorePc.setLocalDescription({ type: 'rollback' });
           }
-          this.lastAppliedRemoteSdp = offerObj.sdp;
           await this.firestorePc.setRemoteDescription(new RTCSessionDescription(offerObj));
+          this.lastAppliedRemoteSdp = offerObj.sdp;
           this.isRemoteDescReady = true;
           await this.flushPendingRemoteIceCandidates(this.firestorePc);
+          this.updateCallStageDetail('Answer');
           const reOfferIsVideo = data.callType === 'video' || this.activeFirestoreCallType === 'video';
           const readyStream = await this.ensureLocalStream(
             reOfferIsVideo,
@@ -2037,8 +2048,8 @@ export class P2PManager {
           );
           this.ensureVideoTransceiversSendRecv(this.firestorePc, readyStream, reOfferIsVideo);
           const answerDesc = await this.firestorePc.createAnswer();
-          this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
           await this.firestorePc.setLocalDescription(answerDesc);
+          this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
           if (this.roomParticipants.length > 2 && reOfferIsVideo) {
             await this.applyGroupVideoResolutionLimit();
           }
@@ -2229,13 +2240,12 @@ export class P2PManager {
         // Handle incoming remote ANSWER (initial or renegotiated)
         if (
           pc &&
-          pc.signalingState !== 'closed' &&
+          pc.signalingState === 'have-local-offer' &&
           data.answer &&
           typeof data.answer.sdp === 'string' &&
           data.answer.sdp.length > 0 &&
           data.answer.sdp !== this.lastAppliedRemoteSdp &&
           data.answer.sdp !== this.lastSentLocalAnswerSdp &&
-          (!pc.currentRemoteDescription || pc.signalingState === 'have-local-offer') &&
           !this.isSettingRemoteDesc
         ) {
           try {
@@ -2245,8 +2255,9 @@ export class P2PManager {
               type: (data.answer.type || 'answer') as RTCSdpType,
               sdp: data.answer.sdp,
             };
-            this.lastAppliedRemoteSdp = answerObj.sdp;
+            this.updateCallStageDetail('Answer');
             await pc.setRemoteDescription(new RTCSessionDescription(answerObj));
+            this.lastAppliedRemoteSdp = answerObj.sdp;
             this.isRemoteDescReady = true;
             await this.flushPendingRemoteIceCandidates(pc);
 
@@ -2295,10 +2306,11 @@ export class P2PManager {
               type: (data.offer.type || 'offer') as RTCSdpType,
               sdp: data.offer.sdp,
             };
-            this.lastAppliedRemoteSdp = offerObj.sdp;
             await pc.setRemoteDescription(new RTCSessionDescription(offerObj));
+            this.lastAppliedRemoteSdp = offerObj.sdp;
             this.isRemoteDescReady = true;
             await this.flushPendingRemoteIceCandidates(pc);
+            this.updateCallStageDetail('Answer');
             const reOfferIsVideo =
               data.callType === 'video' || this.activeFirestoreCallType === 'video';
             const readyStream = await this.ensureLocalStream(
@@ -2307,8 +2319,8 @@ export class P2PManager {
             );
             this.ensureVideoTransceiversSendRecv(pc, readyStream, reOfferIsVideo);
             const answerDesc = await pc.createAnswer();
-            this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
             await pc.setLocalDescription(answerDesc);
+            this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
             if (this.roomParticipants.length > 2 && reOfferIsVideo) {
               await this.applyGroupVideoResolutionLimit();
             }
@@ -2451,6 +2463,7 @@ export class P2PManager {
     candidate: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }
   ) {
     if (!candidate.candidate || this.endedFirestoreCallIds.has(callId)) return;
+    await ensureSilentAnonymousAuth();
     const localSubcollection = role === 'caller' ? 'callerCandidates' : 'calleeCandidates';
     const arrayField = role === 'caller' ? 'callerIce' : 'calleeIce';
 
@@ -2873,6 +2886,7 @@ export class P2PManager {
       },
       onTrackUnmute: (stream) => {
         this.attachStreamToRemoteAudioElement(stream, this.activeFirestoreCallType);
+        this.refreshPeerVideoElement(cleanPeer, stream);
         this.emitRemoteStreamsByNrp();
         this.onRemoteStreamCallback?.(stream);
         this.emitAllCallPeers();
@@ -2916,10 +2930,23 @@ export class P2PManager {
     }
   }
 
+  public getCallStageDetail(): string {
+    return this.callStageDetail;
+  }
+
+  private updateCallStageDetail(stage: string) {
+    if (this.callStageDetail === stage) return;
+    this.callStageDetail = stage;
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('waau-call-stage', { detail: stage }));
+    }
+  }
+
   private markFirestoreMediaConnected(pc: RTCPeerConnection, peerNrp: string) {
     if (this.firestorePc !== pc || this.isEndingCall) return;
     this.hasPeerSignaledCall = true;
     this.primaryPeerCallStatus = 'connected';
+    this.updateCallStageDetail('');
     this.clearFirestoreConnectMonitors();
     if (this.iceDisconnectedTimer) {
       clearTimeout(this.iceDisconnectedTimer);
@@ -2932,6 +2959,7 @@ export class P2PManager {
       soundManager.stopAllRingtones();
       if (this.remoteStream) {
         this.attachStreamToRemoteAudioElement(this.remoteStream, this.activeFirestoreCallType);
+        this.refreshPeerVideoElement(normalizeNrp(peerNrp), this.remoteStream);
         this.onRemoteStreamCallback?.(this.remoteStream);
       }
       console.log('Firestore WebRTC ICE connected/completed for NRP:', peerNrp, {
@@ -2960,6 +2988,13 @@ export class P2PManager {
       if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
         this.markFirestoreMediaConnected(pc, peerNrp);
         return;
+      }
+      if (ice === 'failed' || conn === 'failed') {
+        this.updateCallStageDetail('ICE: failed');
+      } else if (ice === 'disconnected' || conn === 'disconnected') {
+        this.updateCallStageDetail('ICE: disconnected');
+      } else if (ice === 'checking') {
+        this.updateCallStageDetail('ICE: checking');
       }
 
       if (typeof pc.getStats === 'function') {
@@ -2992,6 +3027,7 @@ export class P2PManager {
         this.firestorePc !== pc ||
         this.isEndingCall ||
         this.isMediaActuallyConnected ||
+        !this.callAnsweredAt ||
         this.hasRun5sIceRestart
       ) {
         return;
@@ -3017,6 +3053,7 @@ export class P2PManager {
         this.firestorePc !== pc ||
         this.isEndingCall ||
         this.isMediaActuallyConnected ||
+        !this.callAnsweredAt ||
         this.hasAlertedCallTimeout
       ) {
         return;
@@ -3067,6 +3104,16 @@ export class P2PManager {
     if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
       this.markFirestoreMediaConnected(pc, peerNrp);
       return;
+    }
+
+    if (ice === 'failed' || conn === 'failed') {
+      this.updateCallStageDetail('ICE: failed');
+    } else if (ice === 'disconnected' || conn === 'disconnected') {
+      this.updateCallStageDetail('ICE: disconnected');
+    } else if (ice === 'checking') {
+      this.updateCallStageDetail('ICE: checking');
+    } else if (ice === 'new' && (pc.currentRemoteDescription || pc.remoteDescription)) {
+      this.updateCallStageDetail('ICE: new');
     }
 
     if (ice === 'closed' || conn === 'closed') {
@@ -3121,8 +3168,8 @@ export class P2PManager {
       }
       const offerDesc = await pc.createOffer({ iceRestart: true });
       if (this.firestoreCallRole === 'caller') {
-        this.lastSentLocalOfferSdp = offerDesc.sdp || '';
         await pc.setLocalDescription(offerDesc);
+        this.lastSentLocalOfferSdp = offerDesc.sdp || '';
         await updateDoc(doc(db, 'waau_calls', this.activeFirestoreCallId), {
           offer: { type: offerDesc.type, sdp: offerDesc.sdp || '' },
           renegotiateBy: this.myNrp,
@@ -3135,6 +3182,7 @@ export class P2PManager {
   }
 
   private async answerFirestoreCall(callId: string, stream: MediaStream) {
+    await ensureSilentAnonymousAuth();
     let incoming = this.incomingFirestoreCall;
     if (!incoming || incoming.callId !== callId) {
       // Fallback: fetch latest call document from Firestore if needed
@@ -3210,17 +3258,18 @@ export class P2PManager {
     }
 
     try {
+      this.updateCallStageDetail('Answer');
       this.isSettingRemoteDesc = true;
       this.isRemoteDescReady = false;
-      this.lastAppliedRemoteSdp = incoming.offer.sdp;
       await pc.setRemoteDescription(new RTCSessionDescription(incoming.offer));
+      this.lastAppliedRemoteSdp = incoming.offer.sdp;
       this.isRemoteDescReady = true;
       await this.flushPendingRemoteIceCandidates(pc);
 
       this.ensureVideoTransceiversSendRecv(pc, readyStream, isVideoCall);
       const answerDesc = await pc.createAnswer();
-      this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
       await pc.setLocalDescription(answerDesc);
+      this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
       if (isGroupCall && isVideoCall) {
         await this.applyGroupVideoResolutionLimit();
       }
@@ -5299,9 +5348,11 @@ export class P2PManager {
     this.primaryPeerCallStatus = 'calling';
     this.callDocCreated = false;
     this.bufferedLocalIceCandidates = [];
+    this.updateCallStageDetail('Offer');
     this.emitAllCallPeers();
 
     try {
+      await ensureSilentAnonymousAuth();
       const readyStream = await this.ensureLocalStream(type === 'video', false);
       if (this.isEndingCall) return;
 
@@ -5312,6 +5363,7 @@ export class P2PManager {
         offerToReceiveAudio: true,
         offerToReceiveVideo: type === 'video',
       });
+      await pc.setLocalDescription(offerDesc);
       const offer = { type: offerDesc.type, sdp: offerDesc.sdp || '' };
       this.lastSentLocalOfferSdp = offer.sdp;
 
@@ -5341,9 +5393,8 @@ export class P2PManager {
 
       this.subscribeToFirestoreCallDoc(callId, cleanNrp, 'caller');
       this.subscribeToFirestoreCandidates(callId, 'caller');
-
-      await pc.setLocalDescription(offerDesc);
       await this.flushBufferedLocalIceCandidates(callId, 'caller');
+      this.startFirestoreConnectMonitor(pc, cleanNrp);
     } catch (error) {
       try {
         handleFirestoreError(error, OperationType.CREATE, `waau_calls/${callId}`);
@@ -5395,9 +5446,12 @@ export class P2PManager {
     this.startFirestoreListeners();
     this.ensureConnected();
     if (this.myNrp && /^[0-9]{6}$/.test(this.myNrp)) {
-      void getDocs(
-        query(collection(db, 'waau_calls'), where('calleeNrp', '==', this.myNrp), limit(10))
-      )
+      void ensureSilentAnonymousAuth()
+        .then(() =>
+          getDocs(
+            query(collection(db, 'waau_calls'), where('calleeNrp', '==', this.myNrp), limit(10))
+          )
+        )
         .then((snap) => {
           if (!this.pendingAnswerStream || this.incomingFirestoreCall || this.firestorePc) return;
           const ringingDoc = snap.docs.find((d) => d.data()?.status === 'ringing' && d.data()?.offer?.sdp);
@@ -6033,19 +6087,19 @@ export class P2PManager {
           d.answer?.sdp &&
           d.answer.sdp !== sess.lastAppliedRemoteSdp &&
           d.answer.sdp !== sess.lastSentLocalAnswerSdp &&
-          (!pc.currentRemoteDescription || pc.signalingState === 'have-local-offer') &&
+          pc.signalingState === 'have-local-offer' &&
           !sess.isSettingRemoteDesc
         ) {
           try {
             sess.isSettingRemoteDesc = true;
             sess.isRemoteDescReady = false;
-            sess.lastAppliedRemoteSdp = d.answer.sdp;
             await pc.setRemoteDescription(
               new RTCSessionDescription({
                 type: (d.answer.type || 'answer') as RTCSdpType,
                 sdp: d.answer.sdp,
               })
             );
+            sess.lastAppliedRemoteSdp = d.answer.sdp;
             sess.isRemoteDescReady = true;
             for (const c of sess.pendingRemoteIceCandidates.splice(0)) {
               await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
@@ -6079,13 +6133,13 @@ export class P2PManager {
             if (pc.signalingState !== 'stable') {
               await pc.setLocalDescription({ type: 'rollback' });
             }
-            sess.lastAppliedRemoteSdp = d.offer.sdp;
             await pc.setRemoteDescription(
               new RTCSessionDescription({
                 type: (d.offer.type || 'offer') as RTCSdpType,
                 sdp: d.offer.sdp,
               })
             );
+            sess.lastAppliedRemoteSdp = d.offer.sdp;
             sess.isRemoteDescReady = true;
             for (const c of sess.pendingRemoteIceCandidates.splice(0)) {
               await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
@@ -6093,8 +6147,8 @@ export class P2PManager {
             this.ensureVideoTransceiversSendRecv(pc, readyStream, callIsVideo);
 
             const ans = await pc.createAnswer();
-            sess.lastSentLocalAnswerSdp = ans.sdp || '';
             await pc.setLocalDescription(ans);
+            sess.lastSentLocalAnswerSdp = ans.sdp || '';
             if (callIsVideo) {
               await this.applyGroupVideoResolutionLimit();
             }
@@ -6284,6 +6338,7 @@ export class P2PManager {
       },
       onTrackUnmute: (stream) => {
         this.attachMeshPeerAudioElement(peerNrp, stream);
+        this.refreshPeerVideoElement(peerNrp, stream);
         this.emitRemoteStreamsByNrp();
         this.emitAllCallPeers();
       },
@@ -6354,6 +6409,7 @@ export class P2PManager {
     candidate: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }
   ) {
     if (!candidate.candidate || this.endedFirestoreCallIds.has(sess.callId)) return;
+    await ensureSilentAnonymousAuth();
     const localSub = sess.role === 'caller' ? 'callerCandidates' : 'calleeCandidates';
     const arrayField = sess.role === 'caller' ? 'callerIce' : 'calleeIce';
     const plain = {
@@ -6412,6 +6468,7 @@ export class P2PManager {
 
     this.pendingMeshPeerInits.add(cleanPeer);
     try {
+      await ensureSilentAnonymousAuth();
       const callIsVideo = this.activeFirestoreCallType === 'video';
       const readyStream = await this.ensureLocalStream(callIsVideo, true);
       if (this.hasCallPeer(cleanPeer) || this.isEndingCall) return;
@@ -6461,6 +6518,7 @@ export class P2PManager {
 
     this.pendingMeshPeerInits.add(cleanTarget);
     try {
+      await ensureSilentAnonymousAuth();
       const callIsVideo = this.activeFirestoreCallType === 'video';
       const isGroup = participants.length > 2 || this.roomParticipants.length > 2;
       const readyStream = await this.ensureLocalStream(callIsVideo, isGroup);
@@ -6510,6 +6568,7 @@ export class P2PManager {
           offerToReceiveAudio: true,
           offerToReceiveVideo: callIsVideo,
         });
+        await sess.pc.setLocalDescription(offerDesc);
         const offer = { type: offerDesc.type, sdp: offerDesc.sdp || '' };
         sess.lastSentLocalOfferSdp = offer.sdp;
 
@@ -6556,8 +6615,6 @@ export class P2PManager {
         await setDoc(docRef, payload);
         sess.callDocCreated = true;
         this.attachMeshDocListeners(sess);
-
-        await sess.pc.setLocalDescription(offerDesc);
         if (callIsVideo && isGroup) {
           await this.applyGroupVideoResolutionLimit();
         }
@@ -6588,6 +6645,7 @@ export class P2PManager {
 
     this.pendingMeshPeerInits.add(callerNrp);
     try {
+      await ensureSilentAnonymousAuth();
       const callIsVideo = data.callType === 'video' || this.activeFirestoreCallType === 'video';
       const readyStream = await this.ensureLocalStream(callIsVideo, true);
       if (this.hasCallPeer(callerNrp) || this.isEndingCall) return;
@@ -6620,10 +6678,10 @@ export class P2PManager {
       try {
         sess.isSettingRemoteDesc = true;
         sess.isRemoteDescReady = false;
-        sess.lastAppliedRemoteSdp = data.offer.sdp;
         await sess.pc.setRemoteDescription(
           new RTCSessionDescription({ type: (data.offer.type || 'offer') as RTCSdpType, sdp: data.offer.sdp })
         );
+        sess.lastAppliedRemoteSdp = data.offer.sdp;
         sess.isRemoteDescReady = true;
         for (const c of sess.pendingRemoteIceCandidates.splice(0)) {
           await sess.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
@@ -6631,8 +6689,8 @@ export class P2PManager {
         this.ensureVideoTransceiversSendRecv(sess.pc, readyStream, callIsVideo);
 
         const ans = await sess.pc.createAnswer();
-        sess.lastSentLocalAnswerSdp = ans.sdp || '';
         await sess.pc.setLocalDescription(ans);
+        sess.lastSentLocalAnswerSdp = ans.sdp || '';
         if (callIsVideo) {
           await this.applyGroupVideoResolutionLimit();
         }
@@ -6782,6 +6840,7 @@ export class P2PManager {
     this.lastAppliedRemoteSdp = '';
     this.lastSentLocalOfferSdp = '';
     this.lastSentLocalAnswerSdp = '';
+    this.updateCallStageDetail('');
     this.attachStreamToRemoteAudioElement(null, 'voice');
   }
 
