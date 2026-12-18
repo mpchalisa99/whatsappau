@@ -1,4 +1,4 @@
-name: Build WhatsappAU Android APK
+ name: Build WhatsappAU Android APK
 
 on:
   push:
