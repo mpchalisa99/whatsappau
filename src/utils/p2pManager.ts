@@ -126,28 +126,31 @@ void testConnection();
 
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:free.expressturn.com:3478' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.relay.metered.ca:80' },
   {
-    urls: 'turn:free.expressturn.com:3478',
-    username: '000000002112639321',
-    credential: 'jz4e3VoO6O/htql5ufg7yHTaU/g=',
+    urls: 'turn:global.relay.metered.ca:80',
+    username: '9acccc0168d7eecbb70a4b7e',
+    credential: '74npIfm1MhgdmaAU',
   },
   {
-    urls: 'turn:free.expressturn.com:3478?transport=tcp',
-    username: '000000002112639321',
-    credential: 'jz4e3VoO6O/htql5ufg7yHTaU/g=',
+    urls: 'turn:global.relay.metered.ca:80?transport=tcp',
+    username: '9acccc0168d7eecbb70a4b7e',
+    credential: '74npIfm1MhgdmaAU',
   },
   {
-    urls: 'turn:relay1.expressturn.com:3478',
-    username: '000000002112639321',
-    credential: 'jz4e3VoO6O/htql5ufg7yHTaU/g=',
+    urls: 'turn:global.relay.metered.ca:443',
+    username: '9acccc0168d7eecbb70a4b7e',
+    credential: '74npIfm1MhgdmaAU',
   },
   {
-    urls: 'turn:relay1.expressturn.com:3478?transport=tcp',
-    username: '000000002112639321',
-    credential: 'jz4e3VoO6O/htql5ufg7yHTaU/g=',
+    urls: 'turns:global.relay.metered.ca:443?transport=tcp',
+    username: '9acccc0168d7eecbb70a4b7e',
+    credential: '74npIfm1MhgdmaAU',
   },
 ];
+
+const MAX_ICE_RESTART_ATTEMPTS = 2;
 
 export const FCM_APPS_SCRIPT_URL =
   'https://script.google.com/macros/s/AKfycbwBHp8hj6wsMyY_g4Bk7WdT-py7RuygQRb165J6fODN3ORYhaiIsR4WO_-tGe8fVn_X/exec';
@@ -210,7 +213,7 @@ interface MeshPeerSession {
   callDocCreated: boolean;
   isRemoteDescReady: boolean;
   isSettingRemoteDesc: boolean;
-  hasRun5sIceRestart: boolean;
+  iceRestartAttempts: number;
   lastAppliedRemoteSdp: string;
   lastSentLocalOfferSdp: string;
   lastSentLocalAnswerSdp: string;
@@ -287,7 +290,7 @@ export class P2PManager {
   private firestoreIceRestartTimer: any = null;
   private firestoreStatsMonitorInterval: any = null;
   private hasAlertedCallTimeout: boolean = false;
-  private hasRun5sIceRestart: boolean = false;
+  private iceRestartAttempts: number = 0;
   private localIceSentCount: number = 0;
   private localIceArrayCount: number = 0;
   private remoteIceReceivedCount: number = 0;
@@ -304,7 +307,7 @@ export class P2PManager {
   private rawProfilesDocs: Map<string, any> = new Map();
   private mergedDirectoryPeers: UserProfile[] = [];
 
-  // Multi-Peer Mesh Group Call State (up to 4 total participants)
+  // Multi-Peer Mesh Group Call State (up to 8 total participants)
   private activeRoomId: string = '';
   private roomParticipants: string[] = [];
   private extraMeshPeers: Map<string, MeshPeerSession> = new Map();
@@ -1482,6 +1485,14 @@ export class P2PManager {
 
   private startFirestoreListeners() {
     if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
+    if (!auth.currentUser) {
+      void ensureSilentAnonymousAuth().then(() => {
+        if (this.myNrp && !this.isFirestoreSignalingActive) {
+          this.startFirestoreListeners();
+        }
+      });
+      return;
+    }
     this.stopFirestoreListeners();
 
     this.isFirestoreSignalingActive = true;
@@ -2005,59 +2016,19 @@ export class P2PManager {
         this.handleRemoteUpgradedToVideo();
       }
       if (incomingRoomId && incomingParticipants.length > 0) {
-        this.syncMeshParticipantsFromRemote(this.activeRoomId || incomingRoomId, incomingParticipants);
+        this.syncMeshParticipantsFromRemote(incomingRoomId || this.activeRoomId, incomingParticipants);
       }
       if (this.incomingFirestoreCall?.callId === callId && Array.isArray(data.callerIce)) {
         this.incomingFirestoreCall.callerIce = data.callerIce;
       }
-      if (this.firestorePc && Array.isArray(data.callerIce)) {
-        this.ingestRemoteIceArray(this.firestorePc, data.callerIce);
-      }
-      if (
-        this.firestorePc &&
-        offerObj.sdp !== this.lastAppliedRemoteSdp &&
-        offerObj.sdp !== this.lastSentLocalOfferSdp &&
-        this.firestorePc.signalingState !== 'closed' &&
-        !this.isSettingRemoteDesc
-      ) {
-        try {
-          this.isSettingRemoteDesc = true;
-          this.isRemoteDescReady = false;
-          if (this.firestorePc.signalingState !== 'stable') {
-            await this.firestorePc.setLocalDescription({ type: 'rollback' });
-          }
-          this.lastAppliedRemoteSdp = offerObj.sdp;
-          await this.firestorePc.setRemoteDescription(new RTCSessionDescription(offerObj));
-          this.isRemoteDescReady = true;
-          await this.flushPendingRemoteIceCandidates(this.firestorePc);
-          const reOfferIsVideo = data.callType === 'video' || this.activeFirestoreCallType === 'video';
-          const readyStream = await this.ensureLocalStream(
-            reOfferIsVideo,
-            this.roomParticipants.length > 2
-          );
-          this.ensureVideoTransceiversSendRecv(this.firestorePc, readyStream, reOfferIsVideo);
-          const answerDesc = await this.firestorePc.createAnswer();
-          this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
-          await this.firestorePc.setLocalDescription(answerDesc);
-          if (this.roomParticipants.length > 2 && reOfferIsVideo) {
-            await this.applyGroupVideoResolutionLimit();
-          }
-          await updateDoc(doc(db, 'waau_calls', callId), {
-            answer: { type: answerDesc.type, sdp: answerDesc.sdp || '' },
-            renegotiateBy: this.myNrp,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          console.error('Error handling re-offer on callee:', err);
-        } finally {
-          this.isSettingRemoteDesc = false;
-        }
+      // Once firestorePc is created, subscribeToFirestoreCallDoc handles all SDP updates & ICE
+      if (this.firestorePc) {
+        return;
       }
       return;
     }
 
-    // Mesh Group Auto-Accept: If we are in an active call/room and receive an offer from a peer in the same room,
-    // NEVER show "Berdering..." and NEVER reject as busy — auto-accept & answer silently in the background.
+    // Group call auto-accept: if already in an active call session in the same room, answer silently
     const isInActiveCallSession = Boolean(
       this.localStream || this.firestorePc || this.activeCallPeerNrp || this.callAnsweredAt > 0
     );
@@ -2093,8 +2064,8 @@ export class P2PManager {
 
     this.incomingFirestoreCall = {
       callId,
-      roomId: typeof data.roomId === 'string' ? data.roomId : undefined,
-      participants: Array.isArray(data.participants) ? data.participants : undefined,
+      roomId: incomingRoomId || undefined,
+      participants: incomingParticipants.length > 0 ? incomingParticipants : undefined,
       callerNrp,
       callerName,
       callerRank,
@@ -2110,7 +2081,7 @@ export class P2PManager {
     this.primaryPeerCallStatus = 'ringing';
     if (incomingRoomId) {
       this.activeRoomId = incomingRoomId;
-      this.startRoomPeersListener(incomingRoomId);
+      this.startRoomPeersListener(this.activeRoomId);
     }
     if (incomingParticipants.length > 0) {
       this.roomParticipants = incomingParticipants;
@@ -2213,7 +2184,6 @@ export class P2PManager {
           this.handleRemoteUpgradedToVideo();
         }
 
-        // Handle room participant expansion (mesh up to 4 people)
         if (data.roomId && Array.isArray(data.participants)) {
           this.syncMeshParticipantsFromRemote(data.roomId, data.participants);
         }
@@ -2231,13 +2201,12 @@ export class P2PManager {
         // Handle incoming remote ANSWER (initial or renegotiated)
         if (
           pc &&
-          pc.signalingState !== 'closed' &&
+          pc.signalingState === 'have-local-offer' &&
           data.answer &&
           typeof data.answer.sdp === 'string' &&
           data.answer.sdp.length > 0 &&
           data.answer.sdp !== this.lastAppliedRemoteSdp &&
           data.answer.sdp !== this.lastSentLocalAnswerSdp &&
-          (!pc.currentRemoteDescription || pc.signalingState === 'have-local-offer') &&
           !this.isSettingRemoteDesc
         ) {
           try {
@@ -2247,8 +2216,8 @@ export class P2PManager {
               type: (data.answer.type || 'answer') as RTCSdpType,
               sdp: data.answer.sdp,
             };
-            this.lastAppliedRemoteSdp = answerObj.sdp;
             await pc.setRemoteDescription(new RTCSessionDescription(answerObj));
+            this.lastAppliedRemoteSdp = answerObj.sdp;
             this.isRemoteDescReady = true;
             await this.flushPendingRemoteIceCandidates(pc);
 
@@ -2297,8 +2266,8 @@ export class P2PManager {
               type: (data.offer.type || 'offer') as RTCSdpType,
               sdp: data.offer.sdp,
             };
-            this.lastAppliedRemoteSdp = offerObj.sdp;
             await pc.setRemoteDescription(new RTCSessionDescription(offerObj));
+            this.lastAppliedRemoteSdp = offerObj.sdp;
             this.isRemoteDescReady = true;
             await this.flushPendingRemoteIceCandidates(pc);
             const reOfferIsVideo =
@@ -2309,8 +2278,8 @@ export class P2PManager {
             );
             this.ensureVideoTransceiversSendRecv(pc, readyStream, reOfferIsVideo);
             const answerDesc = await pc.createAnswer();
-            this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
             await pc.setLocalDescription(answerDesc);
+            this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
             if (this.roomParticipants.length > 2 && reOfferIsVideo) {
               await this.applyGroupVideoResolutionLimit();
             }
@@ -2453,6 +2422,7 @@ export class P2PManager {
     candidate: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }
   ) {
     if (!candidate.candidate || this.endedFirestoreCallIds.has(callId)) return;
+    await ensureSilentAnonymousAuth();
     const localSubcollection = role === 'caller' ? 'callerCandidates' : 'calleeCandidates';
     const arrayField = role === 'caller' ? 'callerIce' : 'calleeIce';
 
@@ -2511,9 +2481,9 @@ export class P2PManager {
   }
 
   public isIncomingGroupCall(): boolean {
-    return (
+    return Boolean(
       (this.incomingFirestoreCall?.participants?.length || 0) > 2 ||
-      this.roomParticipants.length > 2
+        this.roomParticipants.length > 2
     );
   }
 
@@ -2716,7 +2686,7 @@ export class P2PManager {
       iceTransportPolicy: 'all',
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
-      iceCandidatePoolSize: 10,
+      iceCandidatePoolSize: 4,
     });
 
     // Attach all local audio & video tracks BEFORE creating Offer/Answer
@@ -2827,7 +2797,7 @@ export class P2PManager {
     this.isRemoteDescReady = false;
     this.isSettingRemoteDesc = false;
     this.hasAlertedCallTimeout = false;
-    this.hasRun5sIceRestart = false;
+    this.iceRestartAttempts = 0;
     this.localIceSentCount = 0;
     this.localIceArrayCount = 0;
     this.remoteIceReceivedCount = 0;
@@ -2875,6 +2845,7 @@ export class P2PManager {
       },
       onTrackUnmute: (stream) => {
         this.attachStreamToRemoteAudioElement(stream, this.activeFirestoreCallType);
+        this.refreshPeerVideoElement(cleanPeer, stream);
         this.emitRemoteStreamsByNrp();
         this.onRemoteStreamCallback?.(stream);
         this.emitAllCallPeers();
@@ -2934,6 +2905,7 @@ export class P2PManager {
       soundManager.stopAllRingtones();
       if (this.remoteStream) {
         this.attachStreamToRemoteAudioElement(this.remoteStream, this.activeFirestoreCallType);
+        this.refreshPeerVideoElement(normalizeNrp(peerNrp), this.remoteStream);
         this.onRemoteStreamCallback?.(this.remoteStream);
       }
       console.log('Firestore WebRTC ICE connected/completed for NRP:', peerNrp, {
@@ -2987,30 +2959,47 @@ export class P2PManager {
       }
     }, 500);
 
-    // 5-second automatic restartIce() if still stuck in 'checking'
-    this.firestoreIceRestartTimer = setTimeout(() => {
-      this.firestoreIceRestartTimer = null;
-      if (
-        this.firestorePc !== pc ||
-        this.isEndingCall ||
-        this.isMediaActuallyConnected ||
-        this.hasRun5sIceRestart
-      ) {
-        return;
+    // 6-second automatic restartIce() fallback if still in 'checking', 'failed', or 'new' (max 2 attempts)
+    const scheduleIceRestartCheck = () => {
+      if (this.firestoreIceRestartTimer) {
+        clearTimeout(this.firestoreIceRestartTimer);
       }
-      if (pc.iceConnectionState === 'checking' || pc.iceConnectionState === 'new') {
-        this.hasRun5sIceRestart = true;
-        console.warn('WebRTC stuck at checking at 5s -> calling pc.restartIce()');
-        try {
-          if (typeof (pc as any).restartIce === 'function') {
-            (pc as any).restartIce();
-          }
-        } catch (e) {}
-        if (this.firestoreCallRole === 'caller' && pc.signalingState === 'stable') {
-          void this.triggerFirestoreIceRestart(pc);
+      this.firestoreIceRestartTimer = setTimeout(() => {
+        this.firestoreIceRestartTimer = null;
+        if (
+          this.firestorePc !== pc ||
+          this.isEndingCall ||
+          this.isMediaActuallyConnected ||
+          !this.callAnsweredAt ||
+          this.iceRestartAttempts >= MAX_ICE_RESTART_ATTEMPTS
+        ) {
+          return;
         }
-      }
-    }, 5000);
+        if (
+          pc.iceConnectionState === 'checking' ||
+          pc.iceConnectionState === 'failed' ||
+          pc.iceConnectionState === 'new'
+        ) {
+          this.iceRestartAttempts += 1;
+          console.warn(
+            `WebRTC stuck at 6s -> calling pc.restartIce() (attempt ${this.iceRestartAttempts}/${MAX_ICE_RESTART_ATTEMPTS})`,
+            pc.iceConnectionState
+          );
+          try {
+            if (typeof (pc as any).restartIce === 'function') {
+              (pc as any).restartIce();
+            }
+          } catch (e) {}
+          if (this.firestoreCallRole === 'caller' && pc.signalingState === 'stable') {
+            void this.triggerFirestoreIceRestart(pc);
+          }
+          if (this.iceRestartAttempts < MAX_ICE_RESTART_ATTEMPTS) {
+            scheduleIceRestartCheck();
+          }
+        }
+      }, 6000);
+    };
+    scheduleIceRestartCheck();
 
     // 15-second diagnostic alert if still stuck connecting after answering
     this.firestoreConnectWatchdogTimer = setTimeout(async () => {
@@ -3019,6 +3008,7 @@ export class P2PManager {
         this.firestorePc !== pc ||
         this.isEndingCall ||
         this.isMediaActuallyConnected ||
+        !this.callAnsweredAt ||
         this.hasAlertedCallTimeout
       ) {
         return;
@@ -3077,18 +3067,18 @@ export class P2PManager {
     }
 
     if (ice === 'failed' || conn === 'failed') {
-      try {
-        if (typeof (pc as any).restartIce === 'function') {
-          (pc as any).restartIce();
-        }
-      } catch (e) {}
-      if (!this.iceRestartTried) {
-        this.iceRestartTried = true;
+      if (this.iceRestartAttempts < MAX_ICE_RESTART_ATTEMPTS) {
+        this.iceRestartAttempts += 1;
+        try {
+          if (typeof (pc as any).restartIce === 'function') {
+            (pc as any).restartIce();
+          }
+        } catch (e) {}
         void this.triggerFirestoreIceRestart(pc);
       }
     } else if (ice === 'disconnected' || conn === 'disconnected') {
-      if (!this.iceRestartTried) {
-        this.iceRestartTried = true;
+      if (this.iceRestartAttempts < MAX_ICE_RESTART_ATTEMPTS) {
+        this.iceRestartAttempts += 1;
         void this.triggerFirestoreIceRestart(pc);
       }
     }
@@ -3123,8 +3113,8 @@ export class P2PManager {
       }
       const offerDesc = await pc.createOffer({ iceRestart: true });
       if (this.firestoreCallRole === 'caller') {
-        this.lastSentLocalOfferSdp = offerDesc.sdp || '';
         await pc.setLocalDescription(offerDesc);
+        this.lastSentLocalOfferSdp = offerDesc.sdp || '';
         await updateDoc(doc(db, 'waau_calls', this.activeFirestoreCallId), {
           offer: { type: offerDesc.type, sdp: offerDesc.sdp || '' },
           renegotiateBy: this.myNrp,
@@ -3137,6 +3127,7 @@ export class P2PManager {
   }
 
   private async answerFirestoreCall(callId: string, stream: MediaStream) {
+    await ensureSilentAnonymousAuth();
     let incoming = this.incomingFirestoreCall;
     if (!incoming || incoming.callId !== callId) {
       // Fallback: fetch latest call document from Firestore if needed
@@ -3187,14 +3178,14 @@ export class P2PManager {
     } else {
       this.roomParticipants = [incoming.callerNrp, this.myNrp];
     }
-    this.startRoomPeersListener(this.activeRoomId);
 
     const isVideoCall = incoming.callType === 'video';
     const isGroupCall = this.roomParticipants.length > 2;
-    const readyStream = await this.ensureLocalStream(isVideoCall, isGroupCall);
-    if (this.isEndingCall) return;
+    this.startRoomPeersListener(this.activeRoomId);
 
-    // Attach pc (including onicecandidate) & Firestore listeners BEFORE setRemoteDescription / setLocalDescription
+    const readyStream = await this.ensureLocalStream(isVideoCall, isGroupCall);
+    if (this.isEndingCall || this.activeFirestoreCallId !== callId) return;
+
     const pc = this.createFirestorePeerConnection(
       callId,
       incoming.callerNrp,
@@ -3202,9 +3193,7 @@ export class P2PManager {
       incoming.callType,
       'callee'
     );
-
-    this.subscribeToFirestoreCallDoc(callId, incoming.callerNrp, 'callee');
-    this.subscribeToFirestoreCandidates(callId, 'callee');
+    this.incomingFirestoreCall = null;
 
     if (Array.isArray(incoming.callerIce)) {
       this.ingestRemoteIceArray(pc, incoming.callerIce);
@@ -3213,53 +3202,67 @@ export class P2PManager {
     try {
       this.isSettingRemoteDesc = true;
       this.isRemoteDescReady = false;
-      this.lastAppliedRemoteSdp = incoming.offer.sdp;
+      this.subscribeToFirestoreCandidates(callId, 'callee');
       await pc.setRemoteDescription(new RTCSessionDescription(incoming.offer));
+      this.lastAppliedRemoteSdp = incoming.offer.sdp;
       this.isRemoteDescReady = true;
       await this.flushPendingRemoteIceCandidates(pc);
+      this.subscribeToFirestoreCallDoc(callId, incoming.callerNrp, 'callee');
 
       this.ensureVideoTransceiversSendRecv(pc, readyStream, isVideoCall);
-
       const answerDesc = await pc.createAnswer();
-      this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
       await pc.setLocalDescription(answerDesc);
-
+      this.lastSentLocalAnswerSdp = answerDesc.sdp || '';
       if (isGroupCall && isVideoCall) {
         await this.applyGroupVideoResolutionLimit();
       }
 
-      // Pure JSON plain object { type, sdp }
-      const answer = {
-        type: answerDesc.type,
-        sdp: answerDesc.sdp || '',
-      };
-
-      const callDocRef = doc(db, 'waau_calls', callId);
-      await updateDoc(callDocRef, {
-        answer,
+      await updateDoc(doc(db, 'waau_calls', callId), {
+        answer: { type: answerDesc.type, sdp: answerDesc.sdp || '' },
         status: 'answered',
         updatedAt: serverTimestamp(),
       });
 
-      this.incomingFirestoreCall = null;
+      await this.flushBufferedLocalIceCandidates(callId, 'callee');
       this.startFirestoreConnectMonitor(pc, incoming.callerNrp);
       this.evaluateFirestorePcState(pc, incoming.callerNrp);
       this.emitAllCallPeers();
-
-      // Drain any queued mesh room invites and initiate connections to other room participants
       if (this.activeRoomId && this.roomParticipants.length > 2) {
         this.syncMeshParticipantsFromRemote(this.activeRoomId, this.roomParticipants);
       }
       this.drainQueuedMeshInvites();
-    } catch (error) {
-      try {
-        handleFirestoreError(error, OperationType.UPDATE, `waau_calls/${callId}`);
-      } catch (e) {
-        console.error('Failed answering Firestore call:', e);
+    } catch (err) {
+      console.error('Error answering Firestore call:', err);
+      if (!this.isEndingCall) {
+        this.handleRemoteCallTerminated(incoming.callerNrp);
       }
     } finally {
       this.isSettingRemoteDesc = false;
     }
+  }
+
+  public getCallFailureReason(): string {
+    if (this.isMediaActuallyConnected || this.isEndingCall) return '';
+    const pc = this.firestorePc;
+    if (!pc) {
+      return this.firestoreCallRole === 'caller' ? 'Menunggu Answer' : 'ICE: connecting';
+    }
+    const hasRemoteDesc = Boolean(pc.currentRemoteDescription || pc.remoteDescription);
+    if (this.firestoreCallRole === 'caller' && !hasRemoteDesc) {
+      return 'Menunggu Answer';
+    }
+    const ice = pc.iceConnectionState;
+    const conn = pc.connectionState;
+    if (ice === 'failed' || conn === 'failed') {
+      return 'ICE: failed';
+    }
+    if (ice === 'disconnected' || conn === 'disconnected') {
+      return 'ICE: disconnected';
+    }
+    if ((ice === 'checking' || ice === 'new') && !this.hasLocalRelayCandidate && !this.hasRemoteRelayCandidate) {
+      return 'TURN timeout';
+    }
+    return `ICE: ${ice}`;
   }
 
   private async deleteFirestoreCall(callId: string): Promise<void> {
@@ -3383,7 +3386,7 @@ export class P2PManager {
         iceTransportPolicy: 'all',
         bundlePolicy: 'max-bundle',
         rtcpMuxPolicy: 'require',
-        iceCandidatePoolSize: 10,
+        iceCandidatePoolSize: 4,
       },
     });
     this.peerRef.current = peer;
@@ -5302,11 +5305,10 @@ export class P2PManager {
     }
 
     const callId = `call_${this.myNrp}_${cleanNrp}_${Date.now()}`.slice(0, 120);
-    if (!this.activeRoomId) {
-      this.activeRoomId = `room_${Date.now()}_${this.myNrp}`;
-    }
+    const roomId = `room_${Date.now()}_${this.myNrp}`;
+    this.activeRoomId = roomId;
     this.roomParticipants = [this.myNrp, cleanNrp];
-    this.startRoomPeersListener(this.activeRoomId);
+    this.startRoomPeersListener(roomId);
     this.activeFirestoreCallId = callId;
     this.activeFirestoreCallType = type;
     this.firestoreCallRole = 'caller';
@@ -5315,29 +5317,25 @@ export class P2PManager {
     this.bufferedLocalIceCandidates = [];
     this.emitAllCallPeers();
 
-    const readyStream = await this.ensureLocalStream(type === 'video', false);
-    if (this.isEndingCall) return;
-
-    const pc = this.createFirestorePeerConnection(callId, cleanNrp, readyStream, type, 'caller');
-    this.ensureVideoTransceiversSendRecv(pc, readyStream, type === 'video');
-
     try {
+      await ensureSilentAnonymousAuth();
+      const readyStream = await this.ensureLocalStream(type === 'video', false);
+      if (this.isEndingCall || this.activeFirestoreCallId !== callId) return;
+
+      const pc = this.createFirestorePeerConnection(callId, cleanNrp, readyStream, type, 'caller');
+      this.ensureVideoTransceiversSendRecv(pc, readyStream, type === 'video');
+
       const offerDesc = await pc.createOffer({
         offerToReceiveAudio: true,
         offerToReceiveVideo: type === 'video',
       });
-      if (this.firestorePc !== pc || this.isEndingCall) return;
-
-      // Pure JSON plain object { type, sdp }
-      const offer = {
-        type: offerDesc.type,
-        sdp: offerDesc.sdp || '',
-      };
+      await pc.setLocalDescription(offerDesc);
+      const offer = { type: offerDesc.type, sdp: offerDesc.sdp || '' };
       this.lastSentLocalOfferSdp = offer.sdp;
 
       const callPayload: Record<string, any> = {
         callId,
-        roomId: this.activeRoomId,
+        roomId,
         participants: this.roomParticipants,
         callerNrp: this.myNrp,
         calleeNrp: cleanNrp,
@@ -5355,21 +5353,19 @@ export class P2PManager {
         callPayload.callerAvatar = this.myProfile.avatar;
       }
 
-      // Create waau_calls doc and attach listeners BEFORE setLocalDescription()
+      // Write doc BEFORE subscribing to onSnapshot so caller doesn't see !snap.exists() prematurely
       await setDoc(doc(db, 'waau_calls', callId), callPayload);
       this.callDocCreated = true;
 
       this.subscribeToFirestoreCallDoc(callId, cleanNrp, 'caller');
       this.subscribeToFirestoreCandidates(callId, 'caller');
-
-      if (this.firestorePc !== pc || this.isEndingCall) return;
-      await pc.setLocalDescription(offerDesc);
       await this.flushBufferedLocalIceCandidates(callId, 'caller');
+      this.startFirestoreConnectMonitor(pc, cleanNrp);
     } catch (error) {
       try {
         handleFirestoreError(error, OperationType.CREATE, `waau_calls/${callId}`);
       } catch (e) {
-        console.error('Failed creating Firestore call offer:', e);
+        console.error('Failed creating Firestore WebRTC call:', e);
       }
       if (!this.isEndingCall) {
         this.handleRemoteCallTerminated(cleanNrp);
@@ -5416,9 +5412,12 @@ export class P2PManager {
     this.startFirestoreListeners();
     this.ensureConnected();
     if (this.myNrp && /^[0-9]{6}$/.test(this.myNrp)) {
-      void getDocs(
-        query(collection(db, 'waau_calls'), where('calleeNrp', '==', this.myNrp), limit(10))
-      )
+      void ensureSilentAnonymousAuth()
+        .then(() =>
+          getDocs(
+            query(collection(db, 'waau_calls'), where('calleeNrp', '==', this.myNrp), limit(10))
+          )
+        )
         .then((snap) => {
           if (!this.pendingAnswerStream || this.incomingFirestoreCall || this.firestorePc) return;
           const ringingDoc = snap.docs.find((d) => d.data()?.status === 'ringing' && d.data()?.offer?.sdp);
@@ -5648,6 +5647,7 @@ export class P2PManager {
     const set = new Set<string>();
     if (this.myNrp) set.add(this.myNrp);
     if (this.activeCallPeerNrp) set.add(normalizeNrp(this.activeCallPeerNrp));
+    this.roomParticipants.forEach((n) => set.add(normalizeNrp(n)));
     this.extraMeshPeers.forEach((_v, k) => set.add(normalizeNrp(k)));
     return Array.from(set).filter((n) => /^[0-9]{6}$/.test(n));
   }
@@ -5684,27 +5684,34 @@ export class P2PManager {
     if (participantCount <= 2) return;
 
     this.hasAppliedGroupVideoConstraint = true;
+    const isLargeGroup = participantCount >= 5;
+    const targetTier = isLargeGroup ? 2 : 1;
+    const targetWidth = isLargeGroup ? 320 : 480;
+    const targetHeight = isLargeGroup ? 240 : 360;
+    const targetFps = isLargeGroup ? 12 : 15;
+    const targetBitrate = isLargeGroup ? 140000 : 250000;
+
     for (const track of this.localStream.getVideoTracks()) {
       if (
         track.readyState !== 'live' ||
         typeof track.applyConstraints !== 'function' ||
-        (track as any).__waauGroupConstraintApplied
+        (track as any).__waauGroupTier >= targetTier
       ) {
         continue;
       }
-      (track as any).__waauGroupConstraintApplied = true;
+      (track as any).__waauGroupTier = targetTier;
       try {
         await track.applyConstraints({
-          width: { ideal: 480, max: 480 },
-          height: { ideal: 360, max: 360 },
-          frameRate: { ideal: 15, max: 15 },
+          width: { ideal: targetWidth, max: targetWidth },
+          height: { ideal: targetHeight, max: targetHeight },
+          frameRate: { ideal: targetFps, max: targetFps },
         });
       } catch {
         try {
           await track.applyConstraints({
-            width: { ideal: 480 },
-            height: { ideal: 360 },
-            frameRate: { ideal: 15 },
+            width: { ideal: targetWidth },
+            height: { ideal: targetHeight },
+            frameRate: { ideal: targetFps },
           });
         } catch {}
       }
@@ -5721,8 +5728,8 @@ export class P2PManager {
           }
           params.encodings = params.encodings.map((enc) => ({
             ...enc,
-            maxBitrate: 250000,
-            maxFramerate: 15,
+            maxBitrate: targetBitrate,
+            maxFramerate: targetFps,
           }));
           await sender.setParameters(params).catch(() => {});
         } catch {}
@@ -5862,7 +5869,7 @@ export class P2PManager {
       query(
         collection(db, 'waau_calls', roomId, 'peers'),
         where('roomId', '==', roomId),
-        limit(20)
+        limit(50)
       ),
       (snapshot) => {
         if (this.isEndingCall || this.activeRoomId !== roomId) return;
@@ -5919,10 +5926,6 @@ export class P2PManager {
 
   private syncMeshParticipantsFromRemote(roomId: string, participants: string[]) {
     if (!roomId || !Array.isArray(participants)) return;
-    if (!this.activeRoomId) this.activeRoomId = roomId;
-    if (this.activeRoomId !== roomId) return;
-
-    this.startRoomPeersListener(roomId);
 
     const cleanList = Array.from(
       new Set(
@@ -5931,6 +5934,11 @@ export class P2PManager {
           .filter((n) => /^[0-9]{6}$/.test(n))
       )
     ).slice(0, 4);
+
+    if (!this.activeRoomId) this.activeRoomId = roomId;
+    if (this.activeRoomId !== roomId) return;
+
+    this.startRoomPeersListener(roomId);
     this.roomParticipants = cleanList;
 
     // Preserve first peer's remoteStream into remoteStreamsByNrp when upgrading 1-on-1 -> group
@@ -5939,12 +5947,6 @@ export class P2PManager {
       if (cleanPrimary && !this.remoteStreamsByNrp[cleanPrimary]) {
         this.remoteStreamsByNrp[cleanPrimary] = this.remoteStream;
       }
-    }
-
-    if (cleanList.length > 2) {
-      void this.applyGroupVideoResolutionLimit();
-      this.emitRemoteStreamsByNrp();
-      this.emitAllCallPeers();
     }
 
     if (this.isEndingCall || (!this.localStream && !this.firestorePc && !this.activeCallPeerNrp)) return;
@@ -6051,19 +6053,19 @@ export class P2PManager {
           d.answer?.sdp &&
           d.answer.sdp !== sess.lastAppliedRemoteSdp &&
           d.answer.sdp !== sess.lastSentLocalAnswerSdp &&
-          (!pc.currentRemoteDescription || pc.signalingState === 'have-local-offer') &&
+          pc.signalingState === 'have-local-offer' &&
           !sess.isSettingRemoteDesc
         ) {
           try {
             sess.isSettingRemoteDesc = true;
             sess.isRemoteDescReady = false;
-            sess.lastAppliedRemoteSdp = d.answer.sdp;
             await pc.setRemoteDescription(
               new RTCSessionDescription({
                 type: (d.answer.type || 'answer') as RTCSdpType,
                 sdp: d.answer.sdp,
               })
             );
+            sess.lastAppliedRemoteSdp = d.answer.sdp;
             sess.isRemoteDescReady = true;
             for (const c of sess.pendingRemoteIceCandidates.splice(0)) {
               await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
@@ -6097,13 +6099,13 @@ export class P2PManager {
             if (pc.signalingState !== 'stable') {
               await pc.setLocalDescription({ type: 'rollback' });
             }
-            sess.lastAppliedRemoteSdp = d.offer.sdp;
             await pc.setRemoteDescription(
               new RTCSessionDescription({
                 type: (d.offer.type || 'offer') as RTCSdpType,
                 sdp: d.offer.sdp,
               })
             );
+            sess.lastAppliedRemoteSdp = d.offer.sdp;
             sess.isRemoteDescReady = true;
             for (const c of sess.pendingRemoteIceCandidates.splice(0)) {
               await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
@@ -6111,8 +6113,8 @@ export class P2PManager {
             this.ensureVideoTransceiversSendRecv(pc, readyStream, callIsVideo);
 
             const ans = await pc.createAnswer();
-            sess.lastSentLocalAnswerSdp = ans.sdp || '';
             await pc.setLocalDescription(ans);
+            sess.lastSentLocalAnswerSdp = ans.sdp || '';
             if (callIsVideo) {
               await this.applyGroupVideoResolutionLimit();
             }
@@ -6205,42 +6207,51 @@ export class P2PManager {
       }
     }, 500);
 
-    sess.iceRestartTimer = setTimeout(async () => {
-      sess.iceRestartTimer = null;
-      if (
-        this.extraMeshPeers.get(sess.peerNrp) !== sess ||
-        this.isEndingCall ||
-        sess.status === 'connected' ||
-        sess.hasRun5sIceRestart
-      ) {
-        return;
+    const scheduleMeshIceRestartCheck = () => {
+      if (sess.iceRestartTimer) {
+        clearTimeout(sess.iceRestartTimer);
       }
-      const ice = sess.pc.iceConnectionState;
-      if (ice === 'checking' || ice === 'new' || ice === 'disconnected' || ice === 'failed') {
-        sess.hasRun5sIceRestart = true;
-        try {
-          if (typeof (sess.pc as any).restartIce === 'function') {
-            (sess.pc as any).restartIce();
-          }
-        } catch {}
+      sess.iceRestartTimer = setTimeout(async () => {
+        sess.iceRestartTimer = null;
         if (
-          sess.role === 'caller' &&
-          sess.pc.signalingState === 'stable' &&
-          sess.callDocCreated
+          this.extraMeshPeers.get(sess.peerNrp) !== sess ||
+          this.isEndingCall ||
+          sess.status === 'connected' ||
+          sess.iceRestartAttempts >= MAX_ICE_RESTART_ATTEMPTS
         ) {
-          try {
-            const restartOffer = await sess.pc.createOffer({ iceRestart: true });
-            sess.lastSentLocalOfferSdp = restartOffer.sdp || '';
-            await sess.pc.setLocalDescription(restartOffer);
-            await updateDoc(sess.docRef, {
-              offer: { type: restartOffer.type, sdp: restartOffer.sdp || '' },
-              renegotiateBy: this.myNrp,
-              updatedAt: serverTimestamp(),
-            });
-          } catch {}
+          return;
         }
-      }
-    }, 5000);
+        const ice = sess.pc.iceConnectionState;
+        if (ice === 'checking' || ice === 'new' || ice === 'disconnected' || ice === 'failed') {
+          sess.iceRestartAttempts += 1;
+          try {
+            if (typeof (sess.pc as any).restartIce === 'function') {
+              (sess.pc as any).restartIce();
+            }
+          } catch {}
+          if (
+            sess.role === 'caller' &&
+            sess.pc.signalingState === 'stable' &&
+            sess.callDocCreated
+          ) {
+            try {
+              const restartOffer = await sess.pc.createOffer({ iceRestart: true });
+              await sess.pc.setLocalDescription(restartOffer);
+              sess.lastSentLocalOfferSdp = restartOffer.sdp || '';
+              await updateDoc(sess.docRef, {
+                offer: { type: restartOffer.type, sdp: restartOffer.sdp || '' },
+                renegotiateBy: this.myNrp,
+                updatedAt: serverTimestamp(),
+              });
+            } catch {}
+          }
+          if (sess.iceRestartAttempts < MAX_ICE_RESTART_ATTEMPTS) {
+            scheduleMeshIceRestartCheck();
+          }
+        }
+      }, 6000);
+    };
+    scheduleMeshIceRestartCheck();
   }
 
   private createMeshSessionPeerConnection(
@@ -6302,6 +6313,7 @@ export class P2PManager {
       },
       onTrackUnmute: (stream) => {
         this.attachMeshPeerAudioElement(peerNrp, stream);
+        this.refreshPeerVideoElement(peerNrp, stream);
         this.emitRemoteStreamsByNrp();
         this.emitAllCallPeers();
       },
@@ -6340,7 +6352,7 @@ export class P2PManager {
       callDocCreated: false,
       isRemoteDescReady: false,
       isSettingRemoteDesc: false,
-      hasRun5sIceRestart: false,
+      iceRestartAttempts: 0,
       lastAppliedRemoteSdp: '',
       lastSentLocalOfferSdp: '',
       lastSentLocalAnswerSdp: '',
@@ -6372,6 +6384,7 @@ export class P2PManager {
     candidate: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }
   ) {
     if (!candidate.candidate || this.endedFirestoreCallIds.has(sess.callId)) return;
+    await ensureSilentAnonymousAuth();
     const localSub = sess.role === 'caller' ? 'callerCandidates' : 'calleeCandidates';
     const arrayField = sess.role === 'caller' ? 'callerIce' : 'calleeIce';
     const plain = {
@@ -6430,6 +6443,7 @@ export class P2PManager {
 
     this.pendingMeshPeerInits.add(cleanPeer);
     try {
+      await ensureSilentAnonymousAuth();
       const callIsVideo = this.activeFirestoreCallType === 'video';
       const readyStream = await this.ensureLocalStream(callIsVideo, true);
       if (this.hasCallPeer(cleanPeer) || this.isEndingCall) return;
@@ -6479,6 +6493,7 @@ export class P2PManager {
 
     this.pendingMeshPeerInits.add(cleanTarget);
     try {
+      await ensureSilentAnonymousAuth();
       const callIsVideo = this.activeFirestoreCallType === 'video';
       const isGroup = participants.length > 2 || this.roomParticipants.length > 2;
       const readyStream = await this.ensureLocalStream(callIsVideo, isGroup);
@@ -6528,6 +6543,7 @@ export class P2PManager {
           offerToReceiveAudio: true,
           offerToReceiveVideo: callIsVideo,
         });
+        await sess.pc.setLocalDescription(offerDesc);
         const offer = { type: offerDesc.type, sdp: offerDesc.sdp || '' };
         sess.lastSentLocalOfferSdp = offer.sdp;
 
@@ -6537,7 +6553,7 @@ export class P2PManager {
               roomId,
               fromNrp,
               toNrp,
-              participants: participants.slice(0, 4),
+              participants: participants.slice(0, 8),
               callerNrp: this.myNrp,
               calleeNrp: cleanTarget,
               callerName: (this.myProfile?.name || `Prajurit (${this.myNrp})`).slice(0, 100),
@@ -6553,7 +6569,7 @@ export class P2PManager {
           : {
               callId,
               roomId,
-              participants: participants.slice(0, 4),
+              participants: participants.slice(0, 8),
               callerNrp: this.myNrp,
               calleeNrp: cleanTarget,
               callerName: (this.myProfile?.name || `Prajurit (${this.myNrp})`).slice(0, 100),
@@ -6574,8 +6590,6 @@ export class P2PManager {
         await setDoc(docRef, payload);
         sess.callDocCreated = true;
         this.attachMeshDocListeners(sess);
-
-        await sess.pc.setLocalDescription(offerDesc);
         if (callIsVideo && isGroup) {
           await this.applyGroupVideoResolutionLimit();
         }
@@ -6606,6 +6620,7 @@ export class P2PManager {
 
     this.pendingMeshPeerInits.add(callerNrp);
     try {
+      await ensureSilentAnonymousAuth();
       const callIsVideo = data.callType === 'video' || this.activeFirestoreCallType === 'video';
       const readyStream = await this.ensureLocalStream(callIsVideo, true);
       if (this.hasCallPeer(callerNrp) || this.isEndingCall) return;
@@ -6638,10 +6653,10 @@ export class P2PManager {
       try {
         sess.isSettingRemoteDesc = true;
         sess.isRemoteDescReady = false;
-        sess.lastAppliedRemoteSdp = data.offer.sdp;
         await sess.pc.setRemoteDescription(
           new RTCSessionDescription({ type: (data.offer.type || 'offer') as RTCSdpType, sdp: data.offer.sdp })
         );
+        sess.lastAppliedRemoteSdp = data.offer.sdp;
         sess.isRemoteDescReady = true;
         for (const c of sess.pendingRemoteIceCandidates.splice(0)) {
           await sess.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
@@ -6649,8 +6664,8 @@ export class P2PManager {
         this.ensureVideoTransceiversSendRecv(sess.pc, readyStream, callIsVideo);
 
         const ans = await sess.pc.createAnswer();
-        sess.lastSentLocalAnswerSdp = ans.sdp || '';
         await sess.pc.setLocalDescription(ans);
+        sess.lastSentLocalAnswerSdp = ans.sdp || '';
         if (callIsVideo) {
           await this.applyGroupVideoResolutionLimit();
         }
@@ -6679,63 +6694,58 @@ export class P2PManager {
     if (!cleanTarget || !/^[0-9]{6}$/.test(cleanTarget) || cleanTarget === this.myNrp) {
       return { ok: false, error: 'NRP peserta tidak valid.' };
     }
-    if (this.hasCallPeer(cleanTarget)) {
-      return { ok: false, error: 'Peserta sudah terhubung dalam panggilan ini.' };
+    if (this.hasCallPeer(cleanTarget) || this.roomParticipants.includes(cleanTarget)) {
+      return { ok: false, error: 'Peserta sudah ada dalam panggilan ini.' };
     }
     const currentNrps = this.getActiveCallParticipantNrps();
     if (currentNrps.length >= 4) {
       return { ok: false, error: 'Maksimal 4 peserta dalam satu ruang panggilan.' };
     }
-    if (!this.localStream) {
+    if (!this.localStream && !this.firestorePc && !this.activeCallPeerNrp) {
       return { ok: false, error: 'Panggilan belum aktif.' };
     }
 
-    if (!this.activeRoomId) {
-      this.activeRoomId = `room_${Date.now()}_${this.myNrp}`;
-    }
-    this.startRoomPeersListener(this.activeRoomId);
+    const roomId = this.activeRoomId || `room_${Date.now()}_${this.myNrp}`;
+    this.activeRoomId = roomId;
+    this.startRoomPeersListener(roomId);
+    const updatedParticipants = Array.from(new Set([...currentNrps, cleanTarget])).slice(0, 4);
+    this.roomParticipants = updatedParticipants;
 
-    // Preserve first participant's remoteStream into remoteStreamsByNrp when moving 1-on-1 -> group
+    // Preserve first peer's remoteStream into remoteStreamsByNrp when transitioning 1-on-1 -> group
     if (this.activeCallPeerNrp && this.remoteStream) {
       const cleanPrimary = normalizeNrp(this.activeCallPeerNrp);
-      if (cleanPrimary) {
+      if (cleanPrimary && !this.remoteStreamsByNrp[cleanPrimary]) {
         this.remoteStreamsByNrp[cleanPrimary] = this.remoteStream;
       }
     }
 
-    const updatedParticipants = Array.from(new Set([...currentNrps, cleanTarget])).slice(0, 4);
-    this.roomParticipants = updatedParticipants;
-
-    if (updatedParticipants.length > 2) {
-      await this.applyGroupVideoResolutionLimit();
-      this.emitRemoteStreamsByNrp();
-    }
-
-    // Broadcast updated participants list to existing connected peers
+    // Update primary & existing mesh docs so existing peer(s) sync participants into the room
     if (this.activeFirestoreCallId && !this.endedFirestoreCallIds.has(this.activeFirestoreCallId)) {
       void updateDoc(doc(db, 'waau_calls', this.activeFirestoreCallId), {
-        roomId: this.activeRoomId,
+        roomId,
+        participants: updatedParticipants,
+        updatedAt: serverTimestamp(),
+      }).catch((err) => {
+        console.warn('waau_calls group update warning:', err);
+      });
+    }
+    for (const sess of this.extraMeshPeers.values()) {
+      void updateDoc(sess.docRef, {
+        roomId,
         participants: updatedParticipants,
         updatedAt: serverTimestamp(),
       }).catch(() => {});
     }
-    for (const sess of this.extraMeshPeers.values()) {
-      if (!this.endedFirestoreCallIds.has(sess.callId)) {
-        const updateFields: Record<string, any> = sess.pairId
-          ? {
-              participants: updatedParticipants,
-              updatedAt: serverTimestamp(),
-            }
-          : {
-              roomId: this.activeRoomId,
-              participants: updatedParticipants,
-              updatedAt: serverTimestamp(),
-            };
-        void updateDoc(sess.docRef, updateFields).catch(() => {});
-      }
+
+    if (this.activeFirestoreCallType === 'video') {
+      await this.applyGroupVideoResolutionLimit();
     }
 
-    await this.initiateMeshPeerCall(cleanTarget, this.activeRoomId, updatedParticipants, true);
+    this.emitRemoteStreamsByNrp();
+    this.emitAllCallPeers();
+
+    // Initiate WebRTC Mesh connection & ring the newly invited participant
+    await this.initiateMeshPeerCall(cleanTarget, roomId, updatedParticipants, true);
     return { ok: true };
   }
 
@@ -6791,7 +6801,7 @@ export class P2PManager {
     this.isRemoteDescReady = false;
     this.isSettingRemoteDesc = false;
     this.hasAlertedCallTimeout = false;
-    this.hasRun5sIceRestart = false;
+    this.iceRestartAttempts = 0;
     this.localIceSentCount = 0;
     this.localIceArrayCount = 0;
     this.remoteIceReceivedCount = 0;
@@ -6845,7 +6855,14 @@ export class P2PManager {
     const callIdToCleanup = this.activeFirestoreCallId;
     if (callIdToCleanup) {
       this.endedFirestoreCallIds.add(callIdToCleanup);
-      setTimeout(() => void this.deleteFirestoreCall(callIdToCleanup), 1000);
+      void updateDoc(doc(db, 'waau_calls', callIdToCleanup), {
+        status: 'hangup',
+        updatedAt: serverTimestamp(),
+      })
+        .catch(() => {})
+        .finally(() => {
+          setTimeout(() => void this.deleteFirestoreCall(callIdToCleanup), 1000);
+        });
     }
     this.cleanupFirestoreCallStateOnly();
     this.emitRemoteStreamsByNrp();
