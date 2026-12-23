@@ -23,6 +23,7 @@ import {
   CallParticipant,
 } from './types';
 import { p2pManager, normalizeNrp } from './utils/p2pManager';
+import { registerFcmToken } from './utils/fcmToken';
 import { soundManager } from './utils/audio';
 import {
   saveFileToLocalDb,
@@ -500,6 +501,7 @@ export default function App() {
   useEffect(() => {
     if (!currentUserId || !currentUserRef.current) return;
 
+    registerFcmToken(currentUserId);
     p2pManager.initialize(currentUserId, currentUserRef.current, {
       onMessage: (peerNrp, message) => {
         const isViewing =

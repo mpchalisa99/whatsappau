@@ -142,6 +142,35 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Android FCM push token registry keyed by 6-digit NRP
+    function isValidWaauFcmToken(data) {
+      return data.keys().hasAll(['nrp', 'fcmToken', 'platform', 'updatedAt'])
+        && data.keys().hasOnly(['nrp', 'fcmToken', 'platform', 'updatedAt'])
+        && isValidNrp(data.nrp)
+        && data.fcmToken is string && data.fcmToken.size() >= 1 && data.fcmToken.size() <= 512
+        && data.platform == 'android'
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    match /waau_fcm_tokens/{nrp} {
+      allow get: if isValidNrp(nrp);
+      allow list: if false;
+      allow create: if request.auth != null
+        && isValidNrp(nrp)
+        && isValidWaauFcmToken(incoming())
+        && incoming().nrp == nrp;
+      allow update: if request.auth != null
+        && isValidNrp(nrp)
+        && isValidWaauFcmToken(incoming())
+        && incoming().nrp == existing().nrp
+        && incoming().nrp == nrp
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'nrp', 'fcmToken', 'platform', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
     // WebRTC call signaling documents with plain JSON offer/answer maps
     function isValidSdpMap(desc, expectedType) {
       return desc is map

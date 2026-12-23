@@ -170,6 +170,33 @@
       },
       "required": ["nrp", "updatedAt"]
     },
+    "WaauFcmToken": {
+      "title": "WaauFcmToken",
+      "description": "Android FCM push token mapped by 6-digit NRP for waking incoming calls in the background.",
+      "type": "object",
+      "properties": {
+        "nrp": {
+          "type": "string",
+          "pattern": "^[0-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "fcmToken": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["android"]
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["nrp", "fcmToken", "platform", "updatedAt"]
+    },
     "WaauCall": {
       "title": "WaauCall",
       "description": "Real-time WebRTC voice/video call signaling document supporting 1-on-1, mid-call video upgrade, and up to 4-participant mesh group calls.",
@@ -511,6 +538,10 @@
     "/device_tokens/{tokenId}": {
       "schema": { "$ref": "#/entities/DeviceToken" },
       "description": "Registered NRP device tokens and active presence metadata."
+    },
+    "/waau_fcm_tokens/{nrp}": {
+      "schema": { "$ref": "#/entities/WaauFcmToken" },
+      "description": "Android FCM push notification tokens keyed by 6-digit NRP."
     },
     "/waau_calls/{callId}": {
       "schema": { "$ref": "#/entities/WaauCall" },
