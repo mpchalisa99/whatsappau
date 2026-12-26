@@ -1479,11 +1479,22 @@ jobs:
                   ka_srv.set(ns + "exported", "false")
                   ka_srv.set(ns + "foregroundServiceType", "dataSync|phoneCall|microphone|camera")
 
-              if ".CallConnectionService" not in existing_services:
+              tc_srv = None
+              for srv in app.findall("service"):
+                  if srv.get(ns + "name") == ".CallConnectionService":
+                      tc_srv = srv
+                      break
+              if tc_srv is None:
                   tc_srv = ET.SubElement(app, "service")
                   tc_srv.set(ns + "name", ".CallConnectionService")
-                  tc_srv.set(ns + "permission", "android.permission.BIND_TELECOM_CONNECTION_SERVICE")
-                  tc_srv.set(ns + "exported", "true")
+              tc_srv.set(ns + "permission", "android.permission.BIND_TELECOM_CONNECTION_SERVICE")
+              tc_srv.set(ns + "exported", "true")
+              has_tc_action = any(
+                  act.get(ns + "name") == "android.telecom.ConnectionService"
+                  for f in tc_srv.findall("intent-filter")
+                  for act in f.findall("action")
+              )
+              if not has_tc_action:
                   tc_filter = ET.SubElement(tc_srv, "intent-filter")
                   tc_action = ET.SubElement(tc_filter, "action")
                   tc_action.set(ns + "name", "android.telecom.ConnectionService")
@@ -1538,8 +1549,10 @@ jobs:
           cat << 'EOF' > "$PKG_DIR/CallConnectionService.java"
           package id.mil.tniau.whatsappau;
 
+          import android.app.NotificationManager;
           import android.content.ComponentName;
           import android.content.Context;
+          import android.content.Intent;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
@@ -1550,13 +1563,17 @@ jobs:
           import android.telecom.PhoneAccount;
           import android.telecom.PhoneAccountHandle;
           import android.telecom.TelecomManager;
+          import android.telecom.VideoProfile;
 
           public class CallConnectionService extends ConnectionService {
-              private static Connection activeConnection = null;
+              private static final String ACCOUNT_ID = "WhatsappAU_Tactical_Voice";
+              private static volatile TacticalConnection activeConnection = null;
+              private static volatile String lastSignaledKey = "";
+              private static volatile long lastSignaledTime = 0L;
 
               public static PhoneAccountHandle getAccountHandle(Context context) {
                   ComponentName componentName = new ComponentName(context, CallConnectionService.class);
-                  return new PhoneAccountHandle(componentName, "WhatsappAU_Tactical_Voice");
+                  return new PhoneAccountHandle(componentName, ACCOUNT_ID);
               }
 
               public static void registerPhoneAccount(Context context) {
@@ -1567,6 +1584,7 @@ jobs:
                           PhoneAccountHandle handle = getAccountHandle(context);
                           PhoneAccount account = PhoneAccount.builder(handle, "WhatsappAU Tactical")
                                   .setCapabilities(PhoneAccount.CAPABILITY_SELF_MANAGED)
+                                  .addSupportedUriScheme(PhoneAccount.SCHEME_TEL)
                                   .build();
                           tm.registerPhoneAccount(account);
                       }
@@ -1574,69 +1592,254 @@ jobs:
               }
 
               public static void signalSystemIncomingCall(Context context, String callerName, String callerNrp) {
+                  signalSystemIncomingCall(context, callerName, callerNrp, "audio");
+              }
+
+              public static synchronized void signalSystemIncomingCall(Context context, String callerName, String callerNrp, String callType) {
+                  if (context == null) return;
+                  Context appCtx = context.getApplicationContext();
+                  String safeName = (callerName != null && !callerName.trim().isEmpty()) ? callerName.trim() : "Panggilan Masuk";
+                  String safeNrp = callerNrp != null ? callerNrp.trim() : "";
+                  String safeType = (callType != null && !callType.trim().isEmpty()) ? callType.trim() : "audio";
+
+                  long now = System.currentTimeMillis();
+                  String key = safeNrp + "|" + safeType;
+                  if (activeConnection != null && activeConnection.getState() == Connection.STATE_RINGING) {
+                      if (key.equals(lastSignaledKey) || (!safeNrp.isEmpty() && safeNrp.equals(activeConnection.callerNrp))) {
+                          return;
+                      }
+                  }
+                  if (key.equals(lastSignaledKey) && (now - lastSignaledTime) < 4000L) {
+                      return;
+                  }
+                  lastSignaledKey = key;
+                  lastSignaledTime = now;
+
+                  MyFirebaseMessagingService.wakeScreen(appCtx);
+                  MyFirebaseMessagingService.startCallRingtone(appCtx);
+
                   try {
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                          registerPhoneAccount(context);
-                          TelecomManager tm = (TelecomManager) context.getSystemService(Context.TELECOM_SERVICE);
+                          registerPhoneAccount(appCtx);
+                          TelecomManager tm = (TelecomManager) appCtx.getSystemService(Context.TELECOM_SERVICE);
                           if (tm != null) {
                               Bundle extras = new Bundle();
-                              extras.putString("callerName", callerName);
-                              extras.putString("callerNrp", callerNrp);
-                              Uri uri = Uri.fromParts("tel", (callerNrp != null && !callerNrp.isEmpty()) ? callerNrp : "1001", null);
+                              extras.putString("callerName", safeName);
+                              extras.putString("callerNrp", safeNrp);
+                              extras.putString("callType", safeType);
+                              Uri uri = Uri.fromParts(PhoneAccount.SCHEME_TEL, !safeNrp.isEmpty() ? safeNrp : "1001", null);
                               extras.putParcelable(TelecomManager.EXTRA_INCOMING_CALL_ADDRESS, uri);
-                              tm.addNewIncomingCall(getAccountHandle(context), extras);
+                              if ("video".equalsIgnoreCase(safeType)) {
+                                  extras.putInt(TelecomManager.EXTRA_INCOMING_VIDEO_STATE, VideoProfile.STATE_BIDIRECTIONAL);
+                              }
+                              tm.addNewIncomingCall(getAccountHandle(appCtx), extras);
                           }
+                      }
+                  } catch (Exception ignored) {
+                      // Ringtone and wake lock already started above as fallback.
+                  }
+              }
+
+              public static synchronized void answerSystemCall() {
+                  try {
+                      MyFirebaseMessagingService.stopActiveRingtone();
+                      TacticalConnection conn = activeConnection;
+                      if (conn != null) {
+                          conn.setActive();
                       }
                   } catch (Exception ignored) {}
               }
 
-              public static void endSystemCall() {
+              public static synchronized void rejectSystemCall() {
                   try {
-                      if (activeConnection != null) {
-                          activeConnection.setDisconnected(new DisconnectCause(DisconnectCause.LOCAL));
-                          activeConnection.destroy();
-                          activeConnection = null;
+                      MyFirebaseMessagingService.stopActiveRingtone();
+                      lastSignaledKey = "";
+                      lastSignaledTime = 0L;
+                      TacticalConnection conn = activeConnection;
+                      activeConnection = null;
+                      if (conn != null) {
+                          conn.setDisconnected(new DisconnectCause(DisconnectCause.REJECTED));
+                          conn.destroy();
                       }
                   } catch (Exception ignored) {}
+              }
+
+              public static synchronized void endSystemCall() {
+                  try {
+                      MyFirebaseMessagingService.stopActiveRingtone();
+                      lastSignaledKey = "";
+                      lastSignaledTime = 0L;
+                      TacticalConnection conn = activeConnection;
+                      activeConnection = null;
+                      if (conn != null) {
+                          conn.setDisconnected(new DisconnectCause(DisconnectCause.LOCAL));
+                          conn.destroy();
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private static synchronized void replaceActiveConnection(TacticalConnection nextConn) {
+                  TacticalConnection old = activeConnection;
+                  activeConnection = nextConn;
+                  if (old != null && old != nextConn) {
+                      try {
+                          old.setDisconnected(new DisconnectCause(DisconnectCause.CANCELED));
+                          old.destroy();
+                      } catch (Exception ignored) {}
+                  }
               }
 
               @Override
               public Connection onCreateIncomingConnection(PhoneAccountHandle connectionManagerPhoneAccount, ConnectionRequest request) {
-                  TacticalConnection conn = new TacticalConnection();
+                  Bundle extras = (request != null) ? request.getExtras() : null;
+                  String callerName = (extras != null) ? extras.getString("callerName", "Panggilan Masuk") : "Panggilan Masuk";
+                  String callerNrp = (extras != null) ? extras.getString("callerNrp", "") : "";
+                  String callType = (extras != null) ? extras.getString("callType", "audio") : "audio";
+
+                  TacticalConnection conn = new TacticalConnection(getApplicationContext(), callerName, callerNrp, callType);
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       conn.setConnectionProperties(Connection.PROPERTY_SELF_MANAGED);
                   }
                   conn.setAudioModeIsVoip(true);
-                  conn.setActive();
-                  activeConnection = conn;
+                  conn.setCallerDisplayName(callerName, TelecomManager.PRESENTATION_ALLOWED);
+                  Uri address = (request != null && request.getAddress() != null)
+                          ? request.getAddress()
+                          : Uri.fromParts(PhoneAccount.SCHEME_TEL, !callerNrp.isEmpty() ? callerNrp : "1001", null);
+                  conn.setAddress(address, TelecomManager.PRESENTATION_ALLOWED);
+                  if ("video".equalsIgnoreCase(callType)) {
+                      conn.setVideoState(VideoProfile.STATE_BIDIRECTIONAL);
+                  }
+                  conn.setRinging();
+                  replaceActiveConnection(conn);
+
+                  MyFirebaseMessagingService.wakeScreen(getApplicationContext());
+                  MyFirebaseMessagingService.startCallRingtone(getApplicationContext());
                   return conn;
               }
 
               @Override
+              public void onCreateIncomingConnectionFailed(PhoneAccountHandle connectionManagerPhoneAccount, ConnectionRequest request) {
+                  super.onCreateIncomingConnectionFailed(connectionManagerPhoneAccount, request);
+              }
+
+              @Override
               public Connection onCreateOutgoingConnection(PhoneAccountHandle connectionManagerPhoneAccount, ConnectionRequest request) {
-                  TacticalConnection conn = new TacticalConnection();
+                  Bundle extras = (request != null) ? request.getExtras() : null;
+                  String callerName = (extras != null) ? extras.getString("callerName", "Panggilan Keluar") : "Panggilan Keluar";
+                  String callerNrp = (extras != null) ? extras.getString("callerNrp", "") : "";
+                  String callType = (extras != null) ? extras.getString("callType", "audio") : "audio";
+
+                  TacticalConnection conn = new TacticalConnection(getApplicationContext(), callerName, callerNrp, callType);
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       conn.setConnectionProperties(Connection.PROPERTY_SELF_MANAGED);
                   }
                   conn.setAudioModeIsVoip(true);
                   conn.setActive();
-                  activeConnection = conn;
+                  replaceActiveConnection(conn);
                   return conn;
               }
 
               private static class TacticalConnection extends Connection {
+                  private final Context appContext;
+                  private final String callerName;
+                  private final String callerNrp;
+                  private final String callType;
+
+                  TacticalConnection(Context appContext, String callerName, String callerNrp, String callType) {
+                      this.appContext = appContext;
+                      this.callerName = callerName != null ? callerName : "Panggilan Masuk";
+                      this.callerNrp = callerNrp != null ? callerNrp : "";
+                      this.callType = callType != null ? callType : "audio";
+                  }
+
+                  @Override
+                  public void onShowIncomingCallUi() {
+                      MyFirebaseMessagingService.wakeScreen(appContext);
+                      MyFirebaseMessagingService.startCallRingtone(appContext);
+                      MyFirebaseMessagingService.showIncomingCallUiOnly(appContext, callerName, callerNrp, callType);
+                  }
+
+                  @Override
+                  public void onAnswer() {
+                      handleAnswer();
+                  }
+
+                  @Override
+                  public void onAnswer(int videoState) {
+                      handleAnswer();
+                  }
+
+                  private void handleAnswer() {
+                      MyFirebaseMessagingService.markCallHandled();
+                      MyFirebaseMessagingService.stopActiveRingtone();
+                      setActive();
+                      cancelIncomingUi();
+                      try {
+                          Intent acceptIntent = new Intent(appContext, CallActionReceiver.class);
+                          acceptIntent.setAction(CallActionReceiver.ACTION_ACCEPT);
+                          acceptIntent.putExtra("callerName", callerName);
+                          acceptIntent.putExtra("callerNrp", callerNrp);
+                          acceptIntent.putExtra("callType", callType);
+                          appContext.sendBroadcast(acceptIntent);
+                      } catch (Exception ignored) {}
+                  }
+
+                  @Override
+                  public void onReject() {
+                      MyFirebaseMessagingService.markCallHandled();
+                      MyFirebaseMessagingService.stopActiveRingtone();
+                      cancelIncomingUi();
+                      setDisconnected(new DisconnectCause(DisconnectCause.REJECTED));
+                      destroy();
+                      if (activeConnection == this) {
+                          activeConnection = null;
+                          lastSignaledKey = "";
+                          lastSignaledTime = 0L;
+                      }
+                      try {
+                          Intent rejectIntent = new Intent(appContext, CallActionReceiver.class);
+                          rejectIntent.setAction(CallActionReceiver.ACTION_REJECT);
+                          rejectIntent.putExtra("callerName", callerName);
+                          rejectIntent.putExtra("callerNrp", callerNrp);
+                          rejectIntent.putExtra("callType", callType);
+                          appContext.sendBroadcast(rejectIntent);
+                      } catch (Exception ignored) {}
+                  }
+
                   @Override
                   public void onDisconnect() {
+                      MyFirebaseMessagingService.stopActiveRingtone();
+                      cancelIncomingUi();
                       setDisconnected(new DisconnectCause(DisconnectCause.LOCAL));
                       destroy();
-                      activeConnection = null;
+                      if (activeConnection == this) {
+                          activeConnection = null;
+                          lastSignaledKey = "";
+                          lastSignaledTime = 0L;
+                      }
                   }
 
                   @Override
                   public void onAbort() {
+                      MyFirebaseMessagingService.stopActiveRingtone();
+                      cancelIncomingUi();
                       setDisconnected(new DisconnectCause(DisconnectCause.CANCELED));
                       destroy();
-                      activeConnection = null;
+                      if (activeConnection == this) {
+                          activeConnection = null;
+                          lastSignaledKey = "";
+                          lastSignaledTime = 0L;
+                      }
+                  }
+
+                  private void cancelIncomingUi() {
+                      try {
+                          NotificationManager nm = (NotificationManager) appContext.getSystemService(Context.NOTIFICATION_SERVICE);
+                          if (nm != null) nm.cancel(202);
+                          if (IncomingCallActivity.activeInstance != null) {
+                              IncomingCallActivity.activeInstance.finish();
+                          }
+                      } catch (Exception ignored) {}
                   }
               }
           }
@@ -1809,7 +2012,7 @@ jobs:
 
                   if (ACTION_ACCEPT.equals(action)) {
                       wakeScreenFromReceiver(context);
-                      CallConnectionService.signalSystemIncomingCall(context, callerName, callerNrp);
+                      CallConnectionService.answerSystemCall();
 
                       try {
                           Intent fgsIntent = new Intent(context, KeepAliveService.class);
@@ -1837,7 +2040,7 @@ jobs:
                       mainIntent.putExtra("callType", callType != null ? callType : "audio");
                       context.startActivity(mainIntent);
                   } else if (ACTION_REJECT.equals(action)) {
-                      CallConnectionService.endSystemCall();
+                      CallConnectionService.rejectSystemCall();
                       Intent rejectIntent = new Intent(context, MainActivity.class);
                       rejectIntent.addFlags(
                               Intent.FLAG_ACTIVITY_NEW_TASK |
@@ -2148,6 +2351,7 @@ jobs:
           import android.app.PendingIntent;
           import android.content.Context;
           import android.content.Intent;
+          import android.media.AudioAttributes;
           import android.media.Ringtone;
           import android.media.RingtoneManager;
           import android.net.Uri;
@@ -2155,6 +2359,8 @@ jobs:
           import android.os.Handler;
           import android.os.Looper;
           import android.os.PowerManager;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
           import androidx.core.app.NotificationCompat;
           import com.google.firebase.messaging.FirebaseMessagingService;
           import com.google.firebase.messaging.RemoteMessage;
@@ -2163,16 +2369,32 @@ jobs:
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
               private static final String CALL_LOCK_CHANNEL_ID = "whatsappau_call_fullscreen_v28";
               private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v26";
+              private static final Handler ringtoneHandler = new Handler(Looper.getMainLooper());
+              private static final Runnable ringtoneTimeoutRunnable = MyFirebaseMessagingService::stopActiveRingtone;
               private static Ringtone activeRingtone = null;
+              private static Vibrator activeVibrator = null;
               private static long lastHandledCallTime = 0;
               private static long lastIncomingCallTime = 0;
               private static String lastIncomingCallKey = "";
 
               public static synchronized void markCallHandled() {
                   lastHandledCallTime = System.currentTimeMillis();
+                  lastIncomingCallKey = "";
+                  lastIncomingCallTime = 0;
+              }
+
+              public static synchronized boolean isRingtonePlaying() {
+                  try {
+                      return activeRingtone != null && activeRingtone.isPlaying();
+                  } catch (Exception ignored) {
+                      return false;
+                  }
               }
 
               public static synchronized void stopActiveRingtone() {
+                  try {
+                      ringtoneHandler.removeCallbacks(ringtoneTimeoutRunnable);
+                  } catch (Exception ignored) {}
                   try {
                       if (activeRingtone != null) {
                           if (activeRingtone.isPlaying()) {
@@ -2180,22 +2402,65 @@ jobs:
                           }
                           activeRingtone = null;
                       }
+                  } catch (Exception ignored) {
+                      activeRingtone = null;
+                  }
+                  try {
+                      if (activeVibrator != null) {
+                          activeVibrator.cancel();
+                          activeVibrator = null;
+                      }
+                  } catch (Exception ignored) {
+                      activeVibrator = null;
+                  }
+              }
+
+              private static synchronized void startVibration(Context ctx) {
+                  try {
+                      Vibrator v = (Vibrator) ctx.getApplicationContext().getSystemService(Context.VIBRATOR_SERVICE);
+                      if (v == null || !v.hasVibrator()) return;
+                      long[] pattern = new long[]{0, 900, 600, 900, 600};
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          v.vibrate(VibrationEffect.createWaveform(pattern, 0));
+                      } else {
+                          v.vibrate(pattern, 0);
+                      }
+                      activeVibrator = v;
                   } catch (Exception ignored) {}
               }
 
               public static synchronized void startCallRingtone(Context ctx) {
+                  if (ctx == null) return;
                   try {
+                      if (activeRingtone != null && activeRingtone.isPlaying()) {
+                          return;
+                      }
                       stopActiveRingtone();
+                      Context appCtx = ctx.getApplicationContext();
                       Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-                      Ringtone rt = RingtoneManager.getRingtone(ctx.getApplicationContext(), ringtoneUri);
+                      if (ringtoneUri == null) {
+                          ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+                      }
+                      if (ringtoneUri == null) {
+                          ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                      }
+                      Ringtone rt = RingtoneManager.getRingtone(appCtx, ringtoneUri);
                       if (rt != null) {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                              rt.setAudioAttributes(new AudioAttributes.Builder()
+                                      .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                                      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                      .build());
+                          }
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                               rt.setLooping(true);
                           }
                           rt.play();
                           activeRingtone = rt;
-                          new Handler(Looper.getMainLooper()).postDelayed(MyFirebaseMessagingService::stopActiveRingtone, 35000);
                       }
+                      startVibration(appCtx);
+                      ringtoneHandler.removeCallbacks(ringtoneTimeoutRunnable);
+                      ringtoneHandler.postDelayed(ringtoneTimeoutRunnable, 45000);
                   } catch (Exception ignored) {}
               }
 
@@ -2237,13 +2502,20 @@ jobs:
                       if (messagePreview == null) messagePreview = data.get("body");
 
                       if (isNonOfferCallStatus(type) || isNonOfferCallStatus(action) || isNonOfferCallStatus(status)) {
-                          if (status != null && (status.toLowerCase().contains("end") || status.toLowerCase().contains("reject") || status.toLowerCase().contains("cancel"))) {
+                          String combined = ((type != null ? type : "") + " " + (action != null ? action : "") + " " + (status != null ? status : "")).toLowerCase();
+                          if (combined.contains("end") || combined.contains("reject") || combined.contains("decline") || combined.contains("cancel") || combined.contains("hangup") || combined.contains("terminate")) {
+                              markCallHandled();
                               stopActiveRingtone();
+                              CallConnectionService.endSystemCall();
                               NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                               if (nm != null) nm.cancel(202);
                               if (IncomingCallActivity.activeInstance != null) {
                                   IncomingCallActivity.activeInstance.finish();
                               }
+                          } else if (combined.contains("answer") || combined.contains("accept")) {
+                              stopActiveRingtone();
+                              NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                              if (nm != null) nm.cancel(202);
                           }
                           return;
                       }
@@ -2278,7 +2550,8 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
-              private static void wakeScreen(Context ctx) {
+              public static void wakeScreen(Context ctx) {
+                  if (ctx == null) return;
                   try {
                       PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
                       if (pm != null) {
@@ -2291,33 +2564,18 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
-              public static synchronized void presentIncomingCall(Context ctx, String callerName, String callerNrp, String callType) {
-                  long now = System.currentTimeMillis();
+              public static void showIncomingCallUiOnly(Context ctx, String callerName, String callerNrp, String callType) {
+                  if (ctx == null) return;
                   String safeName = (callerName != null && !callerName.trim().isEmpty()) ? callerName.trim() : "Panggilan Masuk";
                   String safeNrp = callerNrp != null ? callerNrp.trim() : "";
                   String safeType = (callType != null && !callType.trim().isEmpty()) ? callType.trim() : "audio";
 
-                  if (MainActivity.isOutgoingCallActive(safeNrp)) {
-                      return;
-                  }
-
                   KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
                   PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
                   boolean isScreenLockedOrOff = (km != null && km.isKeyguardLocked()) || (pm != null && !pm.isInteractive());
-
                   if (MainActivity.isAppInForeground && !isScreenLockedOrOff) {
                       return;
                   }
-
-                  String callKey = safeNrp + "|" + safeName;
-                  if (now - lastHandledCallTime < 6000) return;
-                  if (callKey.equals(lastIncomingCallKey) && (now - lastIncomingCallTime < 12000)) return;
-                  lastIncomingCallKey = callKey;
-                  lastIncomingCallTime = now;
-
-                  wakeScreen(ctx);
-                  startCallRingtone(ctx);
-                  CallConnectionService.signalSystemIncomingCall(ctx, safeName, safeNrp);
 
                   NotificationManager manager = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
 
@@ -2372,6 +2630,28 @@ jobs:
                           ctx.startActivity(fullScreenIntent);
                       }
                   } catch (Exception ignored) {}
+              }
+
+              public static synchronized void presentIncomingCall(Context ctx, String callerName, String callerNrp, String callType) {
+                  long now = System.currentTimeMillis();
+                  String safeName = (callerName != null && !callerName.trim().isEmpty()) ? callerName.trim() : "Panggilan Masuk";
+                  String safeNrp = callerNrp != null ? callerNrp.trim() : "";
+                  String safeType = (callType != null && !callType.trim().isEmpty()) ? callType.trim() : "audio";
+
+                  if (MainActivity.isOutgoingCallActive(safeNrp)) {
+                      return;
+                  }
+
+                  String callKey = safeNrp + "|" + safeName;
+                  if (now - lastHandledCallTime < 6000) return;
+                  if (callKey.equals(lastIncomingCallKey) && (now - lastIncomingCallTime < 12000)) return;
+                  lastIncomingCallKey = callKey;
+                  lastIncomingCallTime = now;
+
+                  wakeScreen(ctx);
+                  startCallRingtone(ctx);
+                  CallConnectionService.signalSystemIncomingCall(ctx, safeName, safeNrp, safeType);
+                  showIncomingCallUiOnly(ctx, safeName, safeNrp, safeType);
               }
 
               private void showIncomingMessageNotification(String senderName, String senderNrp, String preview) {
@@ -2999,6 +3279,62 @@ jobs:
                   }
 
                   @JavascriptInterface
+                  public void onIncomingCall(String callerName, String callerNrp) {
+                      onIncomingCallNative(callerName, callerNrp, "audio");
+                  }
+
+                  @JavascriptInterface
+                  public void onCallSystemReady(String callerName, String callerNrp, String callType) {
+                      String safeType = (callType != null && !callType.isEmpty()) ? callType : "audio";
+                      MyFirebaseMessagingService.presentIncomingCall(
+                              MainActivity.this,
+                              callerName != null ? callerName : "Panggilan Masuk",
+                              callerNrp != null ? callerNrp : "",
+                              safeType
+                      );
+                  }
+
+                  @JavascriptInterface
+                  public void playRingtone() {
+                      MyFirebaseMessagingService.startCallRingtone(MainActivity.this);
+                  }
+
+                  @JavascriptInterface
+                  public void startRingtone() {
+                      MyFirebaseMessagingService.startCallRingtone(MainActivity.this);
+                  }
+
+                  @JavascriptInterface
+                  public void stopRingtone() {
+                      MyFirebaseMessagingService.stopActiveRingtone();
+                  }
+
+                  @JavascriptInterface
+                  public void markCallRejected(String callerNrp) {
+                      MyFirebaseMessagingService.markCallHandled();
+                      MyFirebaseMessagingService.stopActiveRingtone();
+                      CallConnectionService.rejectSystemCall();
+                  }
+
+                  @JavascriptInterface
+                  public void setOutgoingTarget(String targetNrp) {
+                      String clean = targetNrp != null ? targetNrp.trim() : "";
+                      activeOutgoingTargetNrp = clean;
+                      activeOutgoingUntil = clean.isEmpty() ? 0 : (System.currentTimeMillis() + 35000);
+                  }
+
+                  @JavascriptInterface
+                  public void setCallState(boolean active, boolean isVideo) {
+                      if (active) {
+                          elevateServiceForCallMedia(isVideo);
+                      } else {
+                          MyFirebaseMessagingService.stopActiveRingtone();
+                          CallConnectionService.endSystemCall();
+                          restoreServiceStandby();
+                      }
+                  }
+
+                  @JavascriptInterface
                   public void onIncomingCallNative(String callerName, String callerNrp, String callType) {
                       MyFirebaseMessagingService.presentIncomingCall(
                               MainActivity.this,
@@ -3081,6 +3417,8 @@ jobs:
 
                   @JavascriptInterface
                   public void onCallConnectionReady(String callerName, String callerNrp, String callType) {
+                      MyFirebaseMessagingService.stopActiveRingtone();
+                      CallConnectionService.answerSystemCall();
                       wakeScreenWithoutKeyguardPrompt();
                       boolean isVid = "video".equalsIgnoreCase(callType);
                       elevateServiceForCallMedia(isVid);
@@ -3095,6 +3433,7 @@ jobs:
                           activeOutgoingUntil = 0;
                           MyFirebaseMessagingService.markCallHandled();
                           MyFirebaseMessagingService.stopActiveRingtone();
+                          CallConnectionService.endSystemCall();
                           restoreServiceStandby();
                           resetNativeAudioRoute();
                           NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
