@@ -24,6 +24,25 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
 }) => {
   const [mode, setMode] = useState<'menu' | 'add' | 'scan' | 'group'>(initialMode);
   const [contactSearch, setContactSearch] = useState('');
+  const [debouncedContactSearch, setDebouncedContactSearch] = useState('');
+  const [modalDisplayLimit, setModalDisplayLimit] = useState(50);
+
+  // Debounce search input by 200ms
+  useEffect(() => {
+    if (!contactSearch) {
+      setDebouncedContactSearch('');
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebouncedContactSearch(contactSearch);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [contactSearch]);
+
+  // Reset pagination limit to 50 when search changes
+  useEffect(() => {
+    setModalDisplayLimit(50);
+  }, [debouncedContactSearch]);
 
   // Add Contact Form State
   const [newNrp, setNewNrp] = useState('');
@@ -45,7 +64,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   };
 
   const filteredModalContacts = useMemo(() => {
-    const q = contactSearch.toLowerCase().trim();
+    const q = debouncedContactSearch.toLowerCase().trim();
     if (!q) return contacts;
     return contacts.filter((c) => {
       const name = ((c.name && String(c.name).trim()) || `Prajurit (${c.id})`).toLowerCase();
@@ -54,7 +73,11 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
       const rank = String(c.rank || '').trim().toLowerCase();
       return name.includes(q) || id.includes(q) || unit.includes(q) || rank.includes(q);
     });
-  }, [contacts, contactSearch]);
+  }, [contacts, debouncedContactSearch]);
+
+  const visibleModalContacts = useMemo(() => {
+    return filteredModalContacts.slice(0, modalDisplayLimit);
+  }, [filteredModalContacts, modalDisplayLimit]);
 
   const runProbe = (cleanNrp: string) => {
     if (cleanNrp.length !== 6) {
@@ -297,7 +320,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                   {contactSearch ? 'NRP atau nama tidak ditemukan' : 'Memuat direktori prajurit...'}
                 </div>
               ) : (
-                filteredModalContacts.map((c) => {
+                visibleModalContacts.map((c) => {
                   const displayName = (c.name && c.name.trim()) || `Prajurit (${c.id})`;
                   return (
                     <div
@@ -328,6 +351,22 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                     </div>
                   );
                 })
+              )}
+
+              {modalDisplayLimit < filteredModalContacts.length && (
+                <div className="pt-2 pb-1 text-center">
+                  <button
+                    type="button"
+                    onClick={() => setModalDisplayLimit((prev) => Math.min(prev + 50, filteredModalContacts.length))}
+                    className={`w-full py-2 px-3 rounded-xl text-xs font-semibold border ${
+                      darkMode
+                        ? 'bg-[#202C33] hover:bg-[#2A3942] text-[#00A884] border-[#374248]'
+                        : 'bg-gray-50 hover:bg-gray-100 text-[#008069] border-gray-200'
+                    }`}
+                  >
+                    Tampilkan lebih banyak (+50)
+                  </button>
+                </div>
               )}
             </div>
           </div>

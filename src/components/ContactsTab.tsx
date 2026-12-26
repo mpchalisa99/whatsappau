@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { UserProfile, Chat } from '../types';
 import {
   Search,
@@ -9,6 +9,7 @@ import {
   Video,
   MessageSquare,
   Lock,
+  ChevronDown,
 } from 'lucide-react';
 
 interface ContactsTabProps {
@@ -22,6 +23,8 @@ interface ContactsTabProps {
   chats?: Chat[];
 }
 
+const PAGE_SIZE = 50;
+
 export const ContactsTab: React.FC<ContactsTabProps> = ({
   contacts,
   onlinePeers = {},
@@ -31,9 +34,33 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
   onStartCall,
   onOpenNewChatMode,
 }) => {
+  // Real-time input query for instant UI typing
   const [searchQuery, setSearchQuery] = useState('');
-  const effectiveQuery = (externalSearchQuery || searchQuery).toLowerCase().trim();
+  // 200ms debounced query for heavy filtering across ~4,200 prajurit
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  // Pagination limit: initially 50 contacts
+  const [displayLimit, setDisplayLimit] = useState(PAGE_SIZE);
 
+  // Debounce search input by 200ms
+  useEffect(() => {
+    if (!searchQuery) {
+      setDebouncedQuery('');
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebouncedQuery(searchQuery);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  const effectiveQuery = (externalSearchQuery || debouncedQuery).toLowerCase().trim();
+
+  // Reset pagination limit to 50 whenever search query changes
+  useEffect(() => {
+    setDisplayLimit(PAGE_SIZE);
+  }, [effectiveQuery]);
+
+  // Full-dataset search across all ~4,200 contacts with useMemo
   const filteredContacts = useMemo(() => {
     const q = effectiveQuery;
     if (!q) {
@@ -53,6 +80,27 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
       );
     });
   }, [contacts, effectiveQuery]);
+
+  // Render only up to displayLimit to keep DOM lightweight & fast
+  const visibleContacts = useMemo(() => {
+    return filteredContacts.slice(0, displayLimit);
+  }, [filteredContacts, displayLimit]);
+
+  const hasMore = displayLimit < filteredContacts.length;
+
+  const handleLoadMore = useCallback(() => {
+    setDisplayLimit((prev) => Math.min(prev + PAGE_SIZE, filteredContacts.length));
+  }, [filteredContacts.length]);
+
+  // Auto-load next 50 contacts when scrolling near the bottom (<250px)
+  const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    if (!hasMore) return;
+    const target = e.currentTarget;
+    const distanceToBottom = target.scrollHeight - target.scrollTop - target.clientHeight;
+    if (distanceToBottom < 250) {
+      handleLoadMore();
+    }
+  };
 
   const getInitial = (name?: string) => {
     const clean = (name || 'P').trim();
@@ -78,11 +126,27 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
             onChange={(e) => setSearchQuery(e.target.value)}
             className="bg-transparent text-sm w-full focus:outline-none placeholder-gray-400"
           />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setDebouncedQuery('');
+              }}
+              className="text-gray-400 hover:text-gray-200 text-xs px-1"
+              title="Hapus pencarian"
+            >
+              ✕
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Scrollable Content */}
-      <div className="flex-1 overflow-y-auto overflow-x-hidden pb-28">
+      {/* Scrollable Content with auto-load on scroll */}
+      <div
+        onScroll={handleScroll}
+        className="flex-1 overflow-y-auto overflow-x-hidden pb-28"
+      >
         {/* Quick Contact Actions */}
         <div className="px-3 pb-3 space-y-1">
           <button
@@ -142,13 +206,18 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
 
         {/* Section Header */}
         <div
-          className={`px-4 py-2 border-y text-xs font-semibold tracking-wide ${
+          className={`px-4 py-2 border-y text-xs font-semibold tracking-wide flex items-center justify-between ${
             darkMode
               ? 'bg-[#0B141A]/60 border-[#222D34] text-gray-400'
               : 'bg-gray-50 border-gray-100 text-gray-500'
           }`}
         >
-          Direktori &amp; Kontak WhatsappAU ({filteredContacts.length})
+          <span>Direktori &amp; Kontak WhatsappAU ({filteredContacts.length})</span>
+          {hasMore && (
+            <span className="text-[11px] font-normal text-gray-400 tabular-nums">
+              Menampilkan {visibleContacts.length} dari {filteredContacts.length}
+            </span>
+          )}
         </div>
 
         {/* Contacts List */}
@@ -156,7 +225,9 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
           <div className="flex flex-col items-center justify-center py-14 px-6 text-center text-gray-400">
             <Users className="w-11 h-11 text-gray-600 mb-3" />
             <p className="text-sm font-medium text-gray-300">
-              {searchQuery ? 'NRP atau kontak tidak ditemukan' : 'Memuat direktori NRP terdaftar...'}
+              {searchQuery || debouncedQuery
+                ? 'NRP, nama, atau satuan tidak ditemukan'
+                : 'Memuat direktori NRP terdaftar...'}
             </p>
             <p className="text-xs mt-1 text-gray-500">
               Semua pengguna NRP terdaftar muncul otomatis atau tambahkan rekan via NRP / QR Code.
@@ -164,7 +235,7 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
           </div>
         ) : (
           <div className="divide-y divide-gray-100 dark:divide-[#222D34]">
-            {filteredContacts.map((c) => {
+            {visibleContacts.map((c) => {
               const isOnline = onlinePeers[c.id] ?? c.isOnline ?? false;
               const displayName = (c.name && c.name.trim()) || `Prajurit (${c.id})`;
               return (
@@ -263,6 +334,27 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
                 </div>
               );
             })}
+
+            {/* Load More Button (+50) */}
+            {hasMore && (
+              <div className="p-4 flex flex-col items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleLoadMore}
+                  className={`w-full py-2.5 px-4 rounded-xl text-xs font-semibold transition-all flex items-center justify-center gap-2 border shadow-xs active:scale-[0.99] ${
+                    darkMode
+                      ? 'bg-[#202C33] hover:bg-[#2A3942] text-[#00A884] border-[#374248]'
+                      : 'bg-gray-50 hover:bg-gray-100 text-[#008069] border-gray-200'
+                  }`}
+                >
+                  <ChevronDown className="w-4 h-4" />
+                  <span>Tampilkan lebih banyak (+50)</span>
+                  <span className="text-[10px] text-gray-400 tabular-nums">
+                    ({visibleContacts.length} dari {filteredContacts.length})
+                  </span>
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

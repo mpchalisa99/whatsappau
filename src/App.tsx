@@ -25,9 +25,7 @@ import {
 import { p2pManager, normalizeNrp } from './utils/p2pManager';
 import { registerFcmToken } from './utils/fcmToken';
 import { soundManager } from './utils/audio';
-import masterNrp from './data/masterNrp.json';
-
-const MASTER_NRP_MAP = masterNrp as Record<string, string>;
+import { getCachedMasterNrpProfiles } from './utils/masterNrpCache';
 import {
   saveFileToLocalDb,
   getFileObjectUrlFromLocalDb,
@@ -149,29 +147,23 @@ export default function App() {
   const [remoteStreamsByNrp, setRemoteStreamsByNrp] = useState<Record<string, MediaStream>>({});
 
   const mergedContacts = useMemo(() => {
-    const myCleanNrp = normalizeNrp(currentUser?.id || '');
-    const map = new Map<string, UserProfile>();
+    const myCleanNrp = normalizeNrp(currentUser?.id || '').trim();
+    const { list: masterList, map: masterMap } = getCachedMasterNrpProfiles();
 
-    // 1. Populate all entries from masterNrp.json (full 4,200 prajurit directory)
-    for (const [rawNrp, rawName] of Object.entries(MASTER_NRP_MAP)) {
-      const cleanId = normalizeNrp(rawNrp);
-      if (!cleanId || cleanId === myCleanNrp) continue;
-      const cleanName = (rawName && String(rawName).trim()) || `Prajurit (${cleanId})`;
-      const cleanRank = cleanName.split(' ')[0] || 'Prajurit AU';
-      map.set(cleanId, {
-        id: cleanId,
-        name: cleanName,
-        rank: cleanRank,
-        unit: 'TNI AU',
-        avatar: '',
-        statusText: 'Terdaftar di Direktori TNI AU',
-        isOnline: onlinePeers[cleanId] ?? false,
-      });
+    const hasOverrides = directoryPeers.length > 0 || contacts.length > 0 || Object.keys(onlinePeers).length > 0;
+    if (!hasOverrides) {
+      if (!myCleanNrp) return masterList;
+      return masterList.filter((p) => p.id !== myCleanNrp);
     }
 
-    // 2. Overlay live directoryPeers from Firestore
+    const map = new Map<string, UserProfile>(masterMap);
+    if (myCleanNrp) {
+      map.delete(myCleanNrp);
+    }
+
+    // 1. Overlay live directoryPeers from Firestore
     for (const dirPeer of directoryPeers) {
-      const cleanId = normalizeNrp(dirPeer.id);
+      const cleanId = normalizeNrp(dirPeer.id).trim();
       if (!cleanId || cleanId === myCleanNrp) continue;
       const existing = map.get(cleanId);
       if (existing) {
@@ -179,7 +171,7 @@ export default function App() {
           ...existing,
           ...dirPeer,
           id: cleanId,
-          name: dirPeer.name && !dirPeer.name.startsWith('Prajurit (') ? dirPeer.name : existing.name,
+          name: dirPeer.name && !dirPeer.name.startsWith('Prajurit (') ? dirPeer.name.trim() : existing.name,
           rank: dirPeer.rank && dirPeer.rank !== 'Prajurit AU' ? dirPeer.rank : existing.rank,
           unit: dirPeer.unit && dirPeer.unit !== 'Satuan AU' && dirPeer.unit !== 'TNI AU' ? dirPeer.unit : existing.unit,
           avatar: dirPeer.avatar || existing.avatar || '',
@@ -195,16 +187,16 @@ export default function App() {
       }
     }
 
-    // 3. Overlay locally saved contacts
+    // 2. Overlay locally saved contacts
     for (const localContact of contacts) {
-      const cleanId = normalizeNrp(localContact.id);
+      const cleanId = normalizeNrp(localContact.id).trim();
       if (!cleanId || cleanId === myCleanNrp) continue;
       const existing = map.get(cleanId);
       if (existing) {
         const isDirGeneric = !existing.name || existing.name === `Prajurit (${cleanId})`;
         map.set(cleanId, {
           ...existing,
-          name: isDirGeneric && localContact.name ? localContact.name : existing.name,
+          name: isDirGeneric && localContact.name ? localContact.name.trim() : existing.name,
           rank: localContact.rank || existing.rank,
           unit: localContact.unit || existing.unit,
           avatar: existing.avatar || localContact.avatar || '',
@@ -218,6 +210,21 @@ export default function App() {
           isOnline: onlinePeers[cleanId] ?? localContact.isOnline ?? false,
         });
       }
+    }
+
+    // 3. Apply live online presence
+    for (const [peerId, isOnline] of Object.entries(onlinePeers)) {
+      if (isOnline && peerId !== myCleanNrp) {
+        const item = map.get(peerId);
+        if (item && !item.isOnline) {
+          map.set(peerId, { ...item, isOnline: true });
+        }
+      }
+    }
+
+    // If only online status changed and no names were modified, keep A-Z order
+    if (directoryPeers.length === 0 && contacts.length === 0) {
+      return Array.from(map.values());
     }
 
     // Sort strictly A-Z based on name (with fallback Prajurit (${nrp}) if name empty)
