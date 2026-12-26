@@ -484,9 +484,8 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, []);
 
-  // Helper for 2-stage incoming call transition:
-  // Stage 1: Swa Bhuwana Paksa logo on front until system/P2P is online
-  // Stage 2: Hide Swa Bhuwana Paksa logo -> show Tolak & Terima buttons + start ringtone
+  // Decouple incoming call UI & ringtone from WebRTC/ICE connection:
+  // Show incoming call screen (Tolak/Terima) and ring immediately upon ringing/offer detection.
   const beginIncomingCallFlow = (
     callerNrp: string,
     callerName: string,
@@ -509,6 +508,7 @@ export default function App() {
           callerRank: callerRank || prev.callerRank,
           callerAvatar: callerAvatar || prev.callerAvatar,
           isVideo,
+          isSystemReady: true,
         };
       }
       return {
@@ -517,12 +517,28 @@ export default function App() {
         callerRank,
         callerAvatar,
         isVideo,
-        isSystemReady: false,
+        isSystemReady: true,
       };
     });
 
+    if (privacySettingsRef.current.soundEnabled) {
+      soundManager.startIncomingRingtone();
+    }
+
+    try {
+      const bridge = (window as any).AndroidBridge;
+      if (bridge && typeof bridge.onCallSystemReady === 'function') {
+        bridge.onCallSystemReady(
+          callerName || 'Panggilan Masuk',
+          callerNrp || '',
+          isVideo ? 'video' : 'audio'
+        );
+      }
+    } catch (e) {}
+
+    // Warm up signaling silently in the background without blocking UI or ringtone
     void p2pManager
-      .ensureCallReadyGate(750, 3200, {
+      .ensureCallReadyGate(0, 1200, {
         callerName,
         callerNrp,
         callType: isVideo ? 'video' : 'audio',
@@ -532,18 +548,8 @@ export default function App() {
         const cur = incomingCallRef.current;
         if (!cur || normalizeNrp(cur.callerNrp) !== cleanCaller) return;
         if (p2pManager.isCallerRecentlyRejected(cleanCaller)) {
+          soundManager.stopAllRingtones();
           setIncomingCall(null);
-          return;
-        }
-
-        setIncomingCall((latest) =>
-          latest && normalizeNrp(latest.callerNrp) === cleanCaller
-            ? { ...latest, isSystemReady: true }
-            : latest
-        );
-
-        if (privacySettingsRef.current.soundEnabled) {
-          soundManager.startIncomingRingtone();
         }
       });
   };

@@ -151,6 +151,7 @@ export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
 ];
 
 const MAX_ICE_RESTART_ATTEMPTS = 2;
+const STALE_CALL_MAX_AGE_MS = 45000;
 
 export const FCM_APPS_SCRIPT_URL =
   'https://script.google.com/macros/s/AKfycbwBHp8hj6wsMyY_g4Bk7WdT-py7RuygQRb165J6fODN3ORYhaiIsR4WO_-tGe8fVn_X/exec';
@@ -1537,6 +1538,7 @@ export class P2PManager {
     );
     this.firestoreIncomingCallsUnsub = onSnapshot(
       callQuery,
+      { includeMetadataChanges: false },
       (snapshot) => {
         snapshot.docChanges().forEach((change) => {
           const callId = change.doc.id;
@@ -1939,10 +1941,18 @@ export class P2PManager {
     const calleeNrp = normalizeNrp(data.calleeNrp || '');
     if (!callerNrp || calleeNrp !== this.myNrp) return;
 
-    // Ignore very stale calls (> 5 minutes old) still sitting in ringing
-    if (data.createdAt instanceof Timestamp) {
-      const ageMs = Date.now() - data.createdAt.toMillis();
-      if (ageMs > 300000 && data.status !== 'answered') {
+    // Ignore stale calls (> 45 seconds old) still sitting in ringing
+    const rawCreatedMs =
+      data.createdAt instanceof Timestamp
+        ? data.createdAt.toMillis()
+        : typeof data.createdAt?.seconds === 'number'
+          ? data.createdAt.seconds * 1000
+          : typeof data.createdAt === 'number'
+            ? data.createdAt
+            : 0;
+    if (rawCreatedMs > 0 && data.status !== 'answered') {
+      const ageMs = Date.now() - rawCreatedMs;
+      if (ageMs > STALE_CALL_MAX_AGE_MS) {
         this.endedFirestoreCallIds.add(callId);
         void this.deleteFirestoreCall(callId);
         return;
@@ -2057,6 +2067,14 @@ export class P2PManager {
       return;
     }
 
+    // Only ring for brand-new incoming calls that are actively in 'ringing' state
+    if (data.status !== 'ringing') {
+      return;
+    }
+
+    // Ensure no leftover old RTCPeerConnection or call listeners block this new incoming call
+    this.cleanupFirestoreCallStateOnly();
+
     const isVideo = data.callType === 'video';
     const callerName = data.callerName || `Prajurit (${callerNrp})`;
     const callerRank = data.callerRank || 'Prajurit AU';
@@ -2158,6 +2176,7 @@ export class P2PManager {
     const callDocRef = doc(db, 'waau_calls', callId);
     this.firestoreActiveCallUnsub = onSnapshot(
       callDocRef,
+      { includeMetadataChanges: false },
       async (snap) => {
         if (!snap.exists()) {
           if (this.activeFirestoreCallId === callId && !this.isEndingCall) {
@@ -2381,6 +2400,7 @@ export class P2PManager {
 
     this.firestoreCandidatesUnsub = onSnapshot(
       q,
+      { includeMetadataChanges: false },
       (snapshot) => {
         snapshot.docChanges().forEach((change) => {
           if (change.type !== 'added') return;
@@ -5259,6 +5279,26 @@ export class P2PManager {
 
   startCall(peerNrp: string, stream: MediaStream, type: 'voice' | 'video'): MediaConnection | null {
     const cleanNrp = normalizeNrp(peerNrp);
+    // Clean up any leftover listeners, mesh peers, or RTCPeerConnection before starting a new call
+    this.stopRoomPeersListener();
+    for (const [pNrp, sess] of Array.from(this.extraMeshPeers.entries())) {
+      this.extraMeshPeers.delete(pNrp);
+      if (sess.callUnsub) sess.callUnsub();
+      if (sess.candUnsub) sess.candUnsub();
+      if (sess.statsInterval) clearInterval(sess.statsInterval);
+      if (sess.iceRestartTimer) clearTimeout(sess.iceRestartTimer);
+      try {
+        sess.pc.close();
+      } catch (e) {}
+      this.removeMeshPeerAudioElement(pNrp);
+    }
+    if (this.activeCall) {
+      try {
+        this.activeCall.removeAllListeners?.();
+        this.activeCall.close();
+      } catch (e) {}
+      this.activeCall = null;
+    }
     this.cleanupFirestoreCallStateOnly();
 
     this.localStream = stream;
@@ -5420,7 +5460,24 @@ export class P2PManager {
         )
         .then((snap) => {
           if (!this.pendingAnswerStream || this.incomingFirestoreCall || this.firestorePc) return;
-          const ringingDoc = snap.docs.find((d) => d.data()?.status === 'ringing' && d.data()?.offer?.sdp);
+          const ringingDoc = snap.docs.find((d) => {
+            const docData = d.data();
+            if (docData?.status !== 'ringing' || !docData?.offer?.sdp) return false;
+            const createdMs =
+              docData.createdAt instanceof Timestamp
+                ? docData.createdAt.toMillis()
+                : typeof docData.createdAt?.seconds === 'number'
+                  ? docData.createdAt.seconds * 1000
+                  : typeof docData.createdAt === 'number'
+                    ? docData.createdAt
+                    : 0;
+            if (createdMs > 0 && Date.now() - createdMs > STALE_CALL_MAX_AGE_MS) {
+              this.endedFirestoreCallIds.add(d.id);
+              void this.deleteFirestoreCall(d.id);
+              return false;
+            }
+            return true;
+          });
           if (ringingDoc) {
             const queued = this.pendingAnswerStream;
             this.pendingAnswerStream = null;
@@ -5871,6 +5928,7 @@ export class P2PManager {
         where('roomId', '==', roomId),
         limit(50)
       ),
+      { includeMetadataChanges: false },
       (snapshot) => {
         if (this.isEndingCall || this.activeRoomId !== roomId) return;
         snapshot.docChanges().forEach((ch) => {
@@ -6004,6 +6062,7 @@ export class P2PManager {
 
     sess.candUnsub = onSnapshot(
       query(collection(sess.docRef, remoteSub), limit(100)),
+      { includeMetadataChanges: false },
       (snap) => {
         snap.docChanges().forEach((ch) => {
           if (ch.type === 'added') {
@@ -6016,6 +6075,7 @@ export class P2PManager {
 
     sess.callUnsub = onSnapshot(
       sess.docRef,
+      { includeMetadataChanges: false },
       async (snap) => {
         if (this.extraMeshPeers.get(peerNrp) !== sess) return;
         if (!snap.exists()) {
