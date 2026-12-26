@@ -1850,7 +1850,7 @@ export default function App() {
       direction: 'incoming' as const,
       callStatus: 'connecting' as const,
       callError: null,
-      callDiagLog: 'Meminta izin mikrofon...',
+      callDiagLog: 'Langkah 1/4: Meminta izin mic...',
       localStream: null,
       remoteStream: null,
     };

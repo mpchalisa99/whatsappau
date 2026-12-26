@@ -5388,7 +5388,10 @@ export class P2PManager {
           this.onCallStatusLogCallback?.(status);
         },
         onError: (err) => {
-          const msg = formatLiveKitError(err);
+          const msg =
+            typeof err === 'string' && err.startsWith('Gagal')
+              ? err
+              : formatLiveKitError(err);
           console.error('LiveKit call connection failed:', msg, err);
           this.onCallStatusLogCallback?.(msg);
           this.onCallErrorCallback?.(msg);
@@ -5430,7 +5433,7 @@ export class P2PManager {
         console.info('Supabase LiveKit answer broadcast warning:', err);
       });
 
-    this.onCallStatusLogCallback?.('Menyiapkan panggilan masuk...');
+    this.onCallStatusLogCallback?.('Langkah 1/4: Meminta izin mic...');
     void this.connectLiveKitForCall(cleanCallId, cleanCaller, isVideo);
   }
 
@@ -5559,9 +5562,9 @@ export class P2PManager {
         }
       }, 2000);
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+      const msg = error instanceof Error ? `${error.name ? error.name + ': ' : ''}${error.message}` : String(error);
       console.error('Failed sending Supabase LiveKit call trigger:', msg);
-      this.onCallErrorCallback?.(`Gagal: ${msg.slice(0, 44)}`);
+      this.onCallErrorCallback?.(`Gagal mengirim sinyal panggilan: ${msg}`);
       if (!this.isEndingCall) {
         this.handleRemoteCallTerminated(cleanNrp);
       }

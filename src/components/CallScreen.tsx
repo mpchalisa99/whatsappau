@@ -609,7 +609,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           {headerSubtitle}
         </p>
         <p
-          className={`text-sm font-medium mt-1 tabular-nums ${
+          className={`text-sm font-medium mt-1 tabular-nums text-center max-w-[92vw] whitespace-normal break-words px-2 ${
             callError && !effectiveConnected ? 'text-red-400' : 'text-gray-200'
           }`}
         >
@@ -620,7 +620,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           {effectiveConnected && `Terhubung · ${formatDuration(durationSeconds)}`}
         </p>
         {callError && effectiveConnected && (
-          <span className="mt-1.5 text-[11px] font-semibold text-red-300 bg-red-500/15 border border-red-400/30 px-3 py-0.5 rounded-full">
+          <span className="mt-1.5 text-[11px] font-semibold text-red-300 bg-red-500/15 border border-red-400/30 px-3 py-1 rounded-2xl text-center max-w-[92vw] whitespace-normal break-words">
             {callError}
           </span>
         )}
@@ -722,14 +722,14 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                   </div>
                 )}
                 {callError && !effectiveConnected ? (
-                  <span className="text-xs font-semibold text-red-300 bg-red-500/15 px-3 py-1 rounded-full border border-red-400/30 text-center max-w-[85vw]">
+                  <span className="text-xs font-semibold text-red-300 bg-red-500/15 px-3 py-1.5 rounded-2xl border border-red-400/30 text-center max-w-[88vw] whitespace-normal break-words">
                     {callError}
                   </span>
                 ) : (
-                  <div className="flex flex-col items-center gap-1">
+                  <div className="flex flex-col items-center gap-1 max-w-[88vw]">
                     <span className="text-xs text-gray-400 animate-pulse">Menyambung video...</span>
                     {callDiagLog && (
-                      <span className="text-[10px] font-mono text-gray-300/80 text-center max-w-[80vw] leading-tight">
+                      <span className="text-[10px] font-mono text-gray-300/85 text-center whitespace-normal break-words leading-tight px-2">
                         {callDiagLog}
                       </span>
                     )}
@@ -771,17 +771,17 @@ export const CallScreen: React.FC<CallScreenProps> = ({
               </div>
             )}
             {callError && !effectiveConnected && (
-              <span className="mt-3 text-xs font-semibold text-red-300 bg-red-500/15 px-3.5 py-1 rounded-full border border-red-400/30 text-center max-w-[90vw]">
+              <span className="mt-3 text-xs font-semibold text-red-300 bg-red-500/15 px-3.5 py-1.5 rounded-2xl border border-red-400/30 text-center max-w-[92vw] whitespace-normal break-words">
                 {callError}
               </span>
             )}
             {!callError && callStatus === 'connecting' && !effectiveConnected && (
-              <div className="mt-3 flex flex-col items-center gap-1 max-w-[90vw]">
+              <div className="mt-3 flex flex-col items-center gap-1 max-w-[92vw]">
                 <span className="text-xs font-semibold text-amber-300 bg-amber-500/10 px-3.5 py-1 rounded-full border border-amber-400/20">
                   Menyambungkan Jalur Suara...
                 </span>
                 {callDiagLog && (
-                  <span className="text-[10px] font-mono text-gray-300/85 text-center leading-tight px-2">
+                  <span className="text-[10px] font-mono text-gray-300/85 text-center leading-tight px-2 whitespace-normal break-words">
                     {callDiagLog}
                   </span>
                 )}

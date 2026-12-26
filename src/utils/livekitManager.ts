@@ -37,87 +37,46 @@ function base64UrlEncodeJson(obj: Record<string, any>): string {
   return base64UrlEncodeBytes(bytes);
 }
 
-export function formatLiveKitError(err: unknown): string {
-  const raw =
-    typeof err === 'string'
-      ? err
-      : err instanceof Error
-        ? `${err.name ? err.name + ': ' : ''}${err.message}`
-        : String(err ?? 'Unknown error');
-  const lower = raw.toLowerCase();
+export function extractLiveKitRawError(err: unknown): string {
+  if (typeof err === 'string') return err.replace(/\s+/g, ' ').trim();
+  if (err instanceof Error) {
+    const msg = (err.message || '').replace(/\s+/g, ' ').trim();
+    const name = (err.name || '').replace(/\s+/g, ' ').trim();
+    if (name && msg && !msg.startsWith(name)) {
+      return `${name}: ${msg}`;
+    }
+    return msg || name || 'Unknown error';
+  }
+  try {
+    return String(err ?? 'Unknown error').replace(/\s+/g, ' ').trim();
+  } catch {
+    return 'Unknown error';
+  }
+}
 
-  if (
-    lower.includes('invalid token') ||
-    lower.includes('token') && (lower.includes('invalid') || lower.includes('expired') || lower.includes('malformed') || lower.includes('format')) ||
-    lower.includes('401') ||
-    lower.includes('403') ||
-    lower.includes('unauthorized') ||
-    lower.includes('forbidden') ||
-    lower.includes('jwt') ||
-    lower.includes('signature') ||
-    lower.includes('nbf')
-  ) {
-    return 'Gagal: Token invalid';
+export function formatLiveKitError(err: unknown, stepInfo?: string): string {
+  const raw = extractLiveKitRawError(err);
+  const cleaned = raw || 'Unknown error';
+  if (stepInfo) {
+    if (cleaned.startsWith(`Gagal di ${stepInfo}`)) return cleaned;
+    return `Gagal di ${stepInfo}: ${cleaned}`;
   }
-  if (
-    lower.includes('notallowederror') ||
-    lower.includes('permissiondeniederror') ||
-    lower.includes('permission denied') ||
-    lower.includes('permission dismissed') ||
-    lower.includes('izin mic')
-  ) {
-    return 'Gagal: Izin mic ditolak';
-  }
-  if (
-    lower.includes('notfounderror') ||
-    lower.includes('devicesnotfounderror') ||
-    lower.includes('device not found')
-  ) {
-    return 'Gagal: Mic tidak ditemukan';
-  }
-  if (
-    lower.includes('invalid url') ||
-    lower.includes('err_invalid_url') ||
-    lower.includes('failed to construct \'websocket\'') ||
-    lower.includes('url salah')
-  ) {
-    return 'Gagal: URL salah';
-  }
-  if (lower.includes('crypto') && lower.includes('tersedia')) {
-    return 'Gagal: Crypto tidak tersedia';
-  }
-  if (lower.includes('timeout 10 detik') || lower.includes('timed out') || lower.includes('timeout')) {
-    return `Gagal: Timeout 10 detik (${raw.replace(/\s+/g, ' ').trim().slice(0, 60)})`;
-  }
-  if (
-    lower.includes('network') ||
-    lower.includes('failed to fetch') ||
-    lower.includes('could not establish') ||
-    lower.includes('connection error') ||
-    lower.includes('econn') ||
-    lower.includes('websocket') ||
-    lower.includes('offline')
-  ) {
-    return `Gagal: Jaringan (${raw.replace(/\s+/g, ' ').trim().slice(0, 60)})`;
-  }
-
-  const cleaned = raw.replace(/\s+/g, ' ').trim();
-  if (!cleaned) return 'Gagal: Koneksi gagal';
-  if (cleaned.startsWith('Gagal:')) return cleaned.slice(0, 96);
-  return `Gagal: ${cleaned.slice(0, 88)}`;
+  if (cleaned.startsWith('Gagal')) return cleaned;
+  return `Gagal: ${cleaned}`;
 }
 
 /**
- * Generate a LiveKit AccessToken JWT (HS256) in the browser/WebView using Web Crypto API.
+ * Generate a LiveKit AccessToken JWT (HS256) directly in the browser/WebView
+ * using Web Crypto API (window.crypto.subtle HMAC SHA-256), with zero Node.js deps.
  */
 export async function generateLiveKitToken(
   roomName: string,
-  identity: string,
+  participantIdentity: string,
   participantName?: string,
   ttlSeconds: number = 3600
 ): Promise<string> {
   const cleanRoom = (roomName || '').trim();
-  const cleanIdentity = (identity || '').trim();
+  const cleanIdentity = (participantIdentity || '').trim();
   if (!cleanRoom) {
     throw new Error('Room name (callId) kosong');
   }
@@ -391,6 +350,8 @@ class LiveKitManager {
     this.desiredCameraEnabled = opts.isVideo;
     this.currentFacingMode = 'user';
 
+    let currentStep = 'Langkah 1 (Meminta izin mic)';
+
     const emitStatus = (msg: string) => {
       try {
         this.callbacks.onStatus?.(msg);
@@ -398,37 +359,26 @@ class LiveKitManager {
     };
 
     try {
-      // 1. Request microphone permission BEFORE connecting to LiveKit
-      emitStatus('Meminta izin mikrofon...');
+      // Langkah 1: Minta izin mikrofon terlebih dahulu sebelum connect
+      currentStep = 'Langkah 1 (Meminta izin mic)';
+      emitStatus('Langkah 1/4: Meminta izin mic...');
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-        throw new Error('Izin mic tidak didukung di perangkat/WebView ini');
+        throw new Error('navigator.mediaDevices.getUserMedia tidak tersedia di WebView/browser ini');
       }
       let probeStream: MediaStream | null = null;
       try {
         probeStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
+          audio: true,
           video: opts.isVideo ? { facingMode: 'user' } : false,
         });
       } catch (permErr) {
-        // Fallback: if video camera failed on video call, still check mic alone
         if (opts.isVideo) {
-          emitStatus('Kamera gagal, meminta izin mikrofon saja...');
-          probeStream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
-          });
+          emitStatus('Langkah 1/4: Kamera tidak tersedia, meminta izin mic...');
+          probeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
         } else {
           throw permErr;
         }
       } finally {
-        // Immediately release probe tracks so LiveKit can acquire hardware cleanly without locking mic
         if (probeStream) {
           probeStream.getTracks().forEach((t) => {
             try {
@@ -440,10 +390,20 @@ class LiveKitManager {
       }
       if (this.connectEpoch !== myEpoch) return false;
 
-      // 2. Generate LiveKit JWT AccessToken
-      emitStatus('Mengambil token LiveKit...');
-      const token = await generateLiveKitToken(cleanRoom, cleanIdentity, opts.participantName);
+      // Langkah 2: Generate JWT token di client memakai Web Crypto API (HMAC SHA-256)
+      currentStep = 'Langkah 2 (Membuat token sesi)';
+      emitStatus('Langkah 2/4: Membuat token sesi...');
+      const token = await generateLiveKitToken(
+        cleanRoom,
+        cleanIdentity,
+        opts.participantName || cleanIdentity,
+        3600
+      );
       if (this.connectEpoch !== myEpoch) return false;
+
+      // Langkah 3: Hubungkan room.connect(LIVEKIT_URL, token, { autoSubscribe: true }) dengan timeout 20 detik
+      currentStep = 'Langkah 3 (Menghubungkan ke server suara)';
+      emitStatus('Langkah 3/4: Menghubungkan ke server suara...');
 
       const room = new Room({
         adaptiveStream: true,
@@ -528,21 +488,30 @@ class LiveKitManager {
         this.callbacks.onDisconnected?.();
       });
 
-      // 3. Connect to LiveKit Cloud with a strict 10-second timeout
-      emitStatus('Konek ke LiveKit...');
       let connectTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
       try {
         const timeoutPromise = new Promise<never>((_, reject) => {
           connectTimeoutHandle = setTimeout(() => {
-            reject(new Error('Timeout 10 detik: LiveKit tidak merespons'));
-          }, 10000);
+            reject(
+              new Error(
+                `Timeout 20 detik saat menghubungkan ke ${LIVEKIT_URL} (ICE/TURN/WebSocket tidak selesai dalam 20 detik)`
+              )
+            );
+          }, 20000);
         });
-        await Promise.race([room.connect(LIVEKIT_URL, token), timeoutPromise]);
+        await Promise.race([
+          room.connect(LIVEKIT_URL, token, {
+            autoSubscribe: true,
+            peerConnectionTimeout: 20000,
+            websocketTimeout: 20000,
+          }),
+          timeoutPromise,
+        ]);
       } catch (connectErr) {
         if (this.connectEpoch === myEpoch) {
           this.isConnected = false;
           this.isConnecting = false;
-          const formatted = formatLiveKitError(connectErr);
+          const formatted = formatLiveKitError(connectErr, currentStep);
           console.error('LiveKit room.connect failed:', formatted, connectErr);
           emitStatus(formatted);
           this.callbacks.onError?.(formatted);
@@ -580,22 +549,24 @@ class LiveKitManager {
         } catch {}
       }
 
-      // Immediately enable microphone (and camera for video calls)
-      emitStatus('Mengaktifkan mikrofon...');
+      // Langkah 4: Aktifkan mikrofon lokal setelah terhubung
+      currentStep = 'Langkah 4 (Mengaktifkan mikrofon lokal)';
+      emitStatus('Langkah 4/4: Mengaktifkan mikrofon...');
       try {
         await room.localParticipant.setMicrophoneEnabled(this.desiredMicEnabled);
       } catch (micErr) {
-        console.warn('LiveKit microphone enable warning:', micErr);
-        const micMsg = formatLiveKitError(micErr);
-        if (micMsg.includes('Izin mic') || micMsg.includes('Mic tidak ditemukan')) {
-          this.callbacks.onError?.(micMsg);
-        }
+        const micMsg = formatLiveKitError(micErr, currentStep);
+        console.warn('LiveKit microphone enable warning:', micMsg, micErr);
+        emitStatus(micMsg);
+        this.callbacks.onError?.(micMsg);
       }
       if (this.desiredCameraEnabled) {
         try {
           await room.localParticipant.setCameraEnabled(true);
         } catch (camErr) {
-          console.warn('LiveKit camera enable warning:', camErr);
+          const camMsg = formatLiveKitError(camErr, 'Langkah 4 (Mengaktifkan kamera)');
+          console.warn('LiveKit camera enable warning:', camMsg, camErr);
+          emitStatus(camMsg);
         }
       }
 
@@ -610,13 +581,13 @@ class LiveKitManager {
         });
       });
 
-      emitStatus('Terhubung ke LiveKit');
+      emitStatus('Terhubung ke server suara LiveKit');
       return true;
     } catch (err) {
       if (this.connectEpoch === myEpoch) {
         this.isConnected = false;
         this.isConnecting = false;
-        const formatted = formatLiveKitError(err);
+        const formatted = formatLiveKitError(err, currentStep);
         console.error('LiveKit connectToRoom error:', formatted, err);
         emitStatus(formatted);
         this.callbacks.onError?.(formatted);
