@@ -29,6 +29,7 @@ interface CallScreenProps {
   direction: 'incoming' | 'outgoing';
   callStatus: 'calling' | 'ringing' | 'connecting' | 'connected';
   callError?: string | null;
+  callDiagLog?: string | null;
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
   remoteStreamsByNrp?: Record<string, MediaStream>;
@@ -241,6 +242,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   type,
   callStatus,
   callError,
+  callDiagLog,
   localStream,
   remoteStream,
   remoteStreamsByNrp,
@@ -720,11 +722,18 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                   </div>
                 )}
                 {callError && !effectiveConnected ? (
-                  <span className="text-xs font-semibold text-red-300 bg-red-500/15 px-3 py-1 rounded-full border border-red-400/30">
+                  <span className="text-xs font-semibold text-red-300 bg-red-500/15 px-3 py-1 rounded-full border border-red-400/30 text-center max-w-[85vw]">
                     {callError}
                   </span>
                 ) : (
-                  <span className="text-xs text-gray-400 animate-pulse">Menyambung video...</span>
+                  <div className="flex flex-col items-center gap-1">
+                    <span className="text-xs text-gray-400 animate-pulse">Menyambung video...</span>
+                    {callDiagLog && (
+                      <span className="text-[10px] font-mono text-gray-300/80 text-center max-w-[80vw] leading-tight">
+                        {callDiagLog}
+                      </span>
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -767,9 +776,16 @@ export const CallScreen: React.FC<CallScreenProps> = ({
               </span>
             )}
             {!callError && callStatus === 'connecting' && !effectiveConnected && (
-              <span className="mt-3 text-xs font-semibold text-amber-300 bg-amber-500/10 px-3.5 py-1 rounded-full border border-amber-400/20">
-                Menyambungkan Jalur Suara...
-              </span>
+              <div className="mt-3 flex flex-col items-center gap-1 max-w-[90vw]">
+                <span className="text-xs font-semibold text-amber-300 bg-amber-500/10 px-3.5 py-1 rounded-full border border-amber-400/20">
+                  Menyambungkan Jalur Suara...
+                </span>
+                {callDiagLog && (
+                  <span className="text-[10px] font-mono text-gray-300/85 text-center leading-tight px-2">
+                    {callDiagLog}
+                  </span>
+                )}
+              </div>
             )}
             {effectiveConnected && (
               <span className="mt-3 text-xs font-semibold text-[#25D366] bg-[#00A884]/10 px-3.5 py-1 rounded-full border border-[#00A884]/25">

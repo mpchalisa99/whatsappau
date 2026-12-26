@@ -160,6 +160,7 @@ export default function App() {
     direction: 'incoming' | 'outgoing';
     callStatus: 'calling' | 'ringing' | 'connecting' | 'connected';
     callError?: string | null;
+    callDiagLog?: string | null;
     localStream: MediaStream | null;
     remoteStream: MediaStream | null;
   } | null>(null);
@@ -1203,13 +1204,21 @@ export default function App() {
               remoteStream: prev.remoteStream || p2pManager.remoteStream,
               callStatus: 'connected',
               callError: null,
+              callDiagLog: null,
             };
           }
           return prev;
         });
       },
       onCallError: (errorMessage) => {
-        setActiveCall((prev) => (prev ? { ...prev, callError: errorMessage } : prev));
+        setActiveCall((prev) =>
+          prev ? { ...prev, callError: errorMessage, callDiagLog: errorMessage } : prev
+        );
+      },
+      onCallStatusLog: (diagMessage) => {
+        setActiveCall((prev) =>
+          prev ? { ...prev, callDiagLog: diagMessage } : prev
+        );
       },
       onCallTypeChanged: (nextType) => {
         setRemoteStreamVersion((v) => v + 1);
@@ -1774,6 +1783,7 @@ export default function App() {
         direction: 'outgoing',
         callStatus: 'calling',
         callError: null,
+        callDiagLog: null,
         localStream: null,
         remoteStream: null,
       });
@@ -1840,6 +1850,7 @@ export default function App() {
       direction: 'incoming' as const,
       callStatus: 'connecting' as const,
       callError: null,
+      callDiagLog: 'Meminta izin mikrofon...',
       localStream: null,
       remoteStream: null,
     };
@@ -2220,6 +2231,7 @@ export default function App() {
           direction={activeCall.direction}
           callStatus={activeCall.callStatus}
           callError={activeCall.callError}
+          callDiagLog={activeCall.callDiagLog}
           localStream={activeCall.localStream}
           remoteStream={activeCall.remoteStream || p2pManager.remoteStream}
           remoteStreamsByNrp={remoteStreamsByNrp}

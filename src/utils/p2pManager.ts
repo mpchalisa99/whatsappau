@@ -309,6 +309,7 @@ export class P2PManager {
   private onLocalStreamUpdatedCallback?: (localStream: MediaStream) => void;
   private onCallMediaConnectedCallback?: (peerNrp: string) => void;
   private onCallErrorCallback?: (message: string) => void;
+  private onCallStatusLogCallback?: (message: string) => void;
   private onCallTypeChangedCallback?: (callType: 'voice' | 'video') => void;
   private onCallPeersChangedCallback?: (peers: CallParticipant[]) => void;
 
@@ -1196,6 +1197,7 @@ export class P2PManager {
       onLocalStreamUpdated?: (localStream: MediaStream) => void;
       onCallMediaConnected?: (peerNrp: string) => void;
       onCallError?: (message: string) => void;
+      onCallStatusLog?: (message: string) => void;
       onCallTypeChanged?: (callType: 'voice' | 'video') => void;
       onCallPeersChanged?: (peers: CallParticipant[]) => void;
     }
@@ -1223,6 +1225,7 @@ export class P2PManager {
     this.onLocalStreamUpdatedCallback = callbacks.onLocalStreamUpdated;
     this.onCallMediaConnectedCallback = callbacks.onCallMediaConnected;
     this.onCallErrorCallback = callbacks.onCallError;
+    this.onCallStatusLogCallback = callbacks.onCallStatusLog;
     this.onCallTypeChangedCallback = callbacks.onCallTypeChanged;
     this.onCallPeersChangedCallback = callbacks.onCallPeersChanged;
 
@@ -5380,9 +5383,14 @@ export class P2PManager {
           this.remoteStream = primaryStream;
           this.emitRemoteStreamsByNrp();
         },
+        onStatus: (status) => {
+          if (this.isEndingCall || this.activeFirestoreCallId !== cleanCallId) return;
+          this.onCallStatusLogCallback?.(status);
+        },
         onError: (err) => {
           const msg = formatLiveKitError(err);
           console.error('LiveKit call connection failed:', msg, err);
+          this.onCallStatusLogCallback?.(msg);
           this.onCallErrorCallback?.(msg);
         },
       },
@@ -5422,6 +5430,7 @@ export class P2PManager {
         console.info('Supabase LiveKit answer broadcast warning:', err);
       });
 
+    this.onCallStatusLogCallback?.('Menyiapkan panggilan masuk...');
     void this.connectLiveKitForCall(cleanCallId, cleanCaller, isVideo);
   }
 

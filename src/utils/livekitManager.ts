@@ -86,10 +86,11 @@ export function formatLiveKitError(err: unknown): string {
   if (lower.includes('crypto') && lower.includes('tersedia')) {
     return 'Gagal: Crypto tidak tersedia';
   }
+  if (lower.includes('timeout 10 detik') || lower.includes('timed out') || lower.includes('timeout')) {
+    return `Gagal: Timeout 10 detik (${raw.replace(/\s+/g, ' ').trim().slice(0, 60)})`;
+  }
   if (
     lower.includes('network') ||
-    lower.includes('timeout') ||
-    lower.includes('timed out') ||
     lower.includes('failed to fetch') ||
     lower.includes('could not establish') ||
     lower.includes('connection error') ||
@@ -97,13 +98,13 @@ export function formatLiveKitError(err: unknown): string {
     lower.includes('websocket') ||
     lower.includes('offline')
   ) {
-    return 'Gagal: Jaringan gagal';
+    return `Gagal: Jaringan (${raw.replace(/\s+/g, ' ').trim().slice(0, 60)})`;
   }
 
   const cleaned = raw.replace(/\s+/g, ' ').trim();
   if (!cleaned) return 'Gagal: Koneksi gagal';
-  if (cleaned.startsWith('Gagal:')) return cleaned.slice(0, 52);
-  return `Gagal: ${cleaned.slice(0, 44)}`;
+  if (cleaned.startsWith('Gagal:')) return cleaned.slice(0, 96);
+  return `Gagal: ${cleaned.slice(0, 88)}`;
 }
 
 /**
@@ -181,6 +182,7 @@ export interface LiveKitCallbacks {
   onRemoteStream?: (identity: string, stream: MediaStream) => void;
   onRemoteStreamsChanged?: (streams: Record<string, MediaStream>) => void;
   onParticipantLeft?: (identity: string) => void;
+  onStatus?: (status: string) => void;
   onError?: (err: unknown) => void;
 }
 
@@ -389,7 +391,57 @@ class LiveKitManager {
     this.desiredCameraEnabled = opts.isVideo;
     this.currentFacingMode = 'user';
 
+    const emitStatus = (msg: string) => {
+      try {
+        this.callbacks.onStatus?.(msg);
+      } catch {}
+    };
+
     try {
+      // 1. Request microphone permission BEFORE connecting to LiveKit
+      emitStatus('Meminta izin mikrofon...');
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        throw new Error('Izin mic tidak didukung di perangkat/WebView ini');
+      }
+      let probeStream: MediaStream | null = null;
+      try {
+        probeStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+          video: opts.isVideo ? { facingMode: 'user' } : false,
+        });
+      } catch (permErr) {
+        // Fallback: if video camera failed on video call, still check mic alone
+        if (opts.isVideo) {
+          emitStatus('Kamera gagal, meminta izin mikrofon saja...');
+          probeStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+        } else {
+          throw permErr;
+        }
+      } finally {
+        // Immediately release probe tracks so LiveKit can acquire hardware cleanly without locking mic
+        if (probeStream) {
+          probeStream.getTracks().forEach((t) => {
+            try {
+              t.stop();
+            } catch {}
+          });
+          probeStream = null;
+        }
+      }
+      if (this.connectEpoch !== myEpoch) return false;
+
+      // 2. Generate LiveKit JWT AccessToken
+      emitStatus('Mengambil token LiveKit...');
       const token = await generateLiveKitToken(cleanRoom, cleanIdentity, opts.participantName);
       if (this.connectEpoch !== myEpoch) return false;
 
@@ -476,14 +528,23 @@ class LiveKitManager {
         this.callbacks.onDisconnected?.();
       });
 
+      // 3. Connect to LiveKit Cloud with a strict 10-second timeout
+      emitStatus('Konek ke LiveKit...');
+      let connectTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
       try {
-        await room.connect(LIVEKIT_URL, token);
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          connectTimeoutHandle = setTimeout(() => {
+            reject(new Error('Timeout 10 detik: LiveKit tidak merespons'));
+          }, 10000);
+        });
+        await Promise.race([room.connect(LIVEKIT_URL, token), timeoutPromise]);
       } catch (connectErr) {
         if (this.connectEpoch === myEpoch) {
           this.isConnected = false;
           this.isConnecting = false;
           const formatted = formatLiveKitError(connectErr);
           console.error('LiveKit room.connect failed:', formatted, connectErr);
+          emitStatus(formatted);
           this.callbacks.onError?.(formatted);
         }
         try {
@@ -495,6 +556,11 @@ class LiveKitManager {
           this.currentRoomName = '';
         }
         return false;
+      } finally {
+        if (connectTimeoutHandle !== null) {
+          clearTimeout(connectTimeoutHandle);
+          connectTimeoutHandle = null;
+        }
       }
 
       if (this.connectEpoch !== myEpoch) {
@@ -515,6 +581,7 @@ class LiveKitManager {
       }
 
       // Immediately enable microphone (and camera for video calls)
+      emitStatus('Mengaktifkan mikrofon...');
       try {
         await room.localParticipant.setMicrophoneEnabled(this.desiredMicEnabled);
       } catch (micErr) {
@@ -543,6 +610,7 @@ class LiveKitManager {
         });
       });
 
+      emitStatus('Terhubung ke LiveKit');
       return true;
     } catch (err) {
       if (this.connectEpoch === myEpoch) {
@@ -550,6 +618,7 @@ class LiveKitManager {
         this.isConnecting = false;
         const formatted = formatLiveKitError(err);
         console.error('LiveKit connectToRoom error:', formatted, err);
+        emitStatus(formatted);
         this.callbacks.onError?.(formatted);
       }
       return false;
