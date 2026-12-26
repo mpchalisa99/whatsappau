@@ -511,7 +511,31 @@ export class P2PManager {
           (callerNrp ? `Prajurit (${callerNrp})` : 'Panggilan Masuk');
         const isVideo = detail?.callType === 'video' || detail?.isVideo === true;
         const callType = isVideo ? 'video' : 'audio';
+        const callId = String(detail?.callId || '').trim();
+        const nativeAction = String(detail?.action || detail?.autoAction || '').toLowerCase().trim();
         const holdRing = detail?.holdRing === true;
+
+        if (nativeAction === 'accept' || nativeAction === 'reject') {
+          if (nativeAction === 'accept') {
+            this.ensureConnected();
+            if (this.myNrp) {
+              this.startFirestoreListeners();
+            }
+          }
+          window.dispatchEvent(
+            new CustomEvent('waau-native-call-decision', {
+              detail: {
+                decision: nativeAction === 'accept' ? 'answer' : 'reject',
+                action: nativeAction,
+                callerNrp,
+                callerName,
+                callType,
+                callId,
+              },
+            })
+          );
+          return;
+        }
 
         if (callerNrp && this.isCallerRecentlyRejected(callerNrp)) {
           return;

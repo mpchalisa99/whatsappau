@@ -67,7 +67,18 @@ const STATUS_PRIORITY: Record<'sent' | 'delivered' | 'read', number> = {
 };
 
 export default function App() {
-  const [showSplash, setShowSplash] = useState(true);
+  const [showSplash, setShowSplash] = useState(() => {
+    try {
+      const pendingRaw = (window as any).AndroidBridge?.consumePendingCall?.();
+      if (pendingRaw && typeof pendingRaw === 'string' && pendingRaw.length > 2) {
+        return false;
+      }
+      if ((window as any).__WAAU_AUTO_ANSWER_PENDING__?.active) {
+        return false;
+      }
+    } catch {}
+    return true;
+  });
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() =>
     loadStoredJson<UserProfile | null>('wau_user_profile', 'whatsappau_profile', null)
   );
@@ -251,6 +262,13 @@ export default function App() {
   const privacySettingsRef = useRef(privacySettings);
   const callConnectedAtRef = useRef<number | null>(null);
   const readyGateTokenRef = useRef<number>(0);
+  const nativeDecisionLockRef = useRef<{
+    callerNrp: string;
+    action: 'accept' | 'reject';
+    callId?: string;
+    expiresAt: number;
+  } | null>(null);
+  const acceptInFlightRef = useRef(false);
 
   useEffect(() => {
     contactsRef.current = mergedContacts;
@@ -497,6 +515,24 @@ export default function App() {
     if (p2pManager.isCallerRecentlyRejected(cleanCaller)) {
       return;
     }
+
+    // Never re-show the React Accept/Reject modal if native already accepted/rejected
+    // or if this call is already active/connecting.
+    const lock = nativeDecisionLockRef.current;
+    if (lock && Date.now() < lock.expiresAt) {
+      if (!lock.callerNrp || !cleanCaller || lock.callerNrp === cleanCaller) {
+        setShowSplash(false);
+        return;
+      }
+    }
+    const curActive = activeCallRef.current;
+    if (curActive && (!cleanCaller || normalizeNrp(curActive.peerNrp) === cleanCaller)) {
+      setShowSplash(false);
+      return;
+    }
+
+    // Always dismiss splash immediately so incoming call buttons are never covered
+    setShowSplash(false);
 
     const token = ++readyGateTokenRef.current;
 
@@ -1486,6 +1522,8 @@ export default function App() {
     const currentIncoming = incomingCallRef.current;
     const targetNrp = normalizeNrp(currentIncoming?.callerNrp || callerNrpOverride || '');
     if (!targetNrp) return;
+    if (acceptInFlightRef.current) return;
+    acceptInFlightRef.current = true;
     p2pManager.unlockAudioPlaybackNow();
 
     const matchedContact = contactsRef.current.find((c) => normalizeNrp(c.id) === targetNrp);
@@ -1501,12 +1539,39 @@ export default function App() {
         ? currentIncoming.isVideo
         : callTypeOverride === 'video';
 
+    // Lock out any duplicate IncomingCallModal from Firestore/FCM while connecting
+    nativeDecisionLockRef.current = {
+      callerNrp: targetNrp,
+      action: 'accept',
+      expiresAt: Date.now() + 25000,
+    };
     readyGateTokenRef.current++;
     soundManager.stopAllRingtones();
+    setShowSplash(false);
+    setIncomingCall(null);
+
     try {
       (window as any).AndroidBridge?.stopRingtone?.();
       (window as any).AndroidBridge?.dismissCallNotification?.();
     } catch (e) {}
+
+    // Immediately transition straight to Active Call screen (never show a second Terima/Tolak modal)
+    callConnectedAtRef.current = null;
+    setCallParticipants([]);
+    setRemoteStreamsByNrp({});
+    const nextActiveCall = {
+      peerNrp: targetNrp,
+      peerName: resolvedName,
+      rank: resolvedRank,
+      avatar: resolvedAvatar,
+      type: (isVideoCall ? 'video' : 'voice') as 'voice' | 'video',
+      direction: 'incoming' as const,
+      callStatus: 'connecting' as const,
+      localStream: null,
+      remoteStream: null,
+    };
+    activeCallRef.current = nextActiveCall;
+    setActiveCall(nextActiveCall);
 
     try {
       const isGroupVideo = isVideoCall && p2pManager.isIncomingGroupCall();
@@ -1533,9 +1598,17 @@ export default function App() {
         });
       }
 
-      callConnectedAtRef.current = null;
-      setCallParticipants([]);
-      setRemoteStreamsByNrp({});
+      // If the user ended/cancelled while media permission was resolving, stop tracks cleanly.
+      const stillActive = activeCallRef.current;
+      if (!stillActive || normalizeNrp(stillActive.peerNrp) !== targetNrp) {
+        stream.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {}
+        });
+        return;
+      }
+
       p2pManager.answerIncomingCall(stream);
       p2pManager.unlockAudioPlaybackNow();
       void p2pManager.sendCallSignal(targetNrp, 'ANSWERED');
@@ -1548,22 +1621,17 @@ export default function App() {
         );
       } catch (e) {}
 
-      setActiveCall({
-        peerNrp: targetNrp,
-        peerName: resolvedName,
-        rank: resolvedRank,
-        avatar: resolvedAvatar,
-        type: isVideoCall ? 'video' : 'voice',
-        direction: 'incoming',
-        callStatus: 'connecting',
-        localStream: stream,
-        remoteStream: null,
-      });
-
-      setIncomingCall(null);
+      setActiveCall((prev) =>
+        prev && normalizeNrp(prev.peerNrp) === targetNrp
+          ? { ...prev, localStream: stream }
+          : prev
+      );
     } catch (err: any) {
       console.error('Failed to get media for answering call:', err);
+      setActiveCall(null);
       handleRejectIncomingCall(targetNrp);
+    } finally {
+      acceptInFlightRef.current = false;
     }
   };
 
@@ -1657,34 +1725,104 @@ export default function App() {
   endRef.current = handleEndActiveCall;
 
   useEffect(() => {
+    const applyNativeDecision = (
+      decision: 'accept' | 'reject',
+      callerNrp?: string,
+      callerName?: string,
+      callType?: string,
+      callId?: string
+    ) => {
+      const cleanCaller = normalizeNrp(callerNrp || '');
+      setShowSplash(false);
+      setIncomingCall(null);
+      nativeDecisionLockRef.current = {
+        callerNrp: cleanCaller,
+        action: decision,
+        callId: callId || undefined,
+        expiresAt: Date.now() + (decision === 'accept' ? 25000 : 15000),
+      };
+      if (decision === 'reject') {
+        soundManager.stopAllRingtones();
+        if (incomingCallRef.current || cleanCaller) {
+          rejectRef.current(cleanCaller || undefined);
+        } else if (activeCallRef.current) {
+          endRef.current();
+        }
+      } else {
+        void acceptRef.current(cleanCaller || undefined, callerName, callType);
+      }
+    };
+
     (window as any).__WAAU_NATIVE_ANSWER__ = (
       callerNrp?: string,
       callerName?: string,
-      callType?: string
+      callType?: string,
+      callId?: string
     ) => {
-      void acceptRef.current(callerNrp, callerName, callType);
+      applyNativeDecision('accept', callerNrp, callerName, callType, callId);
     };
-    (window as any).__WAAU_NATIVE_REJECT__ = (callerNrp?: string) => {
-      if (incomingCallRef.current || callerNrp) {
-        rejectRef.current(callerNrp);
-      } else if (activeCallRef.current) {
-        endRef.current();
-      }
+    (window as any).__WAAU_NATIVE_REJECT__ = (callerNrp?: string, callId?: string) => {
+      applyNativeDecision('reject', callerNrp, undefined, undefined, callId);
     };
+
     const handleUnifiedDecisionEvent = (ev: Event) => {
       const detail = (ev as CustomEvent)?.detail;
-      if (!detail || !detail.decision) return;
-      if (detail.decision === 'reject') {
-        rejectRef.current(detail.callerNrp);
-      } else if (detail.decision === 'answer') {
-        void acceptRef.current(detail.callerNrp, detail.callerName, detail.callType);
+      if (!detail) return;
+      const rawAction = String(detail.action || detail.decision || detail.autoAction || '').toLowerCase().trim();
+      if (rawAction === 'reject') {
+        applyNativeDecision('reject', detail.callerNrp, detail.callerName, detail.callType, detail.callId);
+      } else if (rawAction === 'answer' || rawAction === 'accept') {
+        applyNativeDecision('accept', detail.callerNrp, detail.callerName, detail.callType, detail.callId);
       }
     };
+
+    const handleNativeIncomingSplashBypass = (ev: Event) => {
+      setShowSplash(false);
+      let detail = (ev as CustomEvent)?.detail;
+      if (typeof detail === 'string') {
+        try {
+          detail = JSON.parse(detail);
+        } catch {}
+      }
+      if (!detail) return;
+      const rawAction = String(detail.action || detail.autoAction || '').toLowerCase().trim();
+      if (rawAction === 'accept' || rawAction === 'reject') {
+        applyNativeDecision(rawAction, detail.callerNrp, detail.callerName, detail.callType, detail.callId);
+      }
+    };
+
     window.addEventListener('waau-native-call-decision', handleUnifiedDecisionEvent);
+    window.addEventListener('native-incoming-call', handleNativeIncomingSplashBypass);
+    window.addEventListener('native-fcm-incoming-call', handleNativeIncomingSplashBypass);
+
+    // Check any pending call action left by Android MainActivity on cold start
+    try {
+      const bridge = (window as any).AndroidBridge;
+      const rawPending = bridge?.consumePendingCall?.();
+      if (rawPending && typeof rawPending === 'string' && rawPending.length > 2) {
+        const pending = JSON.parse(rawPending);
+        const pendingAction = String(pending?.action || pending?.autoAction || '').toLowerCase().trim();
+        if (pendingAction === 'accept' || pendingAction === 'reject') {
+          bridge?.clearPendingCall?.();
+          applyNativeDecision(
+            pendingAction,
+            pending.callerNrp,
+            pending.callerName,
+            pending.callType,
+            pending.callId
+          );
+        } else if (pending?.callerNrp || pending?.callerName) {
+          setShowSplash(false);
+        }
+      }
+    } catch {}
+
     return () => {
       delete (window as any).__WAAU_NATIVE_ANSWER__;
       delete (window as any).__WAAU_NATIVE_REJECT__;
       window.removeEventListener('waau-native-call-decision', handleUnifiedDecisionEvent);
+      window.removeEventListener('native-incoming-call', handleNativeIncomingSplashBypass);
+      window.removeEventListener('native-fcm-incoming-call', handleNativeIncomingSplashBypass);
     };
   }, []);
 
@@ -1692,7 +1830,7 @@ export default function App() {
     return <OnboardingModal onComplete={handleCompleteOnboarding} />;
   }
 
-  if (showSplash) {
+  if (showSplash && !incomingCall && !activeCall) {
     return <Splash onFinish={() => setShowSplash(false)} />;
   }
 

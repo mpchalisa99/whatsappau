@@ -506,9 +506,19 @@ jobs:
                   return false;
                 }
 
-                function clickWebAcceptButton() {
+                function clickWebAcceptButton(pending) {
                   if (typeof window.__WAAU_NATIVE_ANSWER__ === "function") {
-                    try { window.__WAAU_NATIVE_ANSWER__(); } catch (e) {}
+                    if (pending && pending.dispatched) return "dispatched";
+                    if (pending) pending.dispatched = true;
+                    try {
+                      window.__WAAU_NATIVE_ANSWER__(
+                        pending ? pending.callerNrp : "",
+                        pending ? pending.callerName : "",
+                        pending ? pending.callType : "audio",
+                        pending ? pending.callId : ""
+                      );
+                    } catch (e) {}
+                    return "dispatched";
                   }
                   const buttons = Array.from(document.querySelectorAll("button, [role=button]")).filter(b => !b.closest("#waau-native-call-hud"));
 
@@ -558,7 +568,7 @@ jobs:
                     p.chatOpened = openCallerChatIfNeeded(p.callerNrp, p.callerName);
                   }
 
-                  clickWebAcceptButton();
+                  clickWebAcceptButton(p);
                 }
 
                 setInterval(runCallRecoveryCycle, 350);
@@ -570,6 +580,9 @@ jobs:
                     if (!raw || raw.length <= 2) return;
                     const detail = JSON.parse(raw);
                     if (detail && (detail.callerName || detail.callerNrp)) {
+                      const action = String(detail.action || detail.autoAction || "").toLowerCase().trim();
+                      detail.action = action;
+                      detail.autoAction = action;
                       if (typeof window.AndroidBridge.clearPendingCall === "function") {
                         window.AndroidBridge.clearPendingCall();
                       }
@@ -577,12 +590,12 @@ jobs:
                         return;
                       }
                       forceReconnectAllPeers();
-                      if (detail.autoAction === "accept") {
+                      if (action === "accept") {
                         prewarmCallMedia((detail.callType || "").toLowerCase() === "video");
                       }
                       window.dispatchEvent(new CustomEvent("native-incoming-call", { detail }));
-                      if (detail.autoAction === "accept" || detail.autoAction === "reject") {
-                        window.__WAAU_NATIVE_CALL_ACTION__(detail.autoAction, detail.callerNrp, detail.callerName, detail.callType);
+                      if (action === "accept" || action === "reject") {
+                        window.__WAAU_NATIVE_CALL_ACTION__(action, detail.callerNrp, detail.callerName, detail.callType, detail.callId);
                       }
                     }
                   } catch (e) {}
@@ -951,7 +964,7 @@ jobs:
                   } catch (err) {}
                 };
 
-                window.__WAAU_NATIVE_CALL_ACTION__ = function(actionType, callerNrp, callerName, callType) {
+                window.__WAAU_NATIVE_CALL_ACTION__ = function(actionType, callerNrp, callerName, callType, callId) {
                   try {
                     if (actionType === "accept") {
                       const isVid = (callType || "").toLowerCase() === "video";
@@ -960,8 +973,10 @@ jobs:
                         callerNrp: callerNrp || "",
                         callerName: callerName || "",
                         callType: callType || "audio",
+                        callId: callId || "",
                         expiresAt: Date.now() + 45000,
-                        chatOpened: false
+                        chatOpened: false,
+                        dispatched: false
                       };
 
                       prewarmCallMedia(isVid);
@@ -970,15 +985,15 @@ jobs:
                     } else if (actionType === "reject") {
                       hideCallHud();
                       clearOutgoingCallState();
-                      window.__WAAU_AUTO_ANSWER_PENDING__ = { active: false, callerNrp: "", callerName: "", callType: "audio", expiresAt: 0, chatOpened: false };
+                      window.__WAAU_AUTO_ANSWER_PENDING__ = { active: false, callerNrp: "", callerName: "", callType: "audio", callId: "", expiresAt: 0, chatOpened: false, dispatched: false };
                       if (typeof window.__WAAU_NATIVE_REJECT__ === "function") {
-                        window.__WAAU_NATIVE_REJECT__();
+                        window.__WAAU_NATIVE_REJECT__(callerNrp || "", callId || "");
+                        return;
                       }
                       const buttons = Array.from(document.querySelectorAll("button, [role=button]")).filter(b => b.offsetParent !== null);
                       const rejectBtn = buttons.find(b => {
                         const t = (b.innerText || b.getAttribute("aria-label") || b.title || "").toLowerCase();
-                        const cls = (typeof b.className === "string" ? b.className : "").toLowerCase();
-                        return t.includes("tolak") || t.includes("tutup") || t.includes("reject") || t.includes("decline") || t.includes("hang") || cls.includes("red-500") || cls.includes("red-600");
+                        return t.includes("tolak") || t.includes("reject") || t.includes("decline");
                       });
                       if (rejectBtn) rejectBtn.click();
                     }
@@ -2574,6 +2589,7 @@ jobs:
                   PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
                   boolean isScreenLockedOrOff = (km != null && km.isKeyguardLocked()) || (pm != null && !pm.isInteractive());
                   if (MainActivity.isAppInForeground && !isScreenLockedOrOff) {
+                      MainActivity.dispatchIncomingCallToWebView(safeName, safeNrp, safeType, "");
                       return;
                   }
 
@@ -2769,6 +2785,7 @@ jobs:
 
           public class MainActivity extends BridgeActivity {
               public static volatile boolean isAppInForeground = false;
+              private static volatile MainActivity activeInstance = null;
               private static volatile String activeOutgoingTargetNrp = "";
               private static volatile long activeOutgoingUntil = 0;
               private String cachedFcmToken = "";
@@ -2777,6 +2794,23 @@ jobs:
               private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v26";
 
               private ActivityResultLauncher<Intent> qrFallbackLauncher;
+
+              public static void dispatchIncomingCallToWebView(String callerName, String callerNrp, String callType, String callId) {
+                  MainActivity inst = activeInstance;
+                  if (inst == null) return;
+                  inst.runOnUiThread(() -> {
+                      try {
+                          if (inst.bridge != null && inst.bridge.getWebView() != null) {
+                              String safeName = inst.safeText(callerName);
+                              String safeNrp = inst.safeText(callerNrp);
+                              String safeType = inst.safeText(callType);
+                              String safeId = inst.safeText(callId);
+                              String js = "window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:{callerName:'" + inst.safeJs(safeName) + "',callerNrp:'" + inst.safeJs(safeNrp) + "',callType:'" + inst.safeJs(safeType) + "',callId:'" + inst.safeJs(safeId) + "'}}));";
+                              inst.bridge.getWebView().evaluateJavascript(js, null);
+                          }
+                      } catch (Exception ignored) {}
+                  });
+              }
 
               public static boolean isOutgoingCallActive(String incomingNrp) {
                   if (System.currentTimeMillis() > activeOutgoingUntil) {
@@ -2793,6 +2827,7 @@ jobs:
 
               @Override
               public void onCreate(Bundle savedInstanceState) {
+                  activeInstance = this;
                   applySystemBarsDarkTheme();
                   applyLockScreenFlags();
                   initActivityResultLaunchers();
@@ -3135,10 +3170,23 @@ jobs:
                           String callerName = safeText(intent.getStringExtra("callerName"));
                           String callerNrp = safeText(intent.getStringExtra("callerNrp"));
                           String callType = safeText(intent.getStringExtra("callType"));
+                          String callId = safeText(intent.getStringExtra("callId"));
                           String autoAction = safeText(intent.getStringExtra("auto_action"));
 
-                          pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\",\"autoAction\":\"" + autoAction + "\"}";
+                          pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\",\"callId\":\"" + callId + "\",\"action\":\"" + autoAction + "\",\"autoAction\":\"" + autoAction + "\"}";
                           pendingCallTimestamp = System.currentTimeMillis();
+
+                          if ("accept".equals(autoAction) || "reject".equals(autoAction)) {
+                              final String decisionJs = "accept".equals(autoAction) ? "answer" : "reject";
+                              final String js = "window.dispatchEvent(new CustomEvent('waau-native-call-decision',{detail:{decision:'" + decisionJs + "',action:'" + safeJs(autoAction) + "',callerName:'" + safeJs(callerName) + "',callerNrp:'" + safeJs(callerNrp) + "',callType:'" + safeJs(callType) + "',callId:'" + safeJs(callId) + "'}}));";
+                              if (this.bridge != null && this.bridge.getWebView() != null) {
+                                  this.bridge.getWebView().post(() -> {
+                                      try {
+                                          this.bridge.getWebView().evaluateJavascript(js, null);
+                                      } catch (Exception ignored) {}
+                                  });
+                              }
+                          }
 
                           if ("accept".equals(autoAction)) {
                               boolean isVid = "video".equalsIgnoreCase(callType);

@@ -40,77 +40,22 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
     onReject();
   };
 
-  // STAGE 1: Halaman Logo Swa Bhuwana Paksa di paling depan saat panggilan masuk
-  // hingga sistem siap / online untuk menerima telepon.
-  if (!isSystemReady) {
-    return (
-      <div
-        data-waau-incoming-call="true"
-        data-waau-swabhuwana-splash="true"
-        className="fixed inset-0 h-[100dvh] w-full z-[120] bg-[#060B0E] flex flex-col items-center justify-between text-white px-5 pt-[max(env(safe-area-inset-top),20px)] pb-[max(env(safe-area-inset-bottom),24px)] select-none animate-fadeIn overflow-hidden"
-      >
-        {/* Top identity */}
-        <div className="flex flex-col items-center text-center pt-2 w-full max-w-md z-10">
-          <div className="flex items-center gap-1.5 text-[11px] sm:text-xs font-bold tracking-[0.08em] uppercase text-[#5EEAD4]">
-            <Shield className="w-3.5 h-3.5 text-[#FACC15] shrink-0" />
-            <span>WHATSAPPAU · SWA BHUWANA PAKSA</span>
-          </div>
-
-          <p className="text-sm sm:text-lg text-slate-300 mt-4">
-            {isVideo ? 'Panggilan Video Masuk...' : 'Panggilan Suara Masuk...'}
-          </p>
-
-          <h2 className="text-2xl sm:text-4xl font-bold text-white tracking-tight leading-tight mt-1.5 px-2 break-words max-w-full">
-            {callerName}
-          </h2>
-
-          {callerNrp && (
-            <p className="text-sm sm:text-base font-mono text-slate-300 tracking-wide mt-1 tabular-nums">
-              NRP: {callerNrp}
-            </p>
-          )}
-        </div>
-
-        {/* Center Swa Bhuwana Paksa Emblem */}
-        <div className="flex-1 w-full flex flex-col items-center justify-center relative my-2 z-10 min-h-0">
-          <div className="relative flex items-center justify-center w-[min(68vw,270px)] max-h-[36dvh] aspect-square">
-            <div className="absolute inset-2 rounded-full border border-amber-400/25 animate-ping" />
-            <div className="absolute inset-6 rounded-full bg-amber-400/15 blur-2xl animate-pulse pointer-events-none" />
-            <img
-              src="/logo-tniau.png"
-              alt="Lambang Swa Bhuwana Paksa TNI AU"
-              draggable={false}
-              className="w-full h-full object-contain rounded-full mix-blend-lighten relative z-10 animate-wau-emblem"
-            />
-          </div>
-        </div>
-
-        {/* Bottom Readiness Indicator */}
-        <div className="flex flex-col items-center gap-2 pb-4 z-10 text-center">
-          <div className="flex items-center gap-2 px-4 py-2 rounded-full bg-[#111B21] border border-amber-400/30 text-amber-300 text-xs font-semibold">
-            <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse" />
-            <span>Menyiapkan jalur P2P online...</span>
-          </div>
-          <p className="text-[11px] text-slate-400">
-            Tombol Tolak &amp; Terima muncul otomatis saat sistem siap
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  // STAGE 2: Sistem sudah siap / online -> Logo Swa Bhuwana menghilang,
-  // tampilkan layar panggilan masuk dengan tombol TOLAK dan TERIMA yang aktif penuh.
+  // Always render the single Incoming Call overlay at the topmost layer (z-[9999])
+  // with immediately responsive TOLAK (red) and TERIMA (green) buttons.
   return (
     <div
       data-waau-incoming-call="true"
       data-waau-call-ready="true"
-      className="fixed inset-0 h-[100dvh] w-full z-[110] bg-[#0B141A] flex flex-col items-center justify-between text-white px-5 pt-[max(env(safe-area-inset-top),20px)] pb-[max(env(safe-area-inset-bottom),28px)] select-none animate-fadeIn overflow-hidden"
+      className="fixed inset-0 h-[100dvh] w-full z-[9999] pointer-events-auto bg-[#0B141A] flex flex-col items-center justify-between text-white px-5 pt-[max(env(safe-area-inset-top),20px)] pb-[max(env(safe-area-inset-bottom),28px)] select-none animate-fadeIn overflow-hidden"
     >
       {/* Top tactical banner & caller identity */}
       <div className="flex flex-col items-center text-center pt-2 w-full max-w-md z-10">
         <div className="flex items-center gap-1.5 text-[11px] sm:text-xs text-[#25D366] font-semibold bg-[#00A884]/15 px-3.5 py-1 rounded-full border border-[#00A884]/30">
-          <Wifi className="w-3.5 h-3.5 shrink-0" />
+          {isSystemReady ? (
+            <Wifi className="w-3.5 h-3.5 shrink-0" />
+          ) : (
+            <Shield className="w-3.5 h-3.5 shrink-0 text-[#FACC15]" />
+          )}
           <span>Jalur P2P Online · Terenkripsi AES-256-GCM</span>
         </div>
 
@@ -148,7 +93,7 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
       </div>
 
       {/* Bottom Action Buttons: TOLAK & TERIMA */}
-      <div className="w-full max-w-[290px] flex items-center justify-around gap-6 pb-2 z-10 shrink-0">
+      <div className="w-full max-w-[290px] flex items-center justify-around gap-6 pb-2 z-10 shrink-0 pointer-events-auto">
         {/* Tombol TOLAK */}
         <div className="flex flex-col items-center gap-2.5">
           <button
@@ -158,7 +103,7 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
             disabled={submitting !== null}
             aria-label="Tolak"
             title="Tolak Panggilan"
-            className="w-[72px] h-[72px] rounded-full bg-red-600 hover:bg-red-500 active:scale-90 text-white flex items-center justify-center shadow-2xl shadow-red-600/35 transition-all cursor-pointer disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+            className="w-[72px] h-[72px] rounded-full bg-red-600 hover:bg-red-500 active:scale-90 text-white flex items-center justify-center shadow-2xl shadow-red-600/35 transition-all cursor-pointer touch-manipulation disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
           >
             <PhoneOff className="w-8 h-8" />
           </button>
@@ -176,7 +121,7 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
             disabled={submitting !== null}
             aria-label="Terima"
             title="Terima Panggilan"
-            className="w-[72px] h-[72px] rounded-full bg-[#16A34A] hover:bg-[#22C55E] active:scale-90 text-white flex items-center justify-center shadow-2xl shadow-emerald-500/35 transition-all cursor-pointer animate-bounce focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:opacity-60"
+            className="w-[72px] h-[72px] rounded-full bg-[#16A34A] hover:bg-[#22C55E] active:scale-90 text-white flex items-center justify-center shadow-2xl shadow-emerald-500/35 transition-all cursor-pointer touch-manipulation animate-bounce focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:opacity-60"
           >
             {isVideo ? <Video className="w-8 h-8" /> : <Phone className="w-8 h-8" />}
           </button>
