@@ -225,7 +225,7 @@ service cloud.firestore {
         && data.callerRank is string && data.callerRank.size() <= 60
         && (!('callerAvatar' in data) || (data.callerAvatar is string && data.callerAvatar.size() <= 30000))
         && data.callType in ['voice', 'video']
-        && data.status in ['ringing', 'answered', 'hangup']
+        && data.status in ['ringing', 'answered', 'hangup', 'ended']
         && (!('renegotiateBy' in data) || isValidNrp(data.renegotiateBy))
         && isValidSdpMap(data.offer, 'offer')
         && (!('answer' in data) || isValidSdpMap(data.answer, 'answer'))
@@ -296,7 +296,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
       allow update: if isValidId(callId)
         && isValidCall(incoming())
-        && existing().status != 'hangup'
+        && !(existing().status in ['hangup', 'ended'])
         && incoming().callId == existing().callId
         && incoming().callerNrp == existing().callerNrp
         && incoming().calleeNrp == existing().calleeNrp
@@ -329,8 +329,8 @@ service cloud.firestore {
           ((existing().status == 'ringing' || existing().status == 'answered')
             && incoming().status == existing().status
             && incoming().diff(existing()).affectedKeys().hasOnly(['roomId', 'participants', 'updatedAt'])) ||
-          // Action: Caller or Callee hangs up
-          (incoming().status == 'hangup'
+          // Action: Caller or Callee hangs up or ends call
+          (incoming().status in ['hangup', 'ended']
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
         );
       allow delete: if isValidId(callId);

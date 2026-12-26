@@ -37,6 +37,7 @@ import {
 } from './crypto';
 import { saveFileToLocalDb, getFileObjectUrlFromLocalDb } from './fileStorage';
 import { soundManager } from './audio';
+import { livekitManager } from './livekitManager';
 
 const MASTER_NRP_MAP = masterNrp as Record<string, string>;
 
@@ -669,6 +670,7 @@ export class P2PManager {
   }
 
   public resumeRemoteAudioPlayback() {
+    livekitManager.resumeAudioPlayback();
     if (typeof document === 'undefined') return;
     const isGroupGridVideo =
       this.activeFirestoreCallType === 'video' && this.getActiveCallParticipantNrps().length > 2;
@@ -2241,12 +2243,7 @@ export class P2PManager {
 
     if (this.isCallerRecentlyRejected(callerNrp) && !this.activeRoomId && !isSameGroupContext) {
       this.endedFirestoreCallIds.add(callId);
-      try {
-        await updateDoc(doc(db, 'waau_calls', callId), {
-          status: 'hangup',
-          updatedAt: serverTimestamp(),
-        });
-      } catch (e) {}
+      void this.markCallEndedInFirestore(callId);
       void this.deleteFirestoreCall(callId);
       return;
     }
@@ -2372,9 +2369,16 @@ export class P2PManager {
     this.subscribeToFirestoreCallDoc(callId, callerNrp, 'callee');
 
     if (this.pendingAnswerStream) {
-      const queued = this.pendingAnswerStream;
+      const queued = this.pendingAnswerStream as MediaStream;
       this.pendingAnswerStream = null;
-      void this.answerFirestoreCall(callId, queued);
+      if (this.isLiveKitSdp(offerObj.sdp)) {
+        try {
+          queued.getTracks().forEach((t: MediaStreamTrack) => t.stop());
+        } catch {}
+        this.answerLiveKitCall(callId, callerNrp, isVideo);
+      } else {
+        void this.answerFirestoreCall(callId, queued);
+      }
       return;
     }
 
@@ -2465,6 +2469,33 @@ export class P2PManager {
           this.clearCallRetryTimers();
           this.onCallSignalCallback?.(peerNrp, 'RINGING');
           this.emitAllCallPeers();
+        }
+
+        // Handle LiveKit Cloud call accepted: connect caller immediately to roomName = callId
+        const isLiveKitCall =
+          this.isLiveKitSdp(data.offer?.sdp) || this.isLiveKitSdp(data.answer?.sdp);
+        if (role === 'caller' && isLiveKitCall && data.status === 'answered') {
+          this.hasPeerSignaledCall = true;
+          if (!this.callAnsweredAt) {
+            this.callAnsweredAt = Date.now();
+          }
+          if (this.primaryPeerCallStatus !== 'connected') {
+            this.primaryPeerCallStatus = 'connecting';
+          }
+          this.clearCallRetryTimers();
+          soundManager.stopAllRingtones();
+          this.onCallSignalCallback?.(peerNrp, 'ANSWERED');
+          this.emitAllCallPeers();
+          if (
+            livekitManager.getCurrentRoomName() !== callId ||
+            (!livekitManager.isConnected && !livekitManager.isActive())
+          ) {
+            void this.connectLiveKitForCall(callId, peerNrp, this.activeFirestoreCallType === 'video');
+          }
+          return;
+        }
+        if (isLiveKitCall) {
+          return;
         }
 
         // Handle incoming remote ANSWER (initial or renegotiated)
@@ -5600,9 +5631,161 @@ export class P2PManager {
     return task;
   }
 
-  startCall(peerNrp: string, stream: MediaStream, type: 'voice' | 'video'): MediaConnection | null {
+  private isLiveKitSdp(sdp: unknown): boolean {
+    return typeof sdp === 'string' && sdp.startsWith('LIVEKIT:');
+  }
+
+  public getActiveCallId(): string {
+    return this.incomingFirestoreCall?.callId || this.activeFirestoreCallId || '';
+  }
+
+  public async setCallMicrophoneEnabled(enabled: boolean): Promise<void> {
+    if (livekitManager.isActive()) {
+      await livekitManager.setMicrophoneEnabled(enabled);
+      return;
+    }
+    if (this.localStream) {
+      this.localStream.getAudioTracks().forEach((t) => {
+        t.enabled = enabled;
+      });
+    }
+  }
+
+  public async setCallCameraEnabled(enabled: boolean): Promise<MediaStream | null> {
+    if (livekitManager.isActive()) {
+      const updated = await livekitManager.setCameraEnabled(enabled);
+      this.localStream = updated;
+      return updated;
+    }
+    if (this.localStream) {
+      this.localStream.getVideoTracks().forEach((t) => {
+        t.enabled = enabled;
+      });
+    }
+    return this.localStream;
+  }
+
+  private async markCallEndedInFirestore(callId: string): Promise<void> {
+    if (!callId) return;
+    try {
+      await updateDoc(doc(db, 'waau_calls', callId), {
+        status: 'ended',
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      try {
+        await updateDoc(doc(db, 'waau_calls', callId), {
+          status: 'hangup',
+          updatedAt: serverTimestamp(),
+        });
+      } catch {}
+    }
+  }
+
+  private async connectLiveKitForCall(
+    callId: string,
+    peerNrp: string,
+    isVideo: boolean
+  ): Promise<void> {
+    const cleanPeer = normalizeNrp(peerNrp);
+    if (!callId || !this.myNrp || this.isEndingCall) return;
+
+    this.activeFirestoreCallId = callId;
+    this.activeRoomId = callId;
+    this.activeCallPeerNrp = cleanPeer;
+    this.activeFirestoreCallType = isVideo ? 'video' : 'voice';
+
+    try {
+      (window as any).AndroidBridge?.setCallState?.(true, isVideo);
+      (window as any).AndroidBridge?.setSpeakerphoneOn?.(isVideo);
+      (window as any).AndroidBridge?.prepareHardwareCallSession?.(isVideo);
+    } catch {}
+
+    await livekitManager.connectToRoom({
+      roomName: callId,
+      identity: this.myNrp,
+      participantName: this.myProfile?.name || `Prajurit (${this.myNrp})`,
+      isVideo,
+      callbacks: {
+        onConnected: () => {
+          if (this.isEndingCall || this.activeFirestoreCallId !== callId) return;
+          this.isCallConnected = true;
+          this.isMediaActuallyConnected = true;
+          this.primaryPeerCallStatus = 'connected';
+          if (!this.callAnsweredAt) {
+            this.callAnsweredAt = Date.now();
+          }
+          soundManager.stopAllRingtones();
+          try {
+            (window as any).AndroidBridge?.stopRingtone?.();
+            (window as any).AndroidBridge?.dismissCallNotification?.();
+            (window as any).AndroidBridge?.setCallState?.(true, this.activeFirestoreCallType === 'video');
+          } catch {}
+          this.onCallMediaConnectedCallback?.(cleanPeer);
+          this.emitAllCallPeers();
+        },
+        onLocalStream: (stream) => {
+          this.localStream = stream;
+          if (stream) {
+            this.onLocalStreamUpdatedCallback?.(stream);
+          }
+        },
+        onRemoteStream: (identity, stream) => {
+          const idKey = normalizeNrp(identity) || identity;
+          this.remoteStream = stream;
+          this.remoteStreamsByNrp = {
+            ...this.remoteStreamsByNrp,
+            [idKey]: stream,
+          };
+          this.onRemoteStreamCallback?.(stream);
+          this.emitRemoteStreamsByNrp();
+        },
+        onRemoteStreamsChanged: (streams) => {
+          this.remoteStreamsByNrp = { ...streams };
+          const primaryStream =
+            (cleanPeer ? streams[cleanPeer] : undefined) || Object.values(streams)[0] || null;
+          this.remoteStream = primaryStream;
+          this.emitRemoteStreamsByNrp();
+        },
+        onError: (err) => {
+          console.error('LiveKit call connection failed:', err);
+        },
+      },
+    });
+  }
+
+  private answerLiveKitCall(callId: string, callerNrp: string, isVideo: boolean): void {
+    const cleanCaller = normalizeNrp(callerNrp);
+    this.incomingFirestoreCall = null;
+    this.activeFirestoreCallId = callId;
+    this.activeRoomId = callId;
+    this.activeCallPeerNrp = cleanCaller;
+    this.activeFirestoreCallType = isVideo ? 'video' : 'voice';
+    this.firestoreCallRole = 'callee';
+    this.primaryPeerCallStatus = 'connecting';
+    this.isEndingCall = false;
+
+    this.subscribeToFirestoreCallDoc(callId, cleanCaller, 'callee');
+
+    void ensureSilentAnonymousAuth()
+      .then(() =>
+        updateDoc(doc(db, 'waau_calls', callId), {
+          status: 'answered',
+          answer: { type: 'answer', sdp: `LIVEKIT:${callId}` },
+          updatedAt: serverTimestamp(),
+        })
+      )
+      .catch((err) => {
+        console.warn('waau_calls LiveKit answer update warning:', err);
+      });
+
+    void this.connectLiveKitForCall(callId, cleanCaller, isVideo);
+  }
+
+  startCall(peerNrp: string, stream: MediaStream | null, type: 'voice' | 'video'): MediaConnection | null {
     const cleanNrp = normalizeNrp(peerNrp);
-    // Clean up any leftover listeners, mesh peers, or RTCPeerConnection before starting a new call
+    // Clean up any leftover LiveKit room, listeners, mesh peers, or RTCPeerConnection
+    void livekitManager.disconnect();
     this.stopRoomPeersListener();
     for (const [pNrp, sess] of Array.from(this.extraMeshPeers.entries())) {
       this.extraMeshPeers.delete(pNrp);
@@ -5624,7 +5807,14 @@ export class P2PManager {
     }
     this.cleanupFirestoreCallStateOnly();
 
-    this.localStream = stream;
+    // Release any pre-captured getUserMedia stream so LiveKit exclusively owns mic/camera on Android
+    if (stream) {
+      try {
+        stream.getTracks().forEach((t) => t.stop());
+      } catch {}
+    }
+
+    this.localStream = null;
     this.remoteStream = null;
     this.activeCallPeerNrp = cleanNrp;
     this.isCallConnected = false;
@@ -5644,15 +5834,14 @@ export class P2PManager {
     // Send FCM Push-to-Wake ring signal so locked/backgrounded Android wakes immediately
     void this.sendFcmRingSignal(cleanNrp, type);
 
-    // Start real-time WebRTC signaling via Cloud Firestore (waau_calls)
-    void this.initiateFirestoreCall(cleanNrp, stream, type);
+    // Trigger ringing via Cloud Firestore (waau_calls) using LiveKit roomName = callId
+    void this.initiateLiveKitFirestoreCall(cleanNrp, type);
 
     return null;
   }
 
-  private async initiateFirestoreCall(
+  private async initiateLiveKitFirestoreCall(
     cleanNrp: string,
-    stream: MediaStream,
     type: 'voice' | 'video'
   ) {
     if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp) || !/^[0-9]{6}$/.test(cleanNrp)) {
@@ -5663,42 +5852,23 @@ export class P2PManager {
       return;
     }
 
-    if (stream) {
-      this.localStream = stream;
-    }
-
     const callId = `call_${this.myNrp}_${cleanNrp}_${Date.now()}`.slice(0, 120);
-    const roomId = `room_${Date.now()}_${this.myNrp}`;
-    this.activeRoomId = roomId;
+    this.activeRoomId = callId;
     this.roomParticipants = [this.myNrp, cleanNrp];
-    this.startRoomPeersListener(roomId);
     this.activeFirestoreCallId = callId;
     this.activeFirestoreCallType = type;
     this.firestoreCallRole = 'caller';
     this.primaryPeerCallStatus = 'calling';
     this.callDocCreated = false;
-    this.bufferedLocalIceCandidates = [];
     this.emitAllCallPeers();
 
     try {
       await ensureSilentAnonymousAuth();
-      const readyStream = await this.ensureLocalStream(type === 'video', false);
       if (this.isEndingCall || this.activeFirestoreCallId !== callId) return;
-
-      const pc = this.createFirestorePeerConnection(callId, cleanNrp, readyStream, type, 'caller');
-      this.ensureVideoTransceiversSendRecv(pc, readyStream, type === 'video');
-
-      const offerDesc = await pc.createOffer({
-        offerToReceiveAudio: true,
-        offerToReceiveVideo: type === 'video',
-      });
-      await pc.setLocalDescription(offerDesc);
-      const offer = { type: offerDesc.type, sdp: offerDesc.sdp || '' };
-      this.lastSentLocalOfferSdp = offer.sdp;
 
       const callPayload: Record<string, any> = {
         callId,
-        roomId,
+        roomId: callId,
         participants: this.roomParticipants,
         callerNrp: this.myNrp,
         calleeNrp: cleanNrp,
@@ -5706,7 +5876,7 @@ export class P2PManager {
         callerRank: (this.myProfile?.rank || 'Prajurit AU').slice(0, 60),
         callType: type,
         status: 'ringing',
-        offer,
+        offer: { type: 'offer', sdp: `LIVEKIT:${callId}` },
         callerIce: [],
         calleeIce: [],
         createdAt: serverTimestamp(),
@@ -5716,19 +5886,15 @@ export class P2PManager {
         callPayload.callerAvatar = this.myProfile.avatar;
       }
 
-      // Write doc BEFORE subscribing to onSnapshot so caller doesn't see !snap.exists() prematurely
       await setDoc(doc(db, 'waau_calls', callId), callPayload);
       this.callDocCreated = true;
 
       this.subscribeToFirestoreCallDoc(callId, cleanNrp, 'caller');
-      this.subscribeToFirestoreCandidates(callId, 'caller');
-      await this.flushBufferedLocalIceCandidates(callId, 'caller');
-      this.startFirestoreConnectMonitor(pc, cleanNrp);
     } catch (error) {
       try {
         handleFirestoreError(error, OperationType.CREATE, `waau_calls/${callId}`);
       } catch (e) {
-        console.error('Failed creating Firestore WebRTC call:', e);
+        console.error('Failed creating Firestore LiveKit call trigger:', e);
       }
       if (!this.isEndingCall) {
         this.handleRemoteCallTerminated(cleanNrp);
@@ -5736,8 +5902,15 @@ export class P2PManager {
     }
   }
 
-  answerIncomingCall(stream: MediaStream) {
-    this.localStream = stream;
+  answerIncomingCall(stream: MediaStream | null, callIdOverride?: string, callerNrpOverride?: string, isVideoOverride?: boolean) {
+    // Release any unused pre-captured stream so LiveKit exclusively manages microphone/camera
+    if (stream) {
+      try {
+        stream.getTracks().forEach((t) => t.stop());
+      } catch {}
+    }
+
+    this.localStream = null;
     this.callAnsweredAt = Date.now();
     this.isCallConnected = false;
     this.isMediaActuallyConnected = false;
@@ -5748,32 +5921,34 @@ export class P2PManager {
     soundManager.stopAllRingtones();
     try {
       (window as any).AndroidBridge?.stopRingtone?.();
+      (window as any).AndroidBridge?.dismissCallNotification?.();
     } catch (e) {}
 
-    // 1. Primary Firestore WebRTC answer
-    if (this.incomingFirestoreCall) {
+    // 1. LiveKit room connection directly using callId from Firestore or native Android Terima intent
+    const resolvedCallId =
+      (callIdOverride && callIdOverride.trim()) ||
+      this.incomingFirestoreCall?.callId ||
+      this.activeFirestoreCallId ||
+      '';
+    const resolvedCallerNrp = normalizeNrp(
+      callerNrpOverride || this.incomingFirestoreCall?.callerNrp || this.activeCallPeerNrp || ''
+    );
+    const resolvedIsVideo =
+      typeof isVideoOverride === 'boolean'
+        ? isVideoOverride
+        : this.incomingFirestoreCall
+          ? this.incomingFirestoreCall.callType === 'video'
+          : this.activeFirestoreCallType === 'video';
+
+    if (resolvedCallId) {
       this.pendingAnswerStream = null;
-      void this.answerFirestoreCall(this.incomingFirestoreCall.callId, stream);
+      this.answerLiveKitCall(resolvedCallId, resolvedCallerNrp, resolvedIsVideo);
       return;
     }
 
-    // 2. Fallback if PeerJS MediaConnection is present
-    if (this.activeCall) {
-      this.pendingAnswerStream = null;
-      try {
-        this.activeCall.answer(stream);
-        this.attachMediaConnectionMonitor(this.activeCall, normalizeNrp(this.activeCall.peer));
-        void this.sendCallSignal(normalizeNrp(this.activeCall.peer), 'ANSWERED');
-      } catch (e) {
-        console.warn('Error answering activeCall:', e);
-      }
-      return;
-    }
-
-    // 3. Queue answer stream & actively query waau_calls if ringing doc hasn't hit onSnapshot yet
-    this.pendingAnswerStream = stream;
+    // 2. Fallback query to waau_calls if native Terima arrived before onSnapshot delivered callId
+    this.pendingAnswerStream = null;
     this.startFirestoreListeners();
-    this.ensureConnected();
     if (this.myNrp && /^[0-9]{6}$/.test(this.myNrp)) {
       void ensureSilentAnonymousAuth()
         .then(() =>
@@ -5782,10 +5957,13 @@ export class P2PManager {
           )
         )
         .then((snap) => {
-          if (!this.pendingAnswerStream || this.incomingFirestoreCall || this.firestorePc) return;
+          if (this.isEndingCall || livekitManager.isActive()) return;
           const ringingDoc = snap.docs.find((d) => {
             const docData = d.data();
-            if (docData?.status !== 'ringing' || !docData?.offer?.sdp) return false;
+            if (docData?.status !== 'ringing') return false;
+            if (resolvedCallerNrp && normalizeNrp(docData.callerNrp || '') !== resolvedCallerNrp) {
+              return false;
+            }
             const createdMs =
               docData.createdAt instanceof Timestamp
                 ? docData.createdAt.toMillis()
@@ -5802,9 +5980,12 @@ export class P2PManager {
             return true;
           });
           if (ringingDoc) {
-            const queued = this.pendingAnswerStream;
-            this.pendingAnswerStream = null;
-            void this.answerFirestoreCall(ringingDoc.id, queued);
+            const docData = ringingDoc.data();
+            this.answerLiveKitCall(
+              ringingDoc.id,
+              normalizeNrp(docData.callerNrp || resolvedCallerNrp),
+              docData.callType === 'video' || resolvedIsVideo
+            );
           }
         })
         .catch(() => {});
@@ -5812,6 +5993,11 @@ export class P2PManager {
   }
 
   async switchCamera(targetFacingMode: 'user' | 'environment'): Promise<MediaStream | null> {
+    if (livekitManager.isActive()) {
+      const updated = await livekitManager.switchCamera(targetFacingMode);
+      this.localStream = updated;
+      return updated;
+    }
     if (!this.localStream) return null;
 
     const prevVideoTracks = this.localStream.getVideoTracks();
@@ -5887,6 +6073,22 @@ export class P2PManager {
   }
 
   public async upgradeCallToVideo(): Promise<MediaStream | null> {
+    if (livekitManager.isActive()) {
+      this.activeFirestoreCallType = 'video';
+      const updated = await livekitManager.setCameraEnabled(true);
+      this.localStream = updated;
+      try {
+        (window as any).AndroidBridge?.setSpeakerphoneOn?.(true);
+      } catch {}
+      if (this.activeFirestoreCallId) {
+        void updateDoc(doc(db, 'waau_calls', this.activeFirestoreCallId), {
+          callType: 'video',
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+      this.onCallTypeChangedCallback?.('video');
+      return updated;
+    }
     if (!this.localStream) return null;
 
     const isGroupCall = this.getActiveCallParticipantNrps().length > 2;
@@ -7135,6 +7337,8 @@ export class P2PManager {
   hangup(peerNrp: string) {
     const cleanNrp = normalizeNrp(peerNrp);
     this.isEndingCall = true;
+    void livekitManager.disconnect();
+    this.stopAllCallAudioAndNativeUi();
     void this.sendCallSignal(cleanNrp, 'HANGUP');
 
     // Hang up & delete any extra mesh call docs too
@@ -7235,17 +7439,13 @@ export class P2PManager {
       setTimeout(() => void this.deleteMeshSessionDoc(sess), 1000);
     }
 
+    void livekitManager.disconnect();
     const callIdToCleanup = this.activeFirestoreCallId;
     if (callIdToCleanup) {
       this.endedFirestoreCallIds.add(callIdToCleanup);
-      void updateDoc(doc(db, 'waau_calls', callIdToCleanup), {
-        status: 'hangup',
-        updatedAt: serverTimestamp(),
-      })
-        .catch(() => {})
-        .finally(() => {
-          setTimeout(() => void this.deleteFirestoreCall(callIdToCleanup), 1000);
-        });
+      void this.markCallEndedInFirestore(callIdToCleanup).finally(() => {
+        setTimeout(() => void this.deleteFirestoreCall(callIdToCleanup), 1000);
+      });
     }
     this.cleanupFirestoreCallStateOnly();
     this.emitRemoteStreamsByNrp();

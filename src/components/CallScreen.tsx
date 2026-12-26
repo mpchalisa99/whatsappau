@@ -438,6 +438,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   const toggleMute = () => {
     const nextMuted = !isMuted;
     setIsMuted(nextMuted);
+    void p2pManager.setCallMicrophoneEnabled(!nextMuted);
     if (localStream) {
       localStream.getAudioTracks().forEach((track) => {
         track.enabled = !nextMuted;
@@ -458,17 +459,16 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   };
 
   const toggleVideo = () => {
-    if (!localStream) return;
-    const videoTracks = localStream.getVideoTracks();
-    if (videoTracks.length === 0) {
+    const nextOff = !isVideoOff;
+    if (!localStream || localStream.getVideoTracks().length === 0) {
       void handleUpgradeVideoClick();
       return;
     }
-    const nextOff = !isVideoOff;
-    videoTracks.forEach((track) => {
+    setIsVideoOff(nextOff);
+    void p2pManager.setCallCameraEnabled(!nextOff);
+    localStream.getVideoTracks().forEach((track) => {
       track.enabled = !nextOff;
     });
-    setIsVideoOff(nextOff);
   };
 
   const toggleSpeaker = () => {
@@ -607,7 +607,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         <p className="text-sm font-medium text-gray-200 mt-1 tabular-nums">
           {!effectiveConnected && callStatus === 'calling' && 'Memanggil...'}
           {!effectiveConnected && callStatus === 'ringing' && 'Berdering...'}
-          {!effectiveConnected && callStatus === 'connecting' && 'Menghubungkan audio P2P...'}
+          {!effectiveConnected && callStatus === 'connecting' && 'Menyambung...'}
           {effectiveConnected && `Terhubung · ${formatDuration(durationSeconds)}`}
         </p>
         {participantNotice && (
@@ -707,7 +707,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                     {getInitial(peerName)}
                   </div>
                 )}
-                <span className="text-xs text-gray-400 animate-pulse">Menghubungkan video P2P...</span>
+                <span className="text-xs text-gray-400 animate-pulse">Menyambung video...</span>
               </div>
             )}
 

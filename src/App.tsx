@@ -148,6 +148,7 @@ export default function App() {
     callerAvatar: string;
     isVideo: boolean;
     isSystemReady: boolean;
+    callId?: string;
   } | null>(null);
 
   const [activeCall, setActiveCall] = useState<{
@@ -671,7 +672,8 @@ export default function App() {
     callerName: string,
     callerRank: string,
     callerAvatar: string,
-    isVideo: boolean
+    isVideo: boolean,
+    callId?: string
   ) => {
     const cleanCaller = normalizeNrp(callerNrp);
     if (p2pManager.isCallerRecentlyRejected(cleanCaller)) {
@@ -697,6 +699,7 @@ export default function App() {
     setShowSplash(false);
 
     const token = ++readyGateTokenRef.current;
+    const resolvedCallId = callId || p2pManager.getActiveCallId() || undefined;
 
     setIncomingCall((prev) => {
       if (prev && normalizeNrp(prev.callerNrp) === cleanCaller) {
@@ -707,6 +710,7 @@ export default function App() {
           callerAvatar: callerAvatar || prev.callerAvatar,
           isVideo,
           isSystemReady: true,
+          callId: resolvedCallId || prev.callId,
         };
       }
       return {
@@ -716,6 +720,7 @@ export default function App() {
         callerAvatar,
         isVideo,
         isSystemReady: true,
+        callId: resolvedCallId,
       };
     });
 
@@ -1709,23 +1714,15 @@ export default function App() {
     handleOpenChat(groupId);
   };
 
-  // Real Outgoing Call
+  // Real Outgoing Call (LiveKit Cloud media + Firestore waau_calls ring trigger)
   const handleStartCall = async (peerNrp: string, name: string, type: 'voice' | 'video') => {
     p2pManager.unlockAudioPlaybackNow();
     try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error('Perangkat atau browser tidak mendukung akses mikrofon/kamera.');
-      }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: type === 'video',
-      });
-
       callConnectedAtRef.current = null;
       setCallParticipants([]);
       setRemoteStreamsByNrp({});
       const contact = contactsRef.current.find((c) => c.id === peerNrp);
-      p2pManager.startCall(peerNrp, stream, type);
+      p2pManager.startCall(peerNrp, null, type);
       if (privacySettingsRef.current.soundEnabled) {
         soundManager.startOutgoingTone();
       }
@@ -1738,11 +1735,11 @@ export default function App() {
         type,
         direction: 'outgoing',
         callStatus: 'calling',
-        localStream: stream,
+        localStream: null,
         remoteStream: null,
       });
     } catch (e: any) {
-      console.error('Failed to access media devices for call:', e);
+      console.error('Failed to start LiveKit call:', e);
     }
   };
 
@@ -1750,11 +1747,12 @@ export default function App() {
   const handleAcceptIncomingCall = async (
     callerNrpOverride?: string,
     callerNameOverride?: string,
-    callTypeOverride?: string
+    callTypeOverride?: string,
+    callIdOverride?: string
   ) => {
     const currentIncoming = incomingCallRef.current;
     const targetNrp = normalizeNrp(currentIncoming?.callerNrp || callerNrpOverride || '');
-    if (!targetNrp) return;
+    if (!targetNrp && !callIdOverride) return;
     if (acceptInFlightRef.current) return;
     acceptInFlightRef.current = true;
     p2pManager.unlockAudioPlaybackNow();
@@ -1771,11 +1769,13 @@ export default function App() {
       currentIncoming !== null
         ? currentIncoming.isVideo
         : callTypeOverride === 'video';
+    const resolvedCallId = callIdOverride || currentIncoming?.callId || p2pManager.getActiveCallId() || undefined;
 
     // Lock out any duplicate IncomingCallModal from Firestore/FCM while connecting
     nativeDecisionLockRef.current = {
       callerNrp: targetNrp,
       action: 'accept',
+      callId: resolvedCallId,
       expiresAt: Date.now() + 25000,
     };
     readyGateTokenRef.current++;
@@ -1807,44 +1807,11 @@ export default function App() {
     setActiveCall(nextActiveCall);
 
     try {
-      const isGroupVideo = isVideoCall && p2pManager.isIncomingGroupCall();
-      const videoConstraint: boolean | MediaTrackConstraints = isVideoCall
-        ? isGroupVideo
-          ? {
-              facingMode: 'user',
-              width: { ideal: 480, max: 480 },
-              height: { ideal: 360, max: 360 },
-              frameRate: { ideal: 15, max: 15 },
-            }
-          : { facingMode: 'user' }
-        : false;
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: true,
-          video: videoConstraint,
-        });
-      } catch {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: true,
-          video: isVideoCall,
-        });
-      }
-
-      // If the user ended/cancelled while media permission was resolving, stop tracks cleanly.
-      const stillActive = activeCallRef.current;
-      if (!stillActive || normalizeNrp(stillActive.peerNrp) !== targetNrp) {
-        stream.getTracks().forEach((t) => {
-          try {
-            t.stop();
-          } catch {}
-        });
-        return;
-      }
-
-      p2pManager.answerIncomingCall(stream);
+      p2pManager.answerIncomingCall(null, resolvedCallId, targetNrp, isVideoCall);
       p2pManager.unlockAudioPlaybackNow();
-      void p2pManager.sendCallSignal(targetNrp, 'ANSWERED');
+      if (targetNrp) {
+        void p2pManager.sendCallSignal(targetNrp, 'ANSWERED');
+      }
       try {
         (window as any).AndroidBridge?.setCallState?.(true, isVideoCall);
         (window as any).AndroidBridge?.onCallConnectionReady?.(
@@ -1853,14 +1820,8 @@ export default function App() {
           isVideoCall ? 'video' : 'audio'
         );
       } catch (e) {}
-
-      setActiveCall((prev) =>
-        prev && normalizeNrp(prev.peerNrp) === targetNrp
-          ? { ...prev, localStream: stream }
-          : prev
-      );
     } catch (err: any) {
-      console.error('Failed to get media for answering call:', err);
+      console.error('Failed to connect LiveKit for answering call:', err);
       setActiveCall(null);
       handleRejectIncomingCall(targetNrp);
     } finally {
@@ -1953,9 +1914,11 @@ export default function App() {
   const acceptRef = useRef(handleAcceptIncomingCall);
   const rejectRef = useRef(handleRejectIncomingCall);
   const endRef = useRef(handleEndActiveCall);
+  const beginIncomingRef = useRef(beginIncomingCallFlow);
   acceptRef.current = handleAcceptIncomingCall;
   rejectRef.current = handleRejectIncomingCall;
   endRef.current = handleEndActiveCall;
+  beginIncomingRef.current = beginIncomingCallFlow;
 
   useEffect(() => {
     const applyNativeDecision = (
@@ -1982,7 +1945,7 @@ export default function App() {
           endRef.current();
         }
       } else {
-        void acceptRef.current(cleanCaller || undefined, callerName, callType);
+        void acceptRef.current(cleanCaller || undefined, callerName, callType, callId);
       }
     };
 
@@ -2027,6 +1990,20 @@ export default function App() {
         .trim();
       if (rawAction === 'accept' || rawAction === 'reject') {
         applyNativeDecision(rawAction, detail.callerNrp, detail.callerName, detail.callType, detail.callId);
+      } else if (detail.callerNrp || detail.callerName || detail.callId) {
+        const incomingNrp = String(detail.callerNrp || '').trim();
+        const incomingId = detail.callId ? String(detail.callId).trim() : undefined;
+        const matched = incomingNrp
+          ? contactsRef.current.find((c) => normalizeNrp(c.id) === normalizeNrp(incomingNrp))
+          : undefined;
+        beginIncomingRef.current(
+          incomingNrp,
+          matched?.name || String(detail.callerName || '').trim() || `Prajurit (${incomingNrp || 'TNI AU'})`,
+          matched?.rank || 'Prajurit AU',
+          matched?.avatar || '',
+          String(detail.callType || '').toLowerCase() === 'video',
+          incomingId
+        );
       }
     };
 
@@ -2054,8 +2031,21 @@ export default function App() {
             pending.callType,
             pending.callId
           );
-        } else if (pending?.callerNrp || pending?.callerName) {
+        } else if (pending?.callerNrp || pending?.callerName || pending?.callId) {
           setShowSplash(false);
+          const pendingNrp = String(pending.callerNrp || '').trim();
+          const pendingId = pending.callId ? String(pending.callId).trim() : undefined;
+          const matched = pendingNrp
+            ? contactsRef.current.find((c) => normalizeNrp(c.id) === normalizeNrp(pendingNrp))
+            : undefined;
+          beginIncomingRef.current(
+            pendingNrp,
+            matched?.name || String(pending.callerName || '').trim() || `Prajurit (${pendingNrp || 'TNI AU'})`,
+            matched?.rank || 'Prajurit AU',
+            matched?.avatar || '',
+            String(pending.callType || '').toLowerCase() === 'video',
+            pendingId
+          );
         }
       }
     } catch {}
@@ -2165,7 +2155,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Real 2-Stage Incoming Call Screen Overlay: Swa Bhuwana Paksa -> Tolak & Terima */}
+      {/* Single Unified Incoming Call Screen Overlay: Swa Bhuana Paksa emas */}
       {incomingCall && (
         <IncomingCallModal
           callerNrp={incomingCall.callerNrp}

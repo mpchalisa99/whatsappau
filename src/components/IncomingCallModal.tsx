@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Phone, PhoneOff, Video, Shield, Wifi } from 'lucide-react';
+import { TniAuLogo } from './TniAuLogo';
 
 interface IncomingCallModalProps {
   callerNrp: string;
@@ -16,15 +17,13 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
   callerNrp,
   callerName,
   callerRank,
-  callerAvatar,
   isVideo,
   isSystemReady,
   onAccept,
   onReject,
 }) => {
   const [submitting, setSubmitting] = useState<'accept' | 'reject' | null>(null);
-
-  const getInitial = (name: string) => (name || 'P').trim().charAt(0).toUpperCase();
+  const [logoError, setLogoError] = useState(false);
 
   const handleAcceptClick = () => {
     if (submitting) return;
@@ -40,7 +39,7 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
     onReject();
   };
 
-  // Always render the single Incoming Call overlay at the topmost layer (z-[9999])
+  // Single unified Incoming Call screen (Swa Bhuana Paksa emas) at the topmost layer (z-[9999])
   // with immediately responsive TOLAK (red) and TERIMA (green) buttons.
   return (
     <div
@@ -50,45 +49,50 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
     >
       {/* Top tactical banner & caller identity */}
       <div className="flex flex-col items-center text-center pt-2 w-full max-w-md z-10">
-        <div className="flex items-center gap-1.5 text-[11px] sm:text-xs text-[#25D366] font-semibold bg-[#00A884]/15 px-3.5 py-1 rounded-full border border-[#00A884]/30">
+        <div className="flex items-center gap-1.5 text-[11px] sm:text-xs text-[#EAB308] font-semibold bg-[#EAB308]/10 px-3.5 py-1 rounded-full border border-[#EAB308]/35">
           {isSystemReady ? (
-            <Wifi className="w-3.5 h-3.5 shrink-0" />
+            <Wifi className="w-3.5 h-3.5 shrink-0 text-[#25D366]" />
           ) : (
-            <Shield className="w-3.5 h-3.5 shrink-0 text-[#FACC15]" />
+            <Shield className="w-3.5 h-3.5 shrink-0 text-[#EAB308]" />
           )}
-          <span>Jalur P2P Online · Terenkripsi AES-256-GCM</span>
+          <span>{isVideo ? 'Panggilan Video Masuk' : 'Panggilan Suara Masuk'}</span>
         </div>
 
-        <p className="text-sm font-medium text-[#94A3B8] mt-4">
-          {isVideo ? 'Panggilan Video Masuk' : 'Panggilan Suara Masuk'}
-        </p>
-
-        <h2 className="text-2xl sm:text-3xl font-bold text-white tracking-tight leading-tight mt-1 px-2 break-words max-w-full">
+        <h2 className="text-2xl sm:text-3xl font-bold text-white tracking-tight leading-tight mt-4 px-2 break-words max-w-full">
           {callerName}
         </h2>
 
-        <p className="text-xs sm:text-sm text-[#CBD5E1] mt-1 tabular-nums">
+        <p className="text-xs sm:text-sm text-[#EAB308] font-semibold mt-1 tabular-nums">
           {callerRank ? `${callerRank} · ` : ''}
           {callerNrp ? `NRP: ${callerNrp}` : 'TNI AU'}
         </p>
       </div>
 
-      {/* Center Caller Avatar with Ringing Halo */}
-      <div className="flex-1 flex items-center justify-center relative my-3 min-h-0">
+      {/* Center Gold Swa Bhuana Paksa Emblem with Ringing Halo */}
+      <div className="flex-1 flex flex-col items-center justify-center relative my-3 min-h-0">
         <div className="relative flex items-center justify-center">
-          <div className="absolute -inset-6 rounded-full bg-[#00A884]/20 animate-ping" />
-          <div className="absolute -inset-3 rounded-full border-2 border-[#00A884]/40 animate-pulse" />
-          {callerAvatar ? (
-            <img
-              src={callerAvatar}
-              alt={callerName}
-              className="w-32 h-32 sm:w-40 sm:h-40 rounded-full object-cover border-4 border-[#00A884] shadow-2xl relative z-10 bg-[#111B21]"
-            />
-          ) : (
-            <div className="w-32 h-32 sm:w-40 sm:h-40 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-4xl sm:text-5xl border-4 border-[#25D366]/50 shadow-2xl relative z-10">
-              {getInitial(callerName)}
-            </div>
-          )}
+          <div className="absolute -inset-6 rounded-full bg-[#EAB308]/15 animate-ping" />
+          <div className="absolute -inset-3 rounded-full border-2 border-[#EAB308]/45 animate-pulse" />
+          <div className="w-36 h-36 sm:w-44 sm:h-44 rounded-full overflow-hidden border-[3px] border-[#EAB308] shadow-2xl shadow-[#EAB308]/20 bg-black flex items-center justify-center relative z-10">
+            {!logoError ? (
+              <img
+                src="/swabhuwanapaksa.jpg"
+                alt="Swa Bhuana Paksa"
+                className="w-full h-full object-cover"
+                onError={() => setLogoError(true)}
+              />
+            ) : (
+              <TniAuLogo size={144} className="w-full h-full" />
+            )}
+          </div>
+        </div>
+
+        <div className="mt-6 text-center">
+          <h3 className="text-xl font-bold tracking-wider text-[#00A884]">WhatsappAU</h3>
+          <p className="text-[11px] text-[#94A3B8] uppercase tracking-widest font-semibold flex items-center justify-center gap-1.5 mt-1">
+            <Shield className="w-3 h-3 text-[#EAB308]" />
+            <span>Swa Bhuwana Paksa • AES-256-GCM</span>
+          </p>
         </div>
       </div>
 
