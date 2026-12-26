@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { UserProfile } from '../types';
+import React, { useState, useMemo } from 'react';
+import { UserProfile, Chat } from '../types';
 import {
   Search,
   UserPlus,
@@ -19,6 +19,7 @@ interface ContactsTabProps {
   onSelectContactChat: (contact: UserProfile) => void;
   onStartCall: (peerId: string, name: string, type: 'voice' | 'video') => void;
   onOpenNewChatMode: (mode: 'add' | 'scan' | 'group') => void;
+  chats?: Chat[];
 }
 
 export const ContactsTab: React.FC<ContactsTabProps> = ({
@@ -33,24 +34,30 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const effectiveQuery = (externalSearchQuery || searchQuery).toLowerCase().trim();
 
-  const filteredContacts = [...contacts]
-    .sort((a, b) => {
-      const aOn = onlinePeers[a.id] ?? a.isOnline ?? false;
-      const bOn = onlinePeers[b.id] ?? b.isOnline ?? false;
-      if (aOn !== bOn) return aOn ? -1 : 1;
-      return a.name.localeCompare(b.name);
-    })
-    .filter((c) => {
-      if (!effectiveQuery) return true;
+  const filteredContacts = useMemo(() => {
+    const q = effectiveQuery;
+    if (!q) {
+      return contacts;
+    }
+
+    return contacts.filter((c) => {
+      const name = (c.name || '').toLowerCase();
+      const id = (c.id || '').toLowerCase();
+      const unit = (c.unit || '').toLowerCase();
+      const rank = (c.rank || '').toLowerCase();
       return (
-        c.name.toLowerCase().includes(effectiveQuery) ||
-        c.id.toLowerCase().includes(effectiveQuery) ||
-        (c.unit && c.unit.toLowerCase().includes(effectiveQuery)) ||
-        (c.rank && c.rank.toLowerCase().includes(effectiveQuery))
+        name.includes(q) ||
+        id.includes(q) ||
+        unit.includes(q) ||
+        rank.includes(q)
       );
     });
+  }, [contacts, effectiveQuery]);
 
-  const getInitial = (name: string) => (name || 'P').trim().charAt(0).toUpperCase();
+  const getInitial = (name?: string) => {
+    const clean = (name || 'P').trim();
+    return (clean.charAt(0) || 'P').toUpperCase();
+  };
 
   return (
     <div className="flex flex-col h-full relative overflow-hidden">
@@ -159,9 +166,11 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
           <div className="divide-y divide-gray-100 dark:divide-[#222D34]">
             {filteredContacts.map((c) => {
               const isOnline = onlinePeers[c.id] ?? c.isOnline ?? false;
+              const displayName = (c.name && c.name.trim()) || `Prajurit (${c.id})`;
               return (
                 <div
                   key={c.id}
+                  style={{ contentVisibility: 'auto', containIntrinsicSize: '0 72px' }}
                   onClick={() => onSelectContactChat(c)}
                   className={`flex items-center justify-between gap-2 px-4 py-3 cursor-pointer transition-colors ${
                     darkMode ? 'hover:bg-[#202C33]/60 active:bg-[#202C33]' : 'hover:bg-gray-50'
@@ -172,12 +181,13 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
                       {c.avatar ? (
                         <img
                           src={c.avatar}
-                          alt={c.name}
+                          alt={displayName}
+                          loading="lazy"
                           className="w-12 h-12 rounded-full object-cover border border-gray-700"
                         />
                       ) : (
                         <div className="w-12 h-12 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-lg">
-                          {getInitial(c.name)}
+                          {getInitial(displayName)}
                         </div>
                       )}
                       <span
@@ -194,7 +204,7 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
                             darkMode ? 'text-[#E9EDEF]' : 'text-[#111B21]'
                           }`}
                         >
-                          {c.name}
+                          {displayName}
                         </h4>
                         <span
                           className={`inline-flex items-center gap-1 text-[10px] font-semibold flex-shrink-0 ${
@@ -231,7 +241,7 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onStartCall(c.id, c.name, 'voice')}
+                      onClick={() => onStartCall(c.id, displayName, 'voice')}
                       className={`w-9 h-9 rounded-full flex items-center justify-center text-[#00A884] transition-colors ${
                         darkMode ? 'hover:bg-[#2A3942]' : 'hover:bg-gray-100'
                       }`}
@@ -241,7 +251,7 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onStartCall(c.id, c.name, 'video')}
+                      onClick={() => onStartCall(c.id, displayName, 'video')}
                       className={`w-9 h-9 rounded-full flex items-center justify-center text-[#00A884] transition-colors ${
                         darkMode ? 'hover:bg-[#2A3942]' : 'hover:bg-gray-100'
                       }`}

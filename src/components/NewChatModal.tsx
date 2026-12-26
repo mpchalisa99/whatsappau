@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { UserProfile } from '../types';
 import { X, Search, QrCode, UserPlus, Users, Check, Wifi, AlertCircle, RotateCw } from 'lucide-react';
 import { p2pManager, normalizeNrp } from '../utils/p2pManager';
@@ -23,6 +23,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   onClose,
 }) => {
   const [mode, setMode] = useState<'menu' | 'add' | 'scan' | 'group'>(initialMode);
+  const [contactSearch, setContactSearch] = useState('');
 
   // Add Contact Form State
   const [newNrp, setNewNrp] = useState('');
@@ -38,7 +39,22 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   // Scan simulation state
   const [scannedResult, setScannedResult] = useState<string | null>(null);
 
-  const getInitial = (name: string) => (name || 'P').trim().charAt(0).toUpperCase();
+  const getInitial = (name?: string) => {
+    const clean = (name || 'P').trim();
+    return (clean.charAt(0) || 'P').toUpperCase();
+  };
+
+  const filteredModalContacts = useMemo(() => {
+    const q = contactSearch.toLowerCase().trim();
+    if (!q) return contacts;
+    return contacts.filter((c) => {
+      const name = (c.name || '').toLowerCase();
+      const id = (c.id || '').toLowerCase();
+      const unit = (c.unit || '').toLowerCase();
+      const rank = (c.rank || '').toLowerCase();
+      return name.includes(q) || id.includes(q) || unit.includes(q) || rank.includes(q);
+    });
+  }, [contacts, contactSearch]);
 
   const runProbe = (cleanNrp: string) => {
     if (cleanNrp.length !== 6) {
@@ -245,30 +261,74 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
               </button>
             </div>
 
-            <div className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">Daftar Kontak Tersimpan</div>
-            <div className="space-y-2">
-              {contacts.map((c) => (
-                <div
-                  key={c.id}
-                  onClick={() => onStartChat(c)}
-                  className={`flex items-center gap-3.5 p-2.5 rounded-xl cursor-pointer transition-colors ${
-                    darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-100'
-                  }`}
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-xs font-bold text-gray-400 uppercase tracking-wider">
+                Direktori &amp; Kontak ({filteredModalContacts.length})
+              </span>
+            </div>
+
+            <div
+              className={`flex items-center gap-2 px-3 py-2 rounded-xl border mb-3 transition-colors ${
+                darkMode ? 'bg-[#202C33] border-[#374248] text-gray-200' : 'bg-gray-50 border-gray-200 text-gray-800'
+              }`}
+            >
+              <Search className="w-4 h-4 text-gray-400 shrink-0" />
+              <input
+                type="text"
+                placeholder="Cari nama atau NRP prajurit..."
+                value={contactSearch}
+                onChange={(e) => setContactSearch(e.target.value)}
+                className="bg-transparent text-xs sm:text-sm w-full focus:outline-none placeholder-gray-400"
+              />
+              {contactSearch && (
+                <button
+                  type="button"
+                  onClick={() => setContactSearch('')}
+                  className="text-gray-400 hover:text-gray-200 shrink-0"
                 >
-                  {c.avatar ? (
-                    <img src={c.avatar} alt={c.name} className="w-11 h-11 rounded-full object-cover border shrink-0" />
-                  ) : (
-                    <div className="w-11 h-11 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-base shrink-0">
-                      {getInitial(c.name)}
-                    </div>
-                  )}
-                  <div className="flex-1 min-w-0">
-                    <h4 className="text-sm font-bold truncate">{c.name}</h4>
-                    <p className="text-xs text-[#00A884] font-medium truncate">{c.unit}</p>
-                    <p className="text-[10px] text-gray-400 font-mono tabular-nums">NRP: {c.id}</p>
-                  </div>
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              {filteredModalContacts.length === 0 ? (
+                <div className="text-center py-6 text-xs text-gray-400">
+                  {contactSearch ? 'NRP atau nama tidak ditemukan' : 'Memuat direktori prajurit...'}
                 </div>
-              ))}
+              ) : (
+                filteredModalContacts.map((c) => {
+                  const displayName = (c.name && c.name.trim()) || `Prajurit (${c.id})`;
+                  return (
+                    <div
+                      key={c.id}
+                      style={{ contentVisibility: 'auto', containIntrinsicSize: '0 60px' }}
+                      onClick={() => onStartChat(c)}
+                      className={`flex items-center gap-3.5 p-2.5 rounded-xl cursor-pointer transition-colors ${
+                        darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-100'
+                      }`}
+                    >
+                      {c.avatar ? (
+                        <img
+                          src={c.avatar}
+                          alt={displayName}
+                          loading="lazy"
+                          className="w-11 h-11 rounded-full object-cover border shrink-0"
+                        />
+                      ) : (
+                        <div className="w-11 h-11 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-base shrink-0">
+                          {getInitial(displayName)}
+                        </div>
+                      )}
+                      <div className="flex-1 min-w-0">
+                        <h4 className="text-sm font-bold truncate">{displayName}</h4>
+                        <p className="text-xs text-[#00A884] font-medium truncate">{c.unit || c.rank || 'TNI AU'}</p>
+                        <p className="text-[10px] text-gray-400 font-mono tabular-nums">NRP: {c.id}</p>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
             </div>
           </div>
         )}
@@ -423,13 +483,44 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-gray-400 mb-2">Pilih Anggota NRP:</label>
+              <div className="flex items-center justify-between mb-2">
+                <label className="text-xs font-semibold text-gray-400">
+                  Pilih Anggota NRP ({selectedNrps.length} dipilih):
+                </label>
+              </div>
+
+              <div
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border mb-2 transition-colors ${
+                  darkMode ? 'bg-[#202C33] border-[#374248] text-gray-200' : 'bg-gray-50 border-gray-200 text-gray-800'
+                }`}
+              >
+                <Search className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+                <input
+                  type="text"
+                  placeholder="Cari nama atau NRP prajurit..."
+                  value={contactSearch}
+                  onChange={(e) => setContactSearch(e.target.value)}
+                  className="bg-transparent text-xs w-full focus:outline-none placeholder-gray-400"
+                />
+                {contactSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setContactSearch('')}
+                    className="text-gray-400 hover:text-gray-200 shrink-0"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+
               <div className="space-y-2 max-h-44 overflow-y-auto">
-                {contacts.map((c) => {
+                {filteredModalContacts.map((c) => {
                   const isSelected = selectedNrps.includes(c.id);
+                  const displayName = (c.name && c.name.trim()) || `Prajurit (${c.id})`;
                   return (
                     <div
                       key={c.id}
+                      style={{ contentVisibility: 'auto', containIntrinsicSize: '0 50px' }}
                       onClick={() => {
                         if (isSelected) {
                           setSelectedNrps(selectedNrps.filter((id) => id !== c.id));
@@ -445,14 +536,19 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         {c.avatar ? (
-                          <img src={c.avatar} alt={c.name} className="w-9 h-9 rounded-full object-cover shrink-0" />
+                          <img
+                            src={c.avatar}
+                            alt={displayName}
+                            loading="lazy"
+                            className="w-9 h-9 rounded-full object-cover shrink-0"
+                          />
                         ) : (
                           <div className="w-9 h-9 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-sm shrink-0">
-                            {getInitial(c.name)}
+                            {getInitial(displayName)}
                           </div>
                         )}
                         <div className="min-w-0">
-                          <h4 className="text-xs font-bold truncate">{c.name}</h4>
+                          <h4 className="text-xs font-bold truncate">{displayName}</h4>
                           <p className="text-[10px] text-gray-400 font-mono tabular-nums">NRP: {c.id}</p>
                         </div>
                       </div>

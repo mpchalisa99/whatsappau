@@ -25,6 +25,9 @@ import {
 import { p2pManager, normalizeNrp } from './utils/p2pManager';
 import { registerFcmToken } from './utils/fcmToken';
 import { soundManager } from './utils/audio';
+import masterNrp from './data/masterNrp.json';
+
+const MASTER_NRP_MAP = masterNrp as Record<string, string>;
 import {
   saveFileToLocalDb,
   getFileObjectUrlFromLocalDb,
@@ -149,16 +152,50 @@ export default function App() {
     const myCleanNrp = normalizeNrp(currentUser?.id || '');
     const map = new Map<string, UserProfile>();
 
-    for (const dirPeer of directoryPeers) {
-      const cleanId = normalizeNrp(dirPeer.id);
+    // 1. Populate all entries from masterNrp.json (full 4,200 prajurit directory)
+    for (const [rawNrp, rawName] of Object.entries(MASTER_NRP_MAP)) {
+      const cleanId = normalizeNrp(rawNrp);
       if (!cleanId || cleanId === myCleanNrp) continue;
+      const cleanName = (rawName && String(rawName).trim()) || `Prajurit (${cleanId})`;
+      const cleanRank = cleanName.split(' ')[0] || 'Prajurit AU';
       map.set(cleanId, {
-        ...dirPeer,
         id: cleanId,
-        isOnline: onlinePeers[cleanId] ?? dirPeer.isOnline ?? false,
+        name: cleanName,
+        rank: cleanRank,
+        unit: 'TNI AU',
+        avatar: '',
+        statusText: 'Terdaftar di Direktori TNI AU',
+        isOnline: onlinePeers[cleanId] ?? false,
       });
     }
 
+    // 2. Overlay live directoryPeers from Firestore
+    for (const dirPeer of directoryPeers) {
+      const cleanId = normalizeNrp(dirPeer.id);
+      if (!cleanId || cleanId === myCleanNrp) continue;
+      const existing = map.get(cleanId);
+      if (existing) {
+        map.set(cleanId, {
+          ...existing,
+          ...dirPeer,
+          id: cleanId,
+          name: dirPeer.name && !dirPeer.name.startsWith('Prajurit (') ? dirPeer.name : existing.name,
+          rank: dirPeer.rank && dirPeer.rank !== 'Prajurit AU' ? dirPeer.rank : existing.rank,
+          unit: dirPeer.unit && dirPeer.unit !== 'Satuan AU' && dirPeer.unit !== 'TNI AU' ? dirPeer.unit : existing.unit,
+          avatar: dirPeer.avatar || existing.avatar || '',
+          isOnline: onlinePeers[cleanId] ?? dirPeer.isOnline ?? existing.isOnline ?? false,
+        });
+      } else {
+        map.set(cleanId, {
+          ...dirPeer,
+          id: cleanId,
+          name: (dirPeer.name && String(dirPeer.name).trim()) || `Prajurit (${cleanId})`,
+          isOnline: onlinePeers[cleanId] ?? dirPeer.isOnline ?? false,
+        });
+      }
+    }
+
+    // 3. Overlay locally saved contacts
     for (const localContact of contacts) {
       const cleanId = normalizeNrp(localContact.id);
       if (!cleanId || cleanId === myCleanNrp) continue;
@@ -168,8 +205,8 @@ export default function App() {
         map.set(cleanId, {
           ...existing,
           name: isDirGeneric && localContact.name ? localContact.name : existing.name,
-          rank: existing.rank && existing.rank !== 'Prajurit AU' ? existing.rank : localContact.rank || existing.rank,
-          unit: existing.unit && existing.unit !== 'Satuan AU' ? existing.unit : localContact.unit || existing.unit,
+          rank: localContact.rank || existing.rank,
+          unit: localContact.unit || existing.unit,
           avatar: existing.avatar || localContact.avatar || '',
           isOnline: onlinePeers[cleanId] ?? existing.isOnline ?? localContact.isOnline ?? false,
         });
@@ -177,16 +214,32 @@ export default function App() {
         map.set(cleanId, {
           ...localContact,
           id: cleanId,
+          name: (localContact.name && String(localContact.name).trim()) || `Prajurit (${cleanId})`,
           isOnline: onlinePeers[cleanId] ?? localContact.isOnline ?? false,
         });
       }
     }
 
-    return Array.from(map.values()).sort((a, b) => {
-      if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1;
-      return a.name.localeCompare(b.name);
+    // Sort: contacts with active chat threads first, then online status, then alphabetical (A-Z)
+    const chatteredNrpSet = new Set<string>();
+    chats.forEach((c) => {
+      if (!c.isGroup && c.id) {
+        chatteredNrpSet.add(normalizeNrp(c.id));
+      }
     });
-  }, [directoryPeers, contacts, onlinePeers, currentUser?.id]);
+
+    return Array.from(map.values()).sort((a, b) => {
+      const aChat = chatteredNrpSet.has(a.id);
+      const bChat = chatteredNrpSet.has(b.id);
+      if (aChat !== bChat) return aChat ? -1 : 1;
+
+      const aOn = onlinePeers[a.id] ?? a.isOnline ?? false;
+      const bOn = onlinePeers[b.id] ?? b.isOnline ?? false;
+      if (aOn !== bOn) return aOn ? -1 : 1;
+
+      return (a.name || '').localeCompare(b.name || '', 'id', { sensitivity: 'base' });
+    });
+  }, [directoryPeers, contacts, onlinePeers, chats, currentUser?.id]);
 
   // Refs to keep P2P callbacks fresh without re-initializing PeerJS
   const contactsRef = useRef(mergedContacts);
@@ -1969,6 +2022,7 @@ export default function App() {
               {activeTab === 'contacts' && (
                 <ContactsTab
                   contacts={mergedContacts}
+                  chats={chats}
                   onlinePeers={onlinePeers}
                   externalSearchQuery={searchQuery}
                   darkMode={darkMode}
