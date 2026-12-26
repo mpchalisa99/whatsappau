@@ -405,8 +405,14 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     } catch (e) {}
   }, [isSpeakerOn, callStatus]);
 
+  const hasLiveRemoteTrack = Boolean(
+    effectiveRemoteStream &&
+      effectiveRemoteStream.getTracks().some((t) => t.readyState === 'live')
+  );
+  const effectiveConnected = callStatus === 'connected' || hasLiveRemoteTrack;
+
   useEffect(() => {
-    if (callStatus !== 'connected') {
+    if (!effectiveConnected) {
       setDurationSeconds(0);
       return;
     }
@@ -414,7 +420,14 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       setDurationSeconds((s) => s + 1);
     }, 1000);
     return () => clearInterval(interval);
-  }, [callStatus]);
+  }, [effectiveConnected]);
+
+  useEffect(() => {
+    if (!localStream) return;
+    localStream.getAudioTracks().forEach((track) => {
+      track.enabled = !isMuted;
+    });
+  }, [localStream, isMuted]);
 
   useEffect(() => {
     if (!participantNotice) return;
@@ -423,12 +436,12 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   }, [participantNotice]);
 
   const toggleMute = () => {
+    const nextMuted = !isMuted;
+    setIsMuted(nextMuted);
     if (localStream) {
-      const nextMuted = !isMuted;
       localStream.getAudioTracks().forEach((track) => {
         track.enabled = !nextMuted;
       });
-      setIsMuted(nextMuted);
     }
   };
 
@@ -541,6 +554,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
 
   return (
     <div
+      data-waau-active-call="true"
       onClick={() => {
         if (audioBlocked) playRemoteMedia();
       }}
@@ -591,10 +605,10 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           {headerSubtitle}
         </p>
         <p className="text-sm font-medium text-gray-200 mt-1 tabular-nums">
-          {callStatus === 'calling' && 'Memanggil...'}
-          {callStatus === 'ringing' && 'Berdering...'}
-          {callStatus === 'connecting' && 'Menghubungkan audio P2P...'}
-          {callStatus === 'connected' && formatDuration(durationSeconds)}
+          {!effectiveConnected && callStatus === 'calling' && 'Memanggil...'}
+          {!effectiveConnected && callStatus === 'ringing' && 'Berdering...'}
+          {!effectiveConnected && callStatus === 'connecting' && 'Menghubungkan audio P2P...'}
+          {effectiveConnected && `Terhubung · ${formatDuration(durationSeconds)}`}
         </p>
         {participantNotice && (
           <span className="mt-1.5 text-[11px] font-medium text-[#25D366] bg-[#00A884]/15 border border-[#00A884]/30 px-3 py-0.5 rounded-full">
@@ -715,7 +729,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           </div>
         ) : (
           <div className="relative flex flex-col items-center">
-            {(callStatus === 'ringing' || callStatus === 'connecting') && (
+            {(callStatus === 'ringing' || (callStatus === 'connecting' && !effectiveConnected)) && (
               <div className="absolute inset-0 -m-5 bg-[#00A884]/20 rounded-full animate-ping" />
             )}
             {avatar ? (
@@ -729,14 +743,14 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                 {getInitial(peerName)}
               </div>
             )}
-            {callStatus === 'connecting' && (
+            {callStatus === 'connecting' && !effectiveConnected && (
               <span className="mt-3 text-xs font-semibold text-amber-300 bg-amber-500/10 px-3.5 py-1 rounded-full border border-amber-400/20">
                 Menyambungkan Jalur Suara...
               </span>
             )}
-            {callStatus === 'connected' && (
+            {effectiveConnected && (
               <span className="mt-3 text-xs font-semibold text-[#25D366] bg-[#00A884]/10 px-3.5 py-1 rounded-full border border-[#00A884]/25">
-                Audio P2P Aktif
+                Terhubung · {formatDuration(durationSeconds)}
               </span>
             )}
           </div>

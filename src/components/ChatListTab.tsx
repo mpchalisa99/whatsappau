@@ -18,6 +18,7 @@ import {
   MailCheck,
   ArrowLeft,
   X,
+  AlertCircle,
 } from 'lucide-react';
 
 interface ChatListTabProps {
@@ -317,7 +318,9 @@ export const ChatListTab: React.FC<ChatListTabProps> = ({
                       ) : (
                         <>
                           {chat.lastSenderId === 'ME' &&
-                            (chat.lastMessageStatus === 'sent' ? (
+                            (chat.lastMessageStatus === 'failed' ? (
+                              <AlertCircle className="w-3.5 h-3.5 text-red-400 flex-shrink-0" />
+                            ) : chat.lastMessageStatus === 'sent' ? (
                               <Check className="w-3.5 h-3.5 text-gray-400 flex-shrink-0" />
                             ) : (
                               <CheckCheck

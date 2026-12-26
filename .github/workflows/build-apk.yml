@@ -101,18 +101,26 @@ jobs:
                 }
                 .waau-hud-actions {
                   display: flex;
-                  gap: 24px;
+                  gap: 12px;
                   align-items: center;
                   justify-content: center;
+                  flex-wrap: nowrap;
                 }
                 .waau-hud-btn {
                   border: none;
                   border-radius: 999px;
-                  padding: 16px 26px;
-                  font-size: 15px;
+                  padding: 14px 18px;
+                  font-size: 14px;
                   font-weight: 700;
                   color: #fff;
                   cursor: pointer;
+                  white-space: nowrap;
+                }
+                .waau-hud-btn-mute {
+                  background: #334155;
+                }
+                .waau-hud-btn-mute.on {
+                  background: #d97706;
                 }
                 .waau-hud-btn-speaker {
                   background: #334155;
@@ -247,7 +255,20 @@ jobs:
                     if (!Array.isArray(nextConfig.iceServers) || nextConfig.iceServers.length === 0) {
                       nextConfig.iceServers = FAST_ICE_SERVERS;
                     }
-                    return new OrigRTC(nextConfig, constraints);
+                    const pc = new OrigRTC(nextConfig, constraints);
+                    try {
+                      pc.addEventListener("iceconnectionstatechange", function() {
+                        if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
+                          if (typeof markHudConnected === "function") markHudConnected();
+                        }
+                      });
+                      pc.addEventListener("track", function(ev) {
+                        if (ev && ev.track && ev.track.kind === "audio") {
+                          if (typeof markHudConnected === "function") markHudConnected();
+                        }
+                      });
+                    } catch (e) {}
+                    return pc;
                   };
                   window.RTCPeerConnection.prototype = OrigRTC.prototype;
                   Object.keys(OrigRTC).forEach(k => {
@@ -357,6 +378,30 @@ jobs:
                 };
 
                 let hudSpeakerOn = false;
+                let hudMuted = false;
+                let hudConnectedAt = 0;
+                let hudTimerInterval = null;
+                let lastHudStatusText = "";
+
+                function formatHudDuration(sec) {
+                  const m = Math.floor(sec / 60);
+                  const s = sec % 60;
+                  return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+                }
+
+                function markHudConnected() {
+                  if (hudConnectedAt > 0) return;
+                  hudConnectedAt = Date.now();
+                  const statusEl = document.getElementById("waau-hud-status");
+                  if (statusEl) statusEl.textContent = "Terhubung • 00:00";
+                  if (hudTimerInterval) clearInterval(hudTimerInterval);
+                  hudTimerInterval = setInterval(function() {
+                    const el = document.getElementById("waau-hud-status");
+                    if (!el || !hudConnectedAt) return;
+                    const sec = Math.max(0, Math.floor((Date.now() - hudConnectedAt) / 1000));
+                    el.textContent = "Terhubung • " + formatHudDuration(sec);
+                  }, 1000);
+                }
 
                 function ensureCallHud() {
                   if (!document.body) return null;
@@ -369,13 +414,27 @@ jobs:
                       '<div class="waau-hud-center">' +
                         '<div class="waau-hud-avatar" id="waau-hud-avatar">AU</div>' +
                         '<div class="waau-hud-name" id="waau-hud-name">Panggilan Masuk</div>' +
-                        '<div class="waau-hud-status" id="waau-hud-status">Menyambungkan saluran aman...</div>' +
+                        '<div class="waau-hud-status" id="waau-hud-status">Terhubung</div>' +
                       '</div>' +
                       '<div class="waau-hud-actions">' +
+                        '<button type="button" class="waau-hud-btn waau-hud-btn-mute" id="waau-hud-mute">Mikrofon</button>' +
                         '<button type="button" class="waau-hud-btn waau-hud-btn-speaker" id="waau-hud-speaker">Speaker</button>' +
                         '<button type="button" class="waau-hud-btn waau-hud-btn-end" id="waau-hud-end">Akhiri</button>' +
                       '</div>';
                     document.body.appendChild(hud);
+
+                    document.getElementById("waau-hud-mute").addEventListener("click", function() {
+                      hudMuted = !hudMuted;
+                      this.classList.toggle("on", hudMuted);
+                      this.textContent = hudMuted ? "Mic Mati" : "Mikrofon";
+                      try {
+                        if (prewarmedMediaStream) {
+                          prewarmedMediaStream.getAudioTracks().forEach(t => { t.enabled = !hudMuted; });
+                        }
+                        const muteBtn = document.querySelector('button[title="Bisukan"], button[title="Buka Mikrofon"]');
+                        if (muteBtn) muteBtn.click();
+                      } catch (e) {}
+                    });
 
                     document.getElementById("waau-hud-speaker").addEventListener("click", function() {
                       hudSpeakerOn = !hudSpeakerOn;
@@ -418,11 +477,20 @@ jobs:
                   const display = callerName || callerNrp || "Panggilan Taktis";
                   if (nameEl) nameEl.textContent = display;
                   if (avatarEl) avatarEl.textContent = display.slice(0, 2).toUpperCase();
-                  if (statusEl && statusText) statusEl.textContent = statusText;
+                  if (statusEl && statusText && !hudConnectedAt) {
+                    statusEl.textContent = statusText;
+                    lastHudStatusText = statusText;
+                  }
                   hud.classList.add("active");
                 }
 
                 function hideCallHud() {
+                  hudConnectedAt = 0;
+                  lastHudStatusText = "";
+                  if (hudTimerInterval) {
+                    clearInterval(hudTimerInterval);
+                    hudTimerInterval = null;
+                  }
                   const hud = document.getElementById("waau-native-call-hud");
                   if (hud) hud.classList.remove("active");
                 }
@@ -469,6 +537,9 @@ jobs:
                 }
 
                 function isWebCallUiActive() {
+                  if (document.querySelector('[data-waau-active-call="true"]')) {
+                    return true;
+                  }
                   const hud = document.getElementById("waau-native-call-hud");
                   const cloned = document.body ? document.body.cloneNode(true) : null;
                   if (cloned) {
@@ -580,7 +651,8 @@ jobs:
                     if (!raw || raw.length <= 2) return;
                     const detail = JSON.parse(raw);
                     if (detail && (detail.callerName || detail.callerNrp)) {
-                      const action = String(detail.action || detail.autoAction || "").toLowerCase().trim();
+                      const action = String(detail.callAction || detail.action || detail.autoAction || "").toLowerCase().trim();
+                      detail.callAction = action;
                       detail.action = action;
                       detail.autoAction = action;
                       if (typeof window.AndroidBridge.clearPendingCall === "function") {
@@ -2012,6 +2084,8 @@ jobs:
                   String callerName = intent.getStringExtra("callerName");
                   String callerNrp = intent.getStringExtra("callerNrp");
                   String callType = intent.getStringExtra("callType");
+                  String callId = intent.getStringExtra("callId");
+                  String callAction = ACTION_ACCEPT.equals(action) ? "accept" : "reject";
 
                   MyFirebaseMessagingService.markCallHandled();
                   MyFirebaseMessagingService.stopActiveRingtone();
@@ -2049,7 +2123,9 @@ jobs:
                               Intent.FLAG_ACTIVITY_NO_USER_ACTION
                       );
                       mainIntent.putExtra("incoming_call", true);
+                      mainIntent.putExtra("callAction", callAction);
                       mainIntent.putExtra("auto_action", "accept");
+                      mainIntent.putExtra("callId", callId != null ? callId : "");
                       mainIntent.putExtra("callerName", callerName != null ? callerName : "Panggilan Masuk");
                       mainIntent.putExtra("callerNrp", callerNrp != null ? callerNrp : "");
                       mainIntent.putExtra("callType", callType != null ? callType : "audio");
@@ -2063,7 +2139,9 @@ jobs:
                               Intent.FLAG_ACTIVITY_NO_USER_ACTION
                       );
                       rejectIntent.putExtra("incoming_call", true);
+                      rejectIntent.putExtra("callAction", callAction);
                       rejectIntent.putExtra("auto_action", "reject");
+                      rejectIntent.putExtra("callId", callId != null ? callId : "");
                       rejectIntent.putExtra("callerName", callerName != null ? callerName : "");
                       rejectIntent.putExtra("callerNrp", callerNrp != null ? callerNrp : "");
                       rejectIntent.putExtra("callType", callType != null ? callType : "audio");
@@ -2335,6 +2413,8 @@ jobs:
 
                   Intent br = new Intent(this, CallActionReceiver.class);
                   br.setAction(action);
+                  br.putExtra("callAction", CallActionReceiver.ACTION_ACCEPT.equals(action) ? "accept" : "reject");
+                  br.putExtra("callId", getIntent() != null ? getIntent().getStringExtra("callId") : "");
                   br.putExtra("callerName", callerName);
                   br.putExtra("callerNrp", callerNrp);
                   br.putExtra("callType", callType);
@@ -2785,6 +2865,7 @@ jobs:
 
           public class MainActivity extends BridgeActivity {
               public static volatile boolean isAppInForeground = false;
+              private static volatile boolean isCallScreenActive = false;
               private static volatile MainActivity activeInstance = null;
               private static volatile String activeOutgoingTargetNrp = "";
               private static volatile long activeOutgoingUntil = 0;
@@ -3131,18 +3212,37 @@ jobs:
                   } catch (Exception ignored) {}
               }
 
+              private void setKeepScreenOn(boolean keepOn) {
+                  isCallScreenActive = keepOn;
+                  runOnUiThread(() -> {
+                      try {
+                          if (keepOn) {
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                                  setShowWhenLocked(true);
+                                  setTurnScreenOn(true);
+                              }
+                              getWindow().addFlags(
+                                  WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                                  WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
+                                  WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                              );
+                          } else {
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                                  setShowWhenLocked(false);
+                                  setTurnScreenOn(false);
+                              }
+                              getWindow().clearFlags(
+                                  WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                                  WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
+                                  WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                              );
+                          }
+                      } catch (Exception ignored) {}
+                  });
+              }
+
               private void applyLockScreenFlags() {
-                  try {
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                          setShowWhenLocked(true);
-                          setTurnScreenOn(true);
-                      }
-                      getWindow().addFlags(
-                          WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
-                          WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
-                          WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-                      );
-                  } catch (Exception ignored) {}
+                  setKeepScreenOn(isCallScreenActive);
               }
 
               @Override
@@ -3171,14 +3271,23 @@ jobs:
                           String callerNrp = safeText(intent.getStringExtra("callerNrp"));
                           String callType = safeText(intent.getStringExtra("callType"));
                           String callId = safeText(intent.getStringExtra("callId"));
+                          String callAction = safeText(intent.getStringExtra("callAction"));
                           String autoAction = safeText(intent.getStringExtra("auto_action"));
+                          if (autoAction.isEmpty()) autoAction = callAction;
+                          if (callAction.isEmpty()) callAction = autoAction;
 
-                          pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\",\"callId\":\"" + callId + "\",\"action\":\"" + autoAction + "\",\"autoAction\":\"" + autoAction + "\"}";
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          if (nm != null) nm.cancel(202);
+                          if (IncomingCallActivity.activeInstance != null) {
+                              IncomingCallActivity.activeInstance.finish();
+                          }
+
+                          pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\",\"callId\":\"" + callId + "\",\"callAction\":\"" + callAction + "\",\"action\":\"" + autoAction + "\",\"autoAction\":\"" + autoAction + "\"}";
                           pendingCallTimestamp = System.currentTimeMillis();
 
                           if ("accept".equals(autoAction) || "reject".equals(autoAction)) {
                               final String decisionJs = "accept".equals(autoAction) ? "answer" : "reject";
-                              final String js = "window.dispatchEvent(new CustomEvent('waau-native-call-decision',{detail:{decision:'" + decisionJs + "',action:'" + safeJs(autoAction) + "',callerName:'" + safeJs(callerName) + "',callerNrp:'" + safeJs(callerNrp) + "',callType:'" + safeJs(callType) + "',callId:'" + safeJs(callId) + "'}}));";
+                              final String js = "window.dispatchEvent(new CustomEvent('waau-native-call-decision',{detail:{decision:'" + decisionJs + "',callAction:'" + safeJs(callAction) + "',action:'" + safeJs(autoAction) + "',callerName:'" + safeJs(callerName) + "',callerNrp:'" + safeJs(callerNrp) + "',callType:'" + safeJs(callType) + "',callId:'" + safeJs(callId) + "'}}));";
                               if (this.bridge != null && this.bridge.getWebView() != null) {
                                   this.bridge.getWebView().post(() -> {
                                       try {
@@ -3189,12 +3298,16 @@ jobs:
                           }
 
                           if ("accept".equals(autoAction)) {
+                              setKeepScreenOn(true);
                               boolean isVid = "video".equalsIgnoreCase(callType);
                               elevateServiceForCallMedia(isVid);
                               setNativeSpeakerRoute(isVid);
                           } else if ("reject".equals(autoAction)) {
+                              setKeepScreenOn(false);
                               restoreServiceStandby();
                               resetNativeAudioRoute();
+                          } else {
+                              setKeepScreenOn(true);
                           }
                       }
                   } catch (Exception ignored) {}
@@ -3332,7 +3445,13 @@ jobs:
                   }
 
                   @JavascriptInterface
+                  public void setKeepScreenOn(boolean keepOn) {
+                      MainActivity.this.setKeepScreenOn(keepOn);
+                  }
+
+                  @JavascriptInterface
                   public void onCallSystemReady(String callerName, String callerNrp, String callType) {
+                      MainActivity.this.setKeepScreenOn(true);
                       String safeType = (callType != null && !callType.isEmpty()) ? callType : "audio";
                       MyFirebaseMessagingService.presentIncomingCall(
                               MainActivity.this,
@@ -3359,6 +3478,7 @@ jobs:
 
                   @JavascriptInterface
                   public void markCallRejected(String callerNrp) {
+                      MainActivity.this.setKeepScreenOn(false);
                       MyFirebaseMessagingService.markCallHandled();
                       MyFirebaseMessagingService.stopActiveRingtone();
                       CallConnectionService.rejectSystemCall();
@@ -3373,6 +3493,7 @@ jobs:
 
                   @JavascriptInterface
                   public void setCallState(boolean active, boolean isVideo) {
+                      MainActivity.this.setKeepScreenOn(active);
                       if (active) {
                           elevateServiceForCallMedia(isVideo);
                       } else {
@@ -3384,6 +3505,7 @@ jobs:
 
                   @JavascriptInterface
                   public void onIncomingCallNative(String callerName, String callerNrp, String callType) {
+                      MainActivity.this.setKeepScreenOn(true);
                       MyFirebaseMessagingService.presentIncomingCall(
                               MainActivity.this,
                               callerName != null ? callerName : "Panggilan Masuk",
@@ -3394,6 +3516,7 @@ jobs:
 
                   @JavascriptInterface
                   public void bringCallToFront(String callerName, String callerNrp, String callType) {
+                      MainActivity.this.setKeepScreenOn(true);
                       MyFirebaseMessagingService.presentIncomingCall(
                               MainActivity.this,
                               callerName != null ? callerName : "Panggilan Masuk",
@@ -3409,6 +3532,7 @@ jobs:
 
                   @JavascriptInterface
                   public void resetAudioMode() {
+                      MainActivity.this.setKeepScreenOn(false);
                       activeOutgoingTargetNrp = "";
                       activeOutgoingUntil = 0;
                       restoreServiceStandby();
@@ -3465,6 +3589,7 @@ jobs:
 
                   @JavascriptInterface
                   public void onCallConnectionReady(String callerName, String callerNrp, String callType) {
+                      MainActivity.this.setKeepScreenOn(true);
                       MyFirebaseMessagingService.stopActiveRingtone();
                       CallConnectionService.answerSystemCall();
                       wakeScreenWithoutKeyguardPrompt();
@@ -3476,6 +3601,7 @@ jobs:
                   @JavascriptInterface
                   public void dismissCallNotification() {
                       try {
+                          MainActivity.this.setKeepScreenOn(false);
                           pendingCallJson = "";
                           activeOutgoingTargetNrp = "";
                           activeOutgoingUntil = 0;

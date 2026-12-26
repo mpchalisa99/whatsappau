@@ -16,6 +16,7 @@ import {
   where,
   limit,
   onSnapshot,
+  enableNetwork,
   serverTimestamp,
   arrayUnion,
   Timestamp,
@@ -264,7 +265,11 @@ export class P2PManager {
   private isFirestoreSignalingActive: boolean = false;
   private firestoreOnlinePeers: Map<string, boolean> = new Map();
   private firestoreMessagesUnsub: Unsubscribe | null = null;
+  private firestoreMessagesReconnectTimer: any = null;
   private firestoreIncomingCallsUnsub: Unsubscribe | null = null;
+  private firestoreCallsReconnectTimer: any = null;
+  private isRefreshingFirestore: boolean = false;
+  private firestoreAppStateUnsub: (() => void) | null = null;
   private firestoreActiveCallUnsub: Unsubscribe | null = null;
   private firestoreCandidatesUnsub: Unsubscribe | null = null;
   private firestorePc: RTCPeerConnection | null = null;
@@ -410,10 +415,8 @@ export class P2PManager {
           this.restartActiveCallAndConnectionsIce();
         }
         if (this.myNrp) {
-          void ensureSilentAnonymousAuth().then(() => {
-            this.startFirestoreListeners();
-            void this.syncMyProfileToFirestore(true);
-          });
+          void this.refreshFirestoreNetworkAndListeners(true);
+          void this.syncMyProfileToFirestore(true);
         }
       });
 
@@ -443,6 +446,7 @@ export class P2PManager {
           this.flushOutboxQueue();
           this.resumeRemoteAudioPlayback();
           if (this.myNrp) {
+            void this.refreshFirestoreNetworkAndListeners(true);
             void this.syncMyProfileToFirestore(true);
           }
         }
@@ -473,15 +477,48 @@ export class P2PManager {
         this.flushOutboxQueue();
         this.resumeRemoteAudioPlayback();
         if (this.myNrp) {
-          void ensureSilentAnonymousAuth().then(() => {
-            this.startFirestoreListeners();
-            void this.syncMyProfileToFirestore(true);
-          });
+          void this.refreshFirestoreNetworkAndListeners(true);
+          void this.syncMyProfileToFirestore(true);
+        }
+      };
+
+      const handleAppStateChangeEvent = (ev: any) => {
+        const isActive =
+          typeof ev?.detail?.isActive === 'boolean'
+            ? ev.detail.isActive
+            : typeof ev?.isActive === 'boolean'
+              ? ev.isActive
+              : true;
+        if (isActive && this.myNrp) {
+          void this.refreshFirestoreNetworkAndListeners(true);
         }
       };
 
       window.addEventListener('native-wake-reconnect', handleWakeReconnect);
       window.addEventListener('waau-silent-wakeup', handleWakeReconnect);
+      window.addEventListener('appStateChange', handleAppStateChangeEvent);
+
+      try {
+        const capApp = (window as any)?.Capacitor?.Plugins?.App;
+        if (capApp && typeof capApp.addListener === 'function') {
+          const maybeHandle = capApp.addListener('appStateChange', (state: any) => {
+            if (state?.isActive && this.myNrp) {
+              void this.refreshFirestoreNetworkAndListeners(true);
+            }
+          });
+          Promise.resolve(maybeHandle)
+            .then((h: any) => {
+              if (h && typeof h.remove === 'function') {
+                this.firestoreAppStateUnsub = () => {
+                  try {
+                    h.remove();
+                  } catch {}
+                };
+              }
+            })
+            .catch(() => {});
+        }
+      } catch {}
 
       window.addEventListener('native-fcm-token', (e: any) => {
         const rawToken = typeof e?.detail === 'string' ? e.detail : e?.detail?.token;
@@ -1495,13 +1532,233 @@ export class P2PManager {
     );
   }
 
-  private stopFirestoreListeners() {
+  private stopFirestoreMessagesListener() {
+    if (this.firestoreMessagesReconnectTimer) {
+      clearTimeout(this.firestoreMessagesReconnectTimer);
+      this.firestoreMessagesReconnectTimer = null;
+    }
     if (this.firestoreMessagesUnsub) {
-      this.firestoreMessagesUnsub();
+      try {
+        this.firestoreMessagesUnsub();
+      } catch {}
       this.firestoreMessagesUnsub = null;
     }
+  }
+
+  private scheduleFirestoreMessagesReconnect() {
+    if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
+    if (this.firestoreMessagesReconnectTimer) {
+      clearTimeout(this.firestoreMessagesReconnectTimer);
+      this.firestoreMessagesReconnectTimer = null;
+    }
+    this.firestoreMessagesReconnectTimer = setTimeout(() => {
+      this.firestoreMessagesReconnectTimer = null;
+      if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
+      void enableNetwork(db)
+        .catch(() => {})
+        .then(() => ensureSilentAnonymousAuth())
+        .then((ok) => {
+          if (ok && this.myNrp) {
+            this.attachFirestoreMessagesListener();
+          } else if (this.myNrp) {
+            this.scheduleFirestoreMessagesReconnect();
+          }
+        });
+    }, 2000);
+  }
+
+  private attachFirestoreMessagesListener() {
+    if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
+    if (!auth.currentUser) {
+      this.scheduleFirestoreMessagesReconnect();
+      return;
+    }
+    this.stopFirestoreMessagesListener();
+
+    const msgQuery = query(
+      collection(db, 'waau_messages'),
+      where('toNrp', '==', this.myNrp),
+      limit(50)
+    );
+    this.firestoreMessagesUnsub = onSnapshot(
+      msgQuery,
+      { includeMetadataChanges: false },
+      (snapshot) => {
+        snapshot.docChanges().forEach((change) => {
+          if (change.type === 'added') {
+            try {
+              const docId = change.doc.id;
+              const data = change.doc.data();
+              void this.processFirestoreMessageDoc(docId, data).catch((procErr) => {
+                console.warn('Error processing Firestore message doc:', docId, procErr);
+              });
+            } catch (docErr) {
+              console.warn('Malformed Firestore message snapshot item:', docErr);
+            }
+          }
+        });
+      },
+      (error) => {
+        try {
+          handleFirestoreError(error, OperationType.LIST, 'waau_messages');
+        } catch (e) {
+          console.error('Firestore waau_messages listener error:', e);
+        }
+        if (this.firestoreMessagesUnsub) {
+          try {
+            this.firestoreMessagesUnsub();
+          } catch {}
+          this.firestoreMessagesUnsub = null;
+        }
+        this.scheduleFirestoreMessagesReconnect();
+      }
+    );
+  }
+
+  private scheduleFirestoreCallsReconnect() {
+    if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
+    if (this.firestoreCallsReconnectTimer) {
+      clearTimeout(this.firestoreCallsReconnectTimer);
+      this.firestoreCallsReconnectTimer = null;
+    }
+    this.firestoreCallsReconnectTimer = setTimeout(() => {
+      this.firestoreCallsReconnectTimer = null;
+      if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
+      void enableNetwork(db)
+        .catch(() => {})
+        .then(() => ensureSilentAnonymousAuth())
+        .then((ok) => {
+          if (ok && this.myNrp) {
+            this.attachFirestoreIncomingCallsListener();
+          } else if (this.myNrp) {
+            this.scheduleFirestoreCallsReconnect();
+          }
+        });
+    }, 2000);
+  }
+
+  private attachFirestoreIncomingCallsListener() {
+    if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
+    if (!auth.currentUser) {
+      this.scheduleFirestoreCallsReconnect();
+      return;
+    }
+    if (this.firestoreCallsReconnectTimer) {
+      clearTimeout(this.firestoreCallsReconnectTimer);
+      this.firestoreCallsReconnectTimer = null;
+    }
     if (this.firestoreIncomingCallsUnsub) {
-      this.firestoreIncomingCallsUnsub();
+      try {
+        this.firestoreIncomingCallsUnsub();
+      } catch {}
+      this.firestoreIncomingCallsUnsub = null;
+    }
+
+    const callQuery = query(
+      collection(db, 'waau_calls'),
+      where('calleeNrp', '==', this.myNrp),
+      limit(10)
+    );
+    this.firestoreIncomingCallsUnsub = onSnapshot(
+      callQuery,
+      { includeMetadataChanges: false },
+      (snapshot) => {
+        snapshot.docChanges().forEach((change) => {
+          const callId = change.doc.id;
+          const data = change.doc.data();
+          if (change.type === 'added' || change.type === 'modified') {
+            void this.handleIncomingFirestoreCallSnapshot(callId, data);
+          } else if (change.type === 'removed') {
+            const callerNrp = normalizeNrp(
+              data?.callerNrp || this.incomingFirestoreCall?.callerNrp || this.activeCallPeerNrp || ''
+            );
+            if (this.extraMeshPeers.has(callerNrp)) {
+              this.endedFirestoreCallIds.add(callId);
+              this.removeMeshPeer(callerNrp);
+            } else if (
+              this.activeFirestoreCallId === callId ||
+              this.incomingFirestoreCall?.callId === callId
+            ) {
+              this.endedFirestoreCallIds.add(callId);
+              this.queuedMeshInvites.delete(callId);
+              this.incomingFirestoreCall = null;
+              this.stopAllCallAudioAndNativeUi();
+              if (callerNrp) {
+                this.handleRemoteCallTerminated(callerNrp);
+              }
+            }
+          }
+        });
+      },
+      (error) => {
+        try {
+          handleFirestoreError(error, OperationType.LIST, 'waau_calls');
+        } catch (e) {
+          console.error('Firestore waau_calls listener error:', e);
+        }
+        if (this.firestoreIncomingCallsUnsub) {
+          try {
+            this.firestoreIncomingCallsUnsub();
+          } catch {}
+          this.firestoreIncomingCallsUnsub = null;
+        }
+        this.scheduleFirestoreCallsReconnect();
+      }
+    );
+  }
+
+  public async refreshFirestoreNetworkAndListeners(forceRebind: boolean = false): Promise<void> {
+    if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
+    if (this.isRefreshingFirestore) return;
+    this.isRefreshingFirestore = true;
+    try {
+      await enableNetwork(db).catch(() => {});
+      const authed = await ensureSilentAnonymousAuth();
+      if (!authed) {
+        this.scheduleFirestoreMessagesReconnect();
+        return;
+      }
+      if (forceRebind || !this.isFirestoreSignalingActive) {
+        this.isFirestoreSignalingActive = true;
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          this.onConnectionStatusCallback?.('connected');
+        }
+        this.attachFirestoreMessagesListener();
+        this.attachFirestoreIncomingCallsListener();
+        if (
+          !this.directoryUsersUnsub ||
+          !this.directoryTokensUnsub ||
+          !this.directoryProfilesUnsub
+        ) {
+          this.startDirectoryListeners();
+        }
+      } else {
+        if (!this.firestoreMessagesUnsub) {
+          this.attachFirestoreMessagesListener();
+        }
+        if (!this.firestoreIncomingCallsUnsub) {
+          this.attachFirestoreIncomingCallsListener();
+        }
+      }
+      this.flushOutboxQueue();
+    } catch (e) {
+      console.warn('Firestore refresh warning:', e);
+      this.scheduleFirestoreMessagesReconnect();
+    } finally {
+      this.isRefreshingFirestore = false;
+    }
+  }
+
+  private stopFirestoreListeners() {
+    this.stopFirestoreMessagesListener();
+    if (this.firestoreCallsReconnectTimer) {
+      clearTimeout(this.firestoreCallsReconnectTimer);
+      this.firestoreCallsReconnectTimer = null;
+    }
+    if (this.firestoreIncomingCallsUnsub) {
+      try {
+        this.firestoreIncomingCallsUnsub();
+      } catch {}
       this.firestoreIncomingCallsUnsub = null;
     }
     this.stopDirectoryListeners();
@@ -1529,69 +1786,10 @@ export class P2PManager {
     this.startDirectoryListeners();
 
     // 1. Real-time Firestore listener for encrypted chat & tactical signaling (waau_messages)
-    const msgQuery = query(
-      collection(db, 'waau_messages'),
-      where('toNrp', '==', this.myNrp),
-      limit(50)
-    );
-    this.firestoreMessagesUnsub = onSnapshot(
-      msgQuery,
-      (snapshot) => {
-        snapshot.docChanges().forEach((change) => {
-          if (change.type === 'added') {
-            const docId = change.doc.id;
-            const data = change.doc.data();
-            void this.processFirestoreMessageDoc(docId, data);
-          }
-        });
-      },
-      (error) => {
-        try {
-          handleFirestoreError(error, OperationType.LIST, 'waau_messages');
-        } catch (e) {
-          console.error('Firestore waau_messages listener error:', e);
-        }
-      }
-    );
+    this.attachFirestoreMessagesListener();
 
     // 2. Real-time Firestore listener for incoming WebRTC calls (waau_calls)
-    const callQuery = query(
-      collection(db, 'waau_calls'),
-      where('calleeNrp', '==', this.myNrp),
-      limit(10)
-    );
-    this.firestoreIncomingCallsUnsub = onSnapshot(
-      callQuery,
-      { includeMetadataChanges: false },
-      (snapshot) => {
-        snapshot.docChanges().forEach((change) => {
-          const callId = change.doc.id;
-          const data = change.doc.data();
-          if (change.type === 'added' || change.type === 'modified') {
-            void this.handleIncomingFirestoreCallSnapshot(callId, data);
-          } else if (change.type === 'removed') {
-            if (this.extraMeshPeers.has(normalizeNrp(data?.callerNrp || ''))) {
-              const peerNrp = normalizeNrp(data?.callerNrp || '');
-              this.endedFirestoreCallIds.add(callId);
-              this.removeMeshPeer(peerNrp);
-            } else if (this.activeFirestoreCallId === callId && !this.isEndingCall) {
-              const callerNrp = normalizeNrp(data?.callerNrp || this.activeCallPeerNrp);
-              this.endedFirestoreCallIds.add(callId);
-              if (callerNrp) {
-                this.handleRemoteCallTerminated(callerNrp);
-              }
-            }
-          }
-        });
-      },
-      (error) => {
-        try {
-          handleFirestoreError(error, OperationType.LIST, 'waau_calls');
-        } catch (e) {
-          console.error('Firestore waau_calls listener error:', e);
-        }
-      }
-    );
+    this.attachFirestoreIncomingCallsListener();
   }
 
   private async deleteFirestoreMessageDoc(docId: string): Promise<void> {
@@ -1614,187 +1812,200 @@ export class P2PManager {
       if (first) this.processedFirestoreDocIds.delete(first);
     }
 
-    // Automatically delete message document from Firestore once received
-    void this.deleteFirestoreMessageDoc(docId);
+    try {
+      const peerNrp = normalizeNrp(data.fromNrp || '');
+      if (!peerNrp) return;
 
-    const peerNrp = normalizeNrp(data.fromNrp || '');
-    if (!peerNrp) return;
+      const packetType = data.packetType;
 
-    const packetType = data.packetType;
+      if (packetType === 'WAU_CHAT') {
+        let decryptedText = '[Pesan tidak dapat didekripsi]';
+        try {
+          if (data.data && data.iv) {
+            const aesKey = await derivePairAesKey(this.myNrp, peerNrp);
+            decryptedText = await decryptMessage(aesKey, data.data, data.iv);
+          } else {
+            console.warn('Missing ciphertext/iv for Firestore WAU_CHAT from NRP:', peerNrp, docId);
+          }
+        } catch (err) {
+          console.error('Decryption failed for Firestore WAU_CHAT from NRP:', peerNrp, err);
+          decryptedText = '[Pesan tidak dapat didekripsi]';
+        }
 
-    if (packetType === 'WAU_CHAT') {
-      if (!data.data || !data.iv) return;
-      const aesKey = await derivePairAesKey(this.myNrp, peerNrp);
-      let decryptedText = '';
-      try {
-        decryptedText = await decryptMessage(aesKey, data.data, data.iv);
-      } catch (err) {
-        console.error('Decryption failed for Firestore WAU_CHAT from NRP:', peerNrp, err);
+        this.onPeerPresenceCallback?.(peerNrp, true);
+        this.onTypingStatusCallback?.(peerNrp, false, 'typing');
+
+        // Send delivery ACK back to sender via PeerJS + Firestore
+        if (data.msgId) {
+          this.sendChatAck(peerNrp, data.msgId);
+          void this.writeFirestoreMessagePacket(peerNrp, {
+            msgId: `ack_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            packetType: 'WAU_ACK',
+            replyMsgId: data.msgId,
+          });
+        }
+
+        const effectiveMsgId = data.msgId || docId || 'm-' + Date.now();
+        if (this.processedMsgIds.has(effectiveMsgId)) {
+          return;
+        }
+        this.processedMsgIds.add(effectiveMsgId);
+        if (this.processedMsgIds.size > 500) {
+          const first = this.processedMsgIds.values().next().value;
+          if (first) this.processedMsgIds.delete(first);
+        }
+
+        const hasChunkedFile =
+          Boolean(data.fileId) && typeof data.totalChunks === 'number' && data.totalChunks > 0;
+
+        const safeTimestamp =
+          typeof data.timestamp === 'number' && Number.isFinite(data.timestamp)
+            ? data.timestamp
+            : Date.now();
+
+        const msg: Message = {
+          id: effectiveMsgId,
+          chatId: peerNrp,
+          senderId: peerNrp,
+          senderName: data.senderName || `Prajurit (${peerNrp})`,
+          text: decryptedText,
+          timestamp: safeTimestamp,
+          type: data.msgType || 'text',
+          status: 'delivered',
+          replyTo: data.replyTo,
+          isForwarded: Boolean(data.isForwarded),
+          expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : undefined,
+          mediaUrl: data.mediaUrl,
+          fileName: data.fileName,
+          fileSize: data.fileSize,
+          mimeType: data.mimeType,
+          fileId: data.fileId,
+          totalChunks: typeof data.totalChunks === 'number' ? data.totalChunks : undefined,
+          transferProgress: hasChunkedFile ? 0 : undefined,
+          transferMode: hasChunkedFile ? 'download' : undefined,
+          duration: data.duration,
+          location: data.location,
+          contact: data.contact,
+        };
+
+        this.onContactDiscoveredCallback?.({
+          id: peerNrp,
+          name: data.senderName || `Prajurit (${peerNrp})`,
+          rank: data.rank || 'Prajurit AU',
+          unit: data.unit || 'Satuan AU',
+          avatar: data.avatar || '',
+          statusText: 'Terhubung Terenkripsi',
+          isOnline: true,
+        });
+
+        this.onMessageCallback?.(peerNrp, msg);
+
+        if (hasChunkedFile && data.fileId && data.totalChunks) {
+          void this.reassembleChunkedFileFromFirestore(
+            peerNrp,
+            msg.id,
+            String(data.fileId),
+            Number(data.totalChunks),
+            data.fileName || 'whatsappau_file',
+            data.mimeType || 'application/octet-stream'
+          );
+        }
+
+        try {
+          let preview = decryptedText;
+          if (msg.type === 'image') preview = 'Mengirim gambar';
+          else if (msg.type === 'voice') preview = 'Mengirim pesan suara';
+          else if (msg.type === 'document') preview = `Mengirim file: ${msg.fileName || 'Dokumen'}`;
+          else if (msg.type === 'location') preview = 'Mengirim lokasi GPS';
+          else if (preview.length > 80) preview = preview.substring(0, 80) + '...';
+          (window as any).AndroidBridge?.onIncomingMessage?.(msg.senderName, peerNrp, preview);
+        } catch (err) {}
         return;
       }
 
-      this.onPeerPresenceCallback?.(peerNrp, true);
-      this.onTypingStatusCallback?.(peerNrp, false, 'typing');
-
-      // Send delivery ACK back to sender via PeerJS + Firestore
-      this.sendChatAck(peerNrp, data.msgId);
-      void this.writeFirestoreMessagePacket(peerNrp, {
-        msgId: `ack_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        packetType: 'WAU_ACK',
-        replyMsgId: data.msgId,
-      });
-
-      if (this.processedMsgIds.has(data.msgId)) {
+      if (packetType === 'WAU_ACK') {
+        const targetMsgId = data.fileName || data.msgId; // fileName carries original msgId cleanly if packed
+        const ackId = targetMsgId;
+        if (ackId) {
+          const timer = this.chatFallbackTimers.get(ackId);
+          if (timer) {
+            clearTimeout(timer);
+            this.chatFallbackTimers.delete(ackId);
+          }
+          this.pendingAckMap.delete(ackId);
+          this.outboxQueue = this.outboxQueue.filter((it) => it.packet?.msgId !== ackId);
+          this.onMessageStatusCallback?.(peerNrp, ackId, 'delivered');
+        }
         return;
       }
-      this.processedMsgIds.add(data.msgId);
-      if (this.processedMsgIds.size > 500) {
-        const first = this.processedMsgIds.values().next().value;
-        if (first) this.processedMsgIds.delete(first);
+
+      if (packetType === 'WAU_READ') {
+        const msgIds: string[] = Array.isArray(data.msgIds) ? data.msgIds : [];
+        msgIds.forEach((msgId) => {
+          if (!msgId) return;
+          const timer = this.chatFallbackTimers.get(msgId);
+          if (timer) {
+            clearTimeout(timer);
+            this.chatFallbackTimers.delete(msgId);
+          }
+          this.pendingAckMap.delete(msgId);
+          this.outboxQueue = this.outboxQueue.filter((it) => it.packet?.msgId !== msgId);
+          this.onMessageStatusCallback?.(peerNrp, msgId, 'read');
+        });
+        return;
       }
 
-      const hasChunkedFile =
-        Boolean(data.fileId) && typeof data.totalChunks === 'number' && data.totalChunks > 0;
+      if (packetType === 'WAU_EDIT' && data.msgId && data.data && data.iv) {
+        try {
+          const aesKey = await derivePairAesKey(this.myNrp, peerNrp);
+          const newText = await decryptMessage(aesKey, data.data, data.iv);
+          this.onMessageEditedCallback?.(peerNrp, data.msgId, newText);
+        } catch (err) {
+          console.warn('Failed decrypting Firestore WAU_EDIT:', err);
+        }
+        return;
+      }
 
-      const msg: Message = {
-        id: data.msgId || 'm-' + Date.now(),
-        chatId: peerNrp,
-        senderId: peerNrp,
-        senderName: data.senderName || `Prajurit (${peerNrp})`,
-        text: decryptedText,
-        timestamp: typeof data.timestamp === 'number' ? data.timestamp : Date.now(),
-        type: data.msgType || 'text',
-        status: 'delivered',
-        replyTo: data.replyTo,
-        isForwarded: Boolean(data.isForwarded),
-        expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : undefined,
-        mediaUrl: data.mediaUrl,
-        fileName: data.fileName,
-        fileSize: data.fileSize,
-        mimeType: data.mimeType,
-        fileId: data.fileId,
-        totalChunks: typeof data.totalChunks === 'number' ? data.totalChunks : undefined,
-        transferProgress: hasChunkedFile ? 0 : undefined,
-        transferMode: hasChunkedFile ? 'download' : undefined,
-        duration: data.duration,
-        location: data.location,
-        contact: data.contact,
-      };
+      if (packetType === 'WAU_DELETE' && data.msgId) {
+        this.onMessageDeletedCallback?.(peerNrp, data.msgId);
+        return;
+      }
 
-      this.onContactDiscoveredCallback?.({
-        id: peerNrp,
-        name: data.senderName || `Prajurit (${peerNrp})`,
-        rank: data.rank || 'Prajurit AU',
-        unit: data.unit || 'Satuan AU',
-        avatar: data.avatar || '',
-        statusText: 'Terhubung Terenkripsi',
-        isOnline: true,
-      });
-
-      this.onMessageCallback?.(peerNrp, msg);
-
-      if (hasChunkedFile && data.fileId && data.totalChunks) {
-        void this.reassembleChunkedFileFromFirestore(
+      if (packetType === 'WAU_REACTION' && data.msgId && data.emoji) {
+        this.onMessageReactionCallback?.(
           peerNrp,
-          msg.id,
-          String(data.fileId),
-          Number(data.totalChunks),
-          data.fileName || 'whatsappau_file',
-          data.mimeType || 'application/octet-stream'
+          data.msgId,
+          data.emoji,
+          peerNrp,
+          data.userName || `Prajurit (${peerNrp})`
         );
+        return;
       }
 
-      try {
-        let preview = decryptedText;
-        if (msg.type === 'image') preview = 'Mengirim gambar';
-        else if (msg.type === 'voice') preview = 'Mengirim pesan suara';
-        else if (msg.type === 'document') preview = `Mengirim file: ${msg.fileName || 'Dokumen'}`;
-        else if (msg.type === 'location') preview = 'Mengirim lokasi GPS';
-        else if (preview.length > 80) preview = preview.substring(0, 80) + '...';
-        (window as any).AndroidBridge?.onIncomingMessage?.(msg.senderName, peerNrp, preview);
-      } catch (err) {}
-      return;
-    }
-
-    if (packetType === 'WAU_ACK') {
-      const targetMsgId = data.fileName || data.msgId; // fileName carries original msgId cleanly if packed
-      const ackId = targetMsgId;
-      if (ackId) {
-        const timer = this.chatFallbackTimers.get(ackId);
-        if (timer) {
-          clearTimeout(timer);
-          this.chatFallbackTimers.delete(ackId);
-        }
-        this.pendingAckMap.delete(ackId);
-        this.outboxQueue = this.outboxQueue.filter((it) => it.packet?.msgId !== ackId);
-        this.onMessageStatusCallback?.(peerNrp, ackId, 'delivered');
+      if (packetType === 'WAU_DISAPPEARING' && typeof data.seconds === 'number') {
+        this.onDisappearingChangedCallback?.(peerNrp, data.seconds);
+        return;
       }
-      return;
-    }
 
-    if (packetType === 'WAU_READ') {
-      const msgIds: string[] = Array.isArray(data.msgIds) ? data.msgIds : [];
-      msgIds.forEach((msgId) => {
-        if (!msgId) return;
-        const timer = this.chatFallbackTimers.get(msgId);
-        if (timer) {
-          clearTimeout(timer);
-          this.chatFallbackTimers.delete(msgId);
-        }
-        this.pendingAckMap.delete(msgId);
-        this.outboxQueue = this.outboxQueue.filter((it) => it.packet?.msgId !== msgId);
-        this.onMessageStatusCallback?.(peerNrp, msgId, 'read');
-      });
-      return;
-    }
-
-    if (packetType === 'WAU_EDIT' && data.msgId && data.data && data.iv) {
-      try {
-        const aesKey = await derivePairAesKey(this.myNrp, peerNrp);
-        const newText = await decryptMessage(aesKey, data.data, data.iv);
-        this.onMessageEditedCallback?.(peerNrp, data.msgId, newText);
-      } catch (err) {
-        console.warn('Failed decrypting Firestore WAU_EDIT:', err);
+      if (packetType === 'WAU_STATUS' && data.statusPayload && this.onStatusReceivedCallback) {
+        const st = data.statusPayload;
+        this.onStatusReceivedCallback({
+          id: st.id || `st-${peerNrp}-${Date.now()}`,
+          userId: peerNrp,
+          userName: st.userName || `Prajurit (${peerNrp})`,
+          rank: st.rank || 'Prajurit AU',
+          avatar: st.avatar || '',
+          timestamp: typeof st.timestamp === 'number' ? st.timestamp : Date.now(),
+          caption: st.caption || '',
+          mediaUrl: st.mediaUrl,
+          type: st.type === 'image' ? 'image' : 'text',
+          bgColor: st.bgColor || '#005C4B',
+          viewed: false,
+        });
       }
-      return;
-    }
-
-    if (packetType === 'WAU_DELETE' && data.msgId) {
-      this.onMessageDeletedCallback?.(peerNrp, data.msgId);
-      return;
-    }
-
-    if (packetType === 'WAU_REACTION' && data.msgId && data.emoji) {
-      this.onMessageReactionCallback?.(
-        peerNrp,
-        data.msgId,
-        data.emoji,
-        peerNrp,
-        data.userName || `Prajurit (${peerNrp})`
-      );
-      return;
-    }
-
-    if (packetType === 'WAU_DISAPPEARING' && typeof data.seconds === 'number') {
-      this.onDisappearingChangedCallback?.(peerNrp, data.seconds);
-      return;
-    }
-
-    if (packetType === 'WAU_STATUS' && data.statusPayload && this.onStatusReceivedCallback) {
-      const st = data.statusPayload;
-      this.onStatusReceivedCallback({
-        id: st.id || `st-${peerNrp}-${Date.now()}`,
-        userId: peerNrp,
-        userName: st.userName || `Prajurit (${peerNrp})`,
-        rank: st.rank || 'Prajurit AU',
-        avatar: st.avatar || '',
-        timestamp: typeof st.timestamp === 'number' ? st.timestamp : Date.now(),
-        caption: st.caption || '',
-        mediaUrl: st.mediaUrl,
-        type: st.type === 'image' ? 'image' : 'text',
-        bgColor: st.bgColor || '#005C4B',
-        viewed: false,
-      });
+    } finally {
+      // Automatically delete message document from Firestore once processed (or safely skipped)
+      void this.deleteFirestoreMessageDoc(docId);
     }
   }
 
@@ -1945,7 +2156,15 @@ export class P2PManager {
     }
 
     try {
-      await setDoc(doc(db, 'waau_messages', safeId), docData);
+      if (!auth.currentUser) {
+        await ensureSilentAnonymousAuth();
+      }
+      await Promise.race([
+        setDoc(doc(db, 'waau_messages', safeId), docData),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Koneksi Firestore timeout saat mengirim pesan.')), 12000)
+        ),
+      ]);
       return { ok: true };
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error);
@@ -1983,12 +2202,17 @@ export class P2PManager {
       }
     }
 
-    if (data.status === 'hangup') {
+    if (this.isTerminalCallStatus(data.status)) {
       this.endedFirestoreCallIds.add(callId);
       this.queuedMeshInvites.delete(callId);
+      const isMatchingIncoming = this.incomingFirestoreCall?.callId === callId;
+      if (isMatchingIncoming) {
+        this.incomingFirestoreCall = null;
+      }
       if (this.extraMeshPeers.has(callerNrp)) {
         this.removeMeshPeer(callerNrp);
-      } else if (this.activeFirestoreCallId === callId || this.incomingFirestoreCall?.callId === callId) {
+      } else if (this.activeFirestoreCallId === callId || isMatchingIncoming) {
+        this.stopAllCallAudioAndNativeUi();
         this.handleRemoteCallTerminated(callerNrp);
       }
       void this.deleteFirestoreCall(callId);
@@ -2205,6 +2429,7 @@ export class P2PManager {
         if (!snap.exists()) {
           if (this.activeFirestoreCallId === callId && !this.isEndingCall) {
             this.endedFirestoreCallIds.add(callId);
+            this.stopAllCallAudioAndNativeUi();
             this.handleRemoteCallTerminated(peerNrp);
           }
           return;
@@ -2213,9 +2438,10 @@ export class P2PManager {
         const data = snap.data();
         if (!data) return;
 
-        if (data.status === 'hangup') {
+        if (this.isTerminalCallStatus(data.status)) {
           this.endedFirestoreCallIds.add(callId);
           if (this.activeFirestoreCallId === callId && !this.isEndingCall) {
+            this.stopAllCallAudioAndNativeUi();
             this.handleRemoteCallTerminated(peerNrp);
           }
           void this.deleteFirestoreCall(callId);
@@ -2885,7 +3111,15 @@ export class P2PManager {
         this.emitRemoteStreamsByNrp();
         this.onRemoteStreamCallback?.(stream);
         this.emitAllCallPeers();
-        this.evaluateFirestorePcState(pc, peerNrp);
+        if (
+          event.track?.kind === 'audio' ||
+          pc.iceConnectionState === 'connected' ||
+          pc.iceConnectionState === 'completed'
+        ) {
+          this.markFirestoreMediaConnected(pc, peerNrp);
+        } else {
+          this.evaluateFirestorePcState(pc, peerNrp);
+        }
       },
       onTrackUnmute: (stream) => {
         this.attachStreamToRemoteAudioElement(stream, this.activeFirestoreCallType);
@@ -2893,6 +3127,9 @@ export class P2PManager {
         this.emitRemoteStreamsByNrp();
         this.onRemoteStreamCallback?.(stream);
         this.emitAllCallPeers();
+        if (stream.getAudioTracks().some((t) => t.readyState === 'live')) {
+          this.markFirestoreMediaConnected(pc, peerNrp);
+        }
       },
       onIceCandidate: (plainCandidate, isRelay) => {
         if (isRelay) {
@@ -3736,9 +3973,36 @@ export class P2PManager {
     if (this.isEndingCall) return;
     this.isEndingCall = true;
     console.log('Call terminated by remote / WebRTC disconnect for NRP:', peerNrp);
-    soundManager.stopAllRingtones();
+    this.stopAllCallAudioAndNativeUi();
     this.cleanupCallTracks();
     this.onCallSignalCallback?.(peerNrp, 'HANGUP');
+  }
+
+  private isTerminalCallStatus(status: unknown): boolean {
+    if (typeof status !== 'string') return false;
+    const s = status.trim().toLowerCase();
+    return (
+      s === 'hangup' ||
+      s === 'rejected' ||
+      s === 'ended' ||
+      s === 'cancelled' ||
+      s === 'canceled' ||
+      s === 'missed' ||
+      s === 'declined' ||
+      s === 'busy'
+    );
+  }
+
+  private stopAllCallAudioAndNativeUi(): void {
+    try {
+      soundManager.stopAllRingtones();
+    } catch {}
+    try {
+      const bridge = (window as any).AndroidBridge;
+      bridge?.stopRingtone?.();
+      bridge?.dismissCallNotification?.();
+      bridge?.setCallState?.(false, false);
+    } catch {}
   }
 
   private async checkMediaConnected(call: MediaConnection, peerNrp: string) {
@@ -4230,19 +4494,17 @@ export class P2PManager {
       }
 
       if (data && data.type === 'WAU_CHAT') {
-        const aesKey = await derivePairAesKey(this.myNrp, peerNrp);
-        let decryptedText = '';
-        let success = false;
-
+        let decryptedText = '[Pesan tidak dapat didekripsi]';
         try {
-          decryptedText = await decryptMessage(aesKey, data.data, data.iv);
-          success = true;
+          if (data.data && data.iv) {
+            const aesKey = await derivePairAesKey(this.myNrp, peerNrp);
+            decryptedText = await decryptMessage(aesKey, data.data, data.iv);
+          } else {
+            console.warn('Missing ciphertext/iv for WAU_CHAT packet from NRP:', peerNrp);
+          }
         } catch (err) {
           console.error('Decryption failed for WAU_CHAT packet from NRP:', peerNrp, err);
-        }
-
-        if (!success) {
-          return;
+          decryptedText = '[Pesan tidak dapat didekripsi]';
         }
 
         if (peerNrp) {
@@ -4899,11 +5161,43 @@ export class P2PManager {
     myProfile: UserProfile
   ): Promise<Message> {
     const cleanNrp = normalizeNrp(peerNrp);
-    const aesKey = await derivePairAesKey(this.myNrp, cleanNrp);
-    const encrypted = await encryptMessage(aesKey, text);
+    const msgId =
+      extra?.msgId || 'm-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6);
+    const timestamp =
+      typeof extra?.timestamp === 'number' && Number.isFinite(extra.timestamp)
+        ? extra.timestamp
+        : Date.now();
 
-    const msgId = 'm-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6);
-    const timestamp = Date.now();
+    let encrypted: { iv: string; ciphertext: string };
+    try {
+      const aesKey = await derivePairAesKey(this.myNrp, cleanNrp);
+      encrypted = await encryptMessage(aesKey, text);
+    } catch (encErr) {
+      console.error('Failed encrypting outgoing message:', encErr);
+      return {
+        id: msgId,
+        chatId: cleanNrp,
+        senderId: 'ME',
+        senderName: 'Saya',
+        text,
+        timestamp,
+        type: msgType as any,
+        status: 'failed',
+        errorText: 'Gagal mengenkripsi pesan. Ketuk untuk mencoba lagi.',
+        replyTo: extra.replyTo || undefined,
+        isForwarded: Boolean(extra.isForwarded),
+        expiresAt: typeof extra.expiresAt === 'number' ? extra.expiresAt : undefined,
+        mediaUrl: extra.mediaUrl,
+        fileName: extra.fileName,
+        fileSize: extra.fileSize,
+        mimeType: extra.mimeType,
+        fileId: extra.fileId,
+        totalChunks: extra.totalChunks,
+        duration: extra.duration,
+        location: extra.location,
+        contact: extra.contact,
+      };
+    }
 
     const compactAvatar =
       myProfile.avatar && myProfile.avatar.length < 16000 ? myProfile.avatar : undefined;
@@ -5011,6 +5305,8 @@ export class P2PManager {
       }
     }
 
+    const didDeliverTransport = firestoreResult.ok || sentOverOpenConn;
+
     return {
       id: msgId,
       chatId: cleanNrp,
@@ -5019,7 +5315,10 @@ export class P2PManager {
       text,
       timestamp,
       type: msgType as any,
-      status: 'sent',
+      status: didDeliverTransport ? 'sent' : 'failed',
+      errorText: didDeliverTransport
+        ? undefined
+        : firestoreResult.error || 'Koneksi terputus. Ketuk untuk mencoba lagi.',
       replyTo: extra.replyTo || undefined,
       isForwarded: Boolean(extra.isForwarded),
       expiresAt: typeof extra.expiresAt === 'number' ? extra.expiresAt : undefined,
@@ -6994,6 +7293,10 @@ export class P2PManager {
     this.isConnectingRef.current = false;
     this.cleanupCallTracks();
     this.stopFirestoreListeners();
+    if (this.firestoreAppStateUnsub) {
+      this.firestoreAppStateUnsub();
+      this.firestoreAppStateUnsub = null;
+    }
     if (this.myNrp && this.myProfile) {
       void this.syncMyProfileToFirestore(false);
     }

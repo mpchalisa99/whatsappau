@@ -38,7 +38,8 @@ export interface Message {
   duration?: number; // for voice note in seconds
   location?: { lat: number; lng: number; address: string };
   contact?: { name: string; phone: string; unit: string };
-  status: 'sent' | 'delivered' | 'read';
+  status: 'sent' | 'delivered' | 'read' | 'failed';
+  errorText?: string;
   replyTo?: {
     id: string;
     senderName: string;
@@ -73,7 +74,7 @@ export interface Chat {
   lastMessage?: string;
   lastMessageTime?: number;
   lastSenderId?: string;
-  lastMessageStatus?: 'sent' | 'delivered' | 'read';
+  lastMessageStatus?: 'sent' | 'delivered' | 'read' | 'failed';
   lastMessageType?: MessageType;
   unreadCount: number;
   isPinned?: boolean;

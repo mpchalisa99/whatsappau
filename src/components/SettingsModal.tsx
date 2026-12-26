@@ -22,6 +22,8 @@ export interface PrivacySettings {
   showOnline: boolean;
   soundEnabled: boolean;
   secureScreen?: boolean;
+  idleLockEnabled?: boolean;
+  idleLockPin?: string;
 }
 
 interface SettingsModalProps {
@@ -430,6 +432,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span className="w-4 h-4 rounded-full bg-white shadow-md" />
                   </span>
                 </div>
+
+                <div
+                  onClick={() =>
+                    onUpdatePrivacy({
+                      ...privacySettings,
+                      idleLockEnabled: !privacySettings.idleLockEnabled,
+                    })
+                  }
+                  className={`flex items-center justify-between p-3.5 rounded-xl cursor-pointer transition-colors ${
+                    darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-100'
+                  }`}
+                >
+                  <div className="flex items-center gap-3.5 pr-3">
+                    <Shield className="w-5 h-5 text-[#00A884] flex-shrink-0" />
+                    <div>
+                      <h4 className="text-sm font-semibold">Kunci Otomatis (Idle 5 Menit)</h4>
+                      <p className="text-xs text-gray-400">
+                        Minta buka kunci saat dibuka kembali setelah diam &gt; 5 menit
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors flex-shrink-0 ${
+                      privacySettings.idleLockEnabled ? 'bg-[#00A884] justify-end' : 'bg-gray-500 justify-start'
+                    }`}
+                  >
+                    <span className="w-4 h-4 rounded-full bg-white shadow-md" />
+                  </span>
+                </div>
+
+                {privacySettings.idleLockEnabled && (
+                  <div
+                    className={`mx-3.5 mb-1 px-3 py-2.5 rounded-xl border text-xs ${
+                      darkMode ? 'bg-[#202C33] border-[#2A3942]' : 'bg-gray-50 border-gray-200'
+                    }`}
+                  >
+                    <label className="block font-semibold mb-1.5 text-gray-300">
+                      PIN Buka Kunci (Opsional, 4–6 digit)
+                    </label>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={privacySettings.idleLockPin || ''}
+                      onChange={(e) => {
+                        const digits = e.target.value.replace(/\D/g, '').slice(0, 6);
+                        onUpdatePrivacy({ ...privacySettings, idleLockPin: digits });
+                      }}
+                      placeholder="Kosongkan untuk buka dengan 1 ketukan"
+                      className={`w-full px-3 py-2 rounded-lg text-sm outline-none border ${
+                        darkMode
+                          ? 'bg-[#111B21] border-[#2A3942] text-white placeholder-gray-500'
+                          : 'bg-white border-gray-300 text-gray-900 placeholder-gray-400'
+                      }`}
+                    />
+                  </div>
+                )}
               </>
             )}
 

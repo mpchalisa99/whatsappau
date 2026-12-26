@@ -22,6 +22,7 @@ import {
   StatusStory,
   CallParticipant,
 } from './types';
+import { Lock } from 'lucide-react';
 import { p2pManager, normalizeNrp } from './utils/p2pManager';
 import { registerFcmToken } from './utils/fcmToken';
 import { soundManager } from './utils/audio';
@@ -60,7 +61,8 @@ function buildPreviewLabel(msg: Pick<Message, 'type' | 'text' | 'fileName' | 'is
   return msg.text;
 }
 
-const STATUS_PRIORITY: Record<'sent' | 'delivered' | 'read', number> = {
+const STATUS_PRIORITY: Record<'failed' | 'sent' | 'delivered' | 'read', number> = {
+  failed: 0,
   sent: 1,
   delivered: 2,
   read: 3,
@@ -95,8 +97,13 @@ export default function App() {
       showOnline: true,
       soundEnabled: true,
       secureScreen: false,
+      idleLockEnabled: false,
+      idleLockPin: '',
     })
   );
+  const [isIdleLocked, setIsIdleLocked] = useState(false);
+  const [idlePinInput, setIdlePinInput] = useState('');
+  const [idlePinError, setIdlePinError] = useState('');
 
   // Real-time peer typing & presence maps
   const [typingPeers, setTypingPeers] = useState<Record<string, 'typing' | 'recording' | false>>({});
@@ -262,6 +269,8 @@ export default function App() {
   const privacySettingsRef = useRef(privacySettings);
   const callConnectedAtRef = useRef<number | null>(null);
   const readyGateTokenRef = useRef<number>(0);
+  const screenWakeLockRef = useRef<any>(null);
+  const lastActivityWriteRef = useRef<number>(0);
   const nativeDecisionLockRef = useRef<{
     callerNrp: string;
     action: 'accept' | 'reject';
@@ -327,6 +336,159 @@ export default function App() {
       (window as any).AndroidBridge?.setSecureScreen?.(Boolean(privacySettings.secureScreen));
     } catch (e) {}
   }, [privacySettings]);
+
+  // Keep screen awake ONLY while a call is active or ringing (like WhatsApp).
+  // Release WakeLock / FLAG_KEEP_SCREEN_ON on Chat, Contacts, or idle so Android dims/locks normally.
+  const isCallActiveOrRinging = Boolean(incomingCall || activeCall);
+  useEffect(() => {
+    let cancelled = false;
+
+    const releaseScreenWakeLock = () => {
+      try {
+        (window as any).AndroidBridge?.setKeepScreenOn?.(false);
+      } catch {}
+      if (screenWakeLockRef.current) {
+        try {
+          void screenWakeLockRef.current.release?.();
+        } catch {}
+        screenWakeLockRef.current = null;
+      }
+    };
+
+    const acquireScreenWakeLock = async () => {
+      try {
+        (window as any).AndroidBridge?.setKeepScreenOn?.(true);
+      } catch {}
+      if (
+        cancelled ||
+        typeof navigator === 'undefined' ||
+        !('wakeLock' in navigator) ||
+        document.visibilityState !== 'visible'
+      ) {
+        return;
+      }
+      if (screenWakeLockRef.current && !screenWakeLockRef.current.released) return;
+      try {
+        const sentinel = await (navigator as any).wakeLock.request('screen');
+        if (cancelled) {
+          void sentinel?.release?.();
+          return;
+        }
+        screenWakeLockRef.current = sentinel;
+        sentinel?.addEventListener?.('release', () => {
+          if (screenWakeLockRef.current === sentinel) {
+            screenWakeLockRef.current = null;
+          }
+        });
+      } catch {}
+    };
+
+    if (isCallActiveOrRinging) {
+      void acquireScreenWakeLock();
+    } else {
+      releaseScreenWakeLock();
+    }
+
+    const handleWakeVisibility = () => {
+      if (document.visibilityState === 'visible' && isCallActiveOrRinging) {
+        void acquireScreenWakeLock();
+      } else if (document.visibilityState !== 'visible' && !isCallActiveOrRinging) {
+        releaseScreenWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', handleWakeVisibility);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleWakeVisibility);
+      if (!isCallActiveOrRinging) {
+        releaseScreenWakeLock();
+      }
+    };
+  }, [isCallActiveOrRinging]);
+
+  // Track last interaction timestamp for optional 5-minute idle privacy lock
+  useEffect(() => {
+    const IDLE_LOCK_MS = 5 * 60 * 1000;
+    const LAST_ACTIVITY_KEY = 'wau_last_activity_time';
+
+    const readLastActivity = () => {
+      try {
+        const raw = Number(localStorage.getItem(LAST_ACTIVITY_KEY) || 0);
+        return Number.isFinite(raw) && raw > 0 ? raw : 0;
+      } catch {
+        return 0;
+      }
+    };
+
+    const touchActivity = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastActivityWriteRef.current < 5000) return;
+      lastActivityWriteRef.current = now;
+      try {
+        localStorage.setItem(LAST_ACTIVITY_KEY, String(now));
+      } catch {}
+    };
+
+    const checkIdleLockOnResume = () => {
+      const last = readLastActivity();
+      const now = Date.now();
+      if (
+        privacySettingsRef.current.idleLockEnabled &&
+        last > 0 &&
+        now - last > IDLE_LOCK_MS &&
+        !incomingCallRef.current &&
+        !activeCallRef.current
+      ) {
+        setIdlePinInput('');
+        setIdlePinError('');
+        setIsIdleLocked(true);
+      } else {
+        touchActivity(true);
+      }
+    };
+
+    // Initial check on cold start (skip if opened from a pending native call)
+    let openedFromCall = false;
+    try {
+      const pendingRaw = (window as any).AndroidBridge?.consumePendingCall?.();
+      openedFromCall = Boolean(pendingRaw && typeof pendingRaw === 'string' && pendingRaw.length > 2);
+    } catch {}
+    if (!openedFromCall) {
+      checkIdleLockOnResume();
+    } else {
+      touchActivity(true);
+    }
+
+    const onUserInteract = () => {
+      if (!isIdleLocked) {
+        touchActivity(false);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        checkIdleLockOnResume();
+      } else {
+        touchActivity(true);
+      }
+    };
+
+    window.addEventListener('touchstart', onUserInteract, { passive: true });
+    window.addEventListener('pointerdown', onUserInteract, { passive: true });
+    window.addEventListener('keydown', onUserInteract, { passive: true });
+    window.addEventListener('click', onUserInteract, { passive: true });
+    window.addEventListener('scroll', onUserInteract, { passive: true });
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      window.removeEventListener('touchstart', onUserInteract);
+      window.removeEventListener('pointerdown', onUserInteract);
+      window.removeEventListener('keydown', onUserInteract);
+      window.removeEventListener('click', onUserInteract);
+      window.removeEventListener('scroll', onUserInteract);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isIdleLocked]);
 
   // Persistence
   useEffect(() => {
@@ -880,12 +1042,6 @@ export default function App() {
           console.warn('AndroidBridge error:', err);
         }
 
-        if (typeof navigator !== 'undefined' && 'wakeLock' in navigator) {
-          try {
-            (navigator as any).wakeLock.request('screen').catch(() => {});
-          } catch (e) {}
-        }
-
         p2pManager.sendCallSignal(callerNrp, 'RINGING');
         beginIncomingCallFlow(callerNrp, contact.name, contact.rank, contact.avatar, isVideo);
       },
@@ -931,7 +1087,7 @@ export default function App() {
           p2pManager.cleanupCallTracks();
 
           const curIncoming = incomingCallRef.current;
-          if (curIncoming && normalizeNrp(curIncoming.callerNrp) === cleanPeer) {
+          if (curIncoming && (!cleanPeer || normalizeNrp(curIncoming.callerNrp) === cleanPeer)) {
             const missedRecord: CallRecord = {
               id: 'call-' + Date.now(),
               peerId: curIncoming.callerNrp,
@@ -989,12 +1145,22 @@ export default function App() {
             ...p2pManager.remoteStreamsByNrp,
           }));
         }
+        const hasLiveTrack = Boolean(
+          remoteStream && remoteStream.getTracks().some((t) => t.readyState === 'live')
+        );
+        if (hasLiveTrack) {
+          soundManager.stopAllRingtones();
+          if (callConnectedAtRef.current === null) {
+            callConnectedAtRef.current = Date.now();
+          }
+        }
         setActiveCall((prev) => {
           if (prev) {
             return {
               ...prev,
               remoteStream,
-              callStatus: prev.callStatus === 'connected' ? 'connected' : 'connecting',
+              callStatus:
+                prev.callStatus === 'connected' || hasLiveTrack ? 'connected' : 'connecting',
             };
           }
           return prev;
@@ -1140,32 +1306,68 @@ export default function App() {
     const targetChat = chatsRef.current.find((c) => c.id === targetChatId);
     const disappearingSec = targetChat?.disappearingSeconds || 0;
     const expiresAt = disappearingSec > 0 ? Date.now() + disappearingSec * 1000 : extra.expiresAt;
+    const existingMsgId: string | undefined =
+      typeof extra?.msgId === 'string' && extra.msgId ? extra.msgId : undefined;
+    const fallbackTimestamp =
+      typeof extra?.timestamp === 'number' && Number.isFinite(extra.timestamp)
+        ? extra.timestamp
+        : Date.now();
+    const fallbackMsgId =
+      existingMsgId || 'm-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6);
 
-    const sentMsg: Message = targetChatId.startsWith('group-')
-      ? {
-          id: 'm-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
-          chatId: targetChatId,
-          senderId: 'ME',
-          senderName: 'Saya',
-          text,
-          timestamp: Date.now(),
-          type,
-          status: 'sent',
-          ...extra,
-          expiresAt,
-        }
-      : await p2pManager.sendMessage(
-          targetChatId,
-          text,
-          type,
-          { ...extra, expiresAt },
-          currentUser
-        );
+    let sentMsg: Message;
+    try {
+      sentMsg = targetChatId.startsWith('group-')
+        ? {
+            id: fallbackMsgId,
+            chatId: targetChatId,
+            senderId: 'ME',
+            senderName: 'Saya',
+            text,
+            timestamp: fallbackTimestamp,
+            type,
+            status: 'sent',
+            ...extra,
+            expiresAt,
+          }
+        : await p2pManager.sendMessage(
+            targetChatId,
+            text,
+            type,
+            { ...extra, msgId: fallbackMsgId, timestamp: fallbackTimestamp, expiresAt },
+            currentUser
+          );
+    } catch (sendErr) {
+      const errMsg = sendErr instanceof Error ? sendErr.message : String(sendErr);
+      console.error('Error dispatching chat message:', sendErr);
+      sentMsg = {
+        id: fallbackMsgId,
+        chatId: targetChatId,
+        senderId: 'ME',
+        senderName: 'Saya',
+        text,
+        timestamp: fallbackTimestamp,
+        type,
+        status: 'failed',
+        errorText: errMsg || 'Gagal mengirim pesan. Ketuk untuk mencoba lagi.',
+        ...extra,
+        expiresAt,
+      };
+    }
 
-    setMessagesMap((prev) => ({
-      ...prev,
-      [targetChatId]: [...(prev[targetChatId] || []), sentMsg],
-    }));
+    setMessagesMap((prev) => {
+      const existingList = prev[targetChatId] || [];
+      if (existingMsgId && existingList.some((m) => m.id === existingMsgId)) {
+        return {
+          ...prev,
+          [targetChatId]: existingList.map((m) => (m.id === existingMsgId ? sentMsg : m)),
+        };
+      }
+      return {
+        ...prev,
+        [targetChatId]: [...existingList, sentMsg],
+      };
+    });
 
     const previewText = buildPreviewLabel(sentMsg);
 
@@ -1183,6 +1385,37 @@ export default function App() {
           : c
       )
     );
+  };
+
+  const handleRetryMessage = async (msg: Message) => {
+    if (!msg || !msg.chatId || !currentUser) return;
+    // Mark optimistically as sent while retrying so UI feels responsive
+    setMessagesMap((prev) => ({
+      ...prev,
+      [msg.chatId]: (prev[msg.chatId] || []).map((m) =>
+        m.id === msg.id ? { ...m, status: 'sent', errorText: undefined } : m
+      ),
+    }));
+    try {
+      await dispatchMessageToChat(msg.chatId, msg.text, msg.type, {
+        msgId: msg.id,
+        timestamp: msg.timestamp,
+        replyTo: msg.replyTo,
+        isForwarded: msg.isForwarded,
+        expiresAt: msg.expiresAt,
+        mediaUrl: msg.mediaUrl,
+        fileName: msg.fileName,
+        fileSize: msg.fileSize,
+        mimeType: msg.mimeType,
+        fileId: msg.fileId,
+        totalChunks: msg.totalChunks,
+        duration: msg.duration,
+        location: msg.location,
+        contact: msg.contact,
+      });
+    } catch (e) {
+      console.error('Failed retrying chat message:', e);
+    }
   };
 
   const handleSendMessage = async (text: string, type: any = 'text', extra: any = {}) => {
@@ -1768,7 +2001,11 @@ export default function App() {
     const handleUnifiedDecisionEvent = (ev: Event) => {
       const detail = (ev as CustomEvent)?.detail;
       if (!detail) return;
-      const rawAction = String(detail.action || detail.decision || detail.autoAction || '').toLowerCase().trim();
+      const rawAction = String(
+        detail.callAction || detail.action || detail.decision || detail.autoAction || ''
+      )
+        .toLowerCase()
+        .trim();
       if (rawAction === 'reject') {
         applyNativeDecision('reject', detail.callerNrp, detail.callerName, detail.callType, detail.callId);
       } else if (rawAction === 'answer' || rawAction === 'accept') {
@@ -1785,7 +2022,9 @@ export default function App() {
         } catch {}
       }
       if (!detail) return;
-      const rawAction = String(detail.action || detail.autoAction || '').toLowerCase().trim();
+      const rawAction = String(detail.callAction || detail.action || detail.autoAction || '')
+        .toLowerCase()
+        .trim();
       if (rawAction === 'accept' || rawAction === 'reject') {
         applyNativeDecision(rawAction, detail.callerNrp, detail.callerName, detail.callType, detail.callId);
       }
@@ -1801,7 +2040,11 @@ export default function App() {
       const rawPending = bridge?.consumePendingCall?.();
       if (rawPending && typeof rawPending === 'string' && rawPending.length > 2) {
         const pending = JSON.parse(rawPending);
-        const pendingAction = String(pending?.action || pending?.autoAction || '').toLowerCase().trim();
+        const pendingAction = String(
+          pending?.callAction || pending?.action || pending?.autoAction || ''
+        )
+          .toLowerCase()
+          .trim();
         if (pendingAction === 'accept' || pendingAction === 'reject') {
           bridge?.clearPendingCall?.();
           applyNativeDecision(
@@ -1850,6 +2093,78 @@ export default function App() {
         darkMode ? 'dark bg-[#0B141A]' : 'bg-[#FFFFFF]'
       }`}
     >
+      {/* Optional 5-Minute Idle Privacy Lock Overlay (never blocks incoming/active calls) */}
+      {isIdleLocked && !incomingCall && !activeCall && (
+        <div className="fixed inset-0 z-[80] bg-[#0B141A] flex flex-col items-center justify-center px-6 text-white select-none">
+          <div className="w-16 h-16 rounded-full bg-[#00A884]/15 border border-[#00A884]/40 flex items-center justify-center mb-5">
+            <Lock className="w-8 h-8 text-[#00A884]" />
+          </div>
+          <h2 className="text-xl font-bold mb-1">WhatsappAU Terkunci</h2>
+          <p className="text-xs text-gray-400 text-center max-w-xs mb-6">
+            Aplikasi terkunci otomatis setelah tidak digunakan lebih dari 5 menit.
+          </p>
+          {privacySettings.idleLockPin ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (idlePinInput === privacySettings.idleLockPin) {
+                  setIsIdleLocked(false);
+                  setIdlePinInput('');
+                  setIdlePinError('');
+                  setActiveChatId(null);
+                  setActiveTab('chats');
+                  try {
+                    localStorage.setItem('wau_last_activity_time', String(Date.now()));
+                  } catch {}
+                } else {
+                  setIdlePinError('PIN salah. Silakan coba lagi.');
+                  setIdlePinInput('');
+                }
+              }}
+              className="w-full max-w-[240px] flex flex-col gap-3"
+            >
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                autoFocus
+                value={idlePinInput}
+                onChange={(e) => {
+                  setIdlePinInput(e.target.value.replace(/\D/g, '').slice(0, 6));
+                  setIdlePinError('');
+                }}
+                placeholder="Masukkan PIN"
+                className="w-full text-center tracking-[0.4em] text-lg px-4 py-3 rounded-xl bg-[#111B21] border border-[#2A3942] text-white outline-none focus:border-[#00A884]"
+              />
+              {idlePinError && (
+                <p className="text-xs text-red-400 text-center">{idlePinError}</p>
+              )}
+              <button
+                type="submit"
+                className="w-full py-3 rounded-full bg-[#00A884] hover:bg-[#00C49A] text-[#0B141A] font-bold text-sm transition-colors"
+              >
+                Buka Kunci
+              </button>
+            </form>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setIsIdleLocked(false);
+                setActiveChatId(null);
+                setActiveTab('chats');
+                try {
+                  localStorage.setItem('wau_last_activity_time', String(Date.now()));
+                } catch {}
+              }}
+              className="px-8 py-3 rounded-full bg-[#00A884] hover:bg-[#00C49A] text-[#0B141A] font-bold text-sm transition-colors"
+            >
+              Buka Kunci
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Real 2-Stage Incoming Call Screen Overlay: Swa Bhuwana Paksa -> Tolak & Terima */}
       {incomingCall && (
         <IncomingCallModal
@@ -1937,6 +2252,7 @@ export default function App() {
             ]}
             onBack={() => setActiveChatId(null)}
             onSendMessage={handleSendMessage}
+            onRetryMessage={handleRetryMessage}
             onSendFile={handleSendAttachmentFile}
             onTypingChange={(isTyping, mode = 'typing') => {
               if (!activeChat.isGroup) {

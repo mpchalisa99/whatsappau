@@ -40,6 +40,8 @@ import {
   Music,
   FileSpreadsheet,
   File as FileGenericIcon,
+  AlertCircle,
+  RotateCcw,
 } from 'lucide-react';
 import { getFileBlobFromLocalDb, getFileDataUrlFromLocalDb, blobToDataUrl } from '../utils/fileStorage';
 
@@ -53,6 +55,7 @@ interface ChatRoomProps {
   forwardTargets?: Chat[];
   onBack: () => void;
   onSendMessage: (text: string, type?: any, extra?: any) => void;
+  onRetryMessage?: (msg: Message) => void;
   onSendFile?: (
     file: File,
     caption?: string,
@@ -192,6 +195,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   forwardTargets = [],
   onBack,
   onSendMessage,
+  onRetryMessage,
   onSendFile,
   onTypingChange,
   onStartCall,
@@ -2110,32 +2114,52 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   {msg.isEdited && !msg.isDeleted && <span className="italic mr-0.5">Diedit</span>}
                   {msg.isStarred && <Star className="w-3 h-3 text-amber-400 fill-amber-400" />}
                   <span>
-                    {new Date(msg.timestamp).toLocaleTimeString([], {
+                    {new Date(
+                      typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp)
+                        ? msg.timestamp
+                        : Date.now()
+                    ).toLocaleTimeString([], {
                       hour: '2-digit',
                       minute: '2-digit',
                       hour12: false,
                     })}
                   </span>
                   {isMe && !msg.isDeleted && (
-                    <span
-                      title={
-                        msg.status === 'read'
-                          ? 'Dibaca'
-                          : msg.status === 'delivered'
-                          ? 'Diterima perangkat lawan'
-                          : 'Terkirim'
-                      }
-                    >
-                      {msg.status === 'sent' ? (
-                        <Check className="w-3.5 h-3.5 text-gray-300/80" />
-                      ) : (
-                        <CheckCheck
-                          className={`w-3.5 h-3.5 ${
-                            msg.status === 'read' ? 'text-[#53BDEB]' : 'text-gray-300/80'
-                          }`}
-                        />
-                      )}
-                    </span>
+                    msg.status === 'failed' ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRetryMessage?.(msg);
+                        }}
+                        title={msg.errorText || 'Gagal mengirim. Ketuk untuk mencoba lagi.'}
+                        className="inline-flex items-center gap-1 ml-1 px-1.5 py-0.5 rounded bg-red-500/20 text-red-300 hover:bg-red-500/30 transition-colors cursor-pointer"
+                      >
+                        <AlertCircle className="w-3 h-3" />
+                        <RotateCcw className="w-2.5 h-2.5" />
+                        <span>Coba lagi</span>
+                      </button>
+                    ) : (
+                      <span
+                        title={
+                          msg.status === 'read'
+                            ? 'Dibaca'
+                            : msg.status === 'delivered'
+                            ? 'Diterima perangkat lawan'
+                            : 'Terkirim'
+                        }
+                      >
+                        {msg.status === 'sent' ? (
+                          <Check className="w-3.5 h-3.5 text-gray-300/80" />
+                        ) : (
+                          <CheckCheck
+                            className={`w-3.5 h-3.5 ${
+                              msg.status === 'read' ? 'text-[#53BDEB]' : 'text-gray-300/80'
+                            }`}
+                          />
+                        )}
+                      </span>
+                    )
                   )}
                 </div>
 
