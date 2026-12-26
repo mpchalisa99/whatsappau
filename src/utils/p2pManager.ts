@@ -1,6 +1,6 @@
 import Peer, { DataConnection, MediaConnection } from 'peerjs';
 import { initializeApp } from 'firebase/app';
-import { getAuth, signInAnonymously } from 'firebase/auth';
+import { getAuth, onAuthStateChanged, signInAnonymously } from 'firebase/auth';
 import {
   getFirestore,
   doc,
@@ -37,7 +37,7 @@ import {
 } from './crypto';
 import { saveFileToLocalDb, getFileObjectUrlFromLocalDb } from './fileStorage';
 import { soundManager } from './audio';
-import { livekitManager } from './livekitManager';
+import { livekitManager, formatLiveKitError } from './livekitManager';
 
 const MASTER_NRP_MAP = masterNrp as Record<string, string>;
 
@@ -107,20 +107,116 @@ async function testConnection() {
     }
   }
 }
+const SILENT_AUTH_SESSION_KEY = 'wau_silent_anon_auth';
 let anonymousAuthPromise: Promise<boolean> | null = null;
-async function ensureSilentAnonymousAuth(): Promise<boolean> {
-  if (auth.currentUser) return true;
-  if (!anonymousAuthPromise) {
-    anonymousAuthPromise = signInAnonymously(auth)
-      .then(() => true)
-      .catch((error) => {
-        console.warn('Silent anonymous auth warning:', error);
-        return false;
-      })
-      .finally(() => {
-        anonymousAuthPromise = null;
-      });
+let authStateChecked = false;
+let rateLimitInfoLogged = false;
+
+function readSessionFlag(key: string): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.sessionStorage?.getItem(key) ?? null : null;
+  } catch {
+    return null;
   }
+}
+
+function writeSessionFlag(key: string, value: string): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage?.setItem(key, value);
+    }
+  } catch {}
+}
+
+function waitForInitialAuthState(): Promise<boolean> {
+  if (auth.currentUser) {
+    authStateChecked = true;
+    writeSessionFlag(SILENT_AUTH_SESSION_KEY, 'ok');
+    return Promise.resolve(true);
+  }
+  if (authStateChecked) {
+    return Promise.resolve(false);
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let unsubscribe: (() => void) | null = null;
+    const finish = (hasUser: boolean) => {
+      if (settled) return;
+      settled = true;
+      authStateChecked = true;
+      if (timer) clearTimeout(timer);
+      try {
+        unsubscribe?.();
+      } catch {}
+      if (hasUser) {
+        writeSessionFlag(SILENT_AUTH_SESSION_KEY, 'ok');
+      }
+      resolve(hasUser);
+    };
+    const timer = setTimeout(() => finish(Boolean(auth.currentUser)), 2500);
+    unsubscribe = onAuthStateChanged(
+      auth,
+      (user) => {
+        finish(Boolean(user));
+      },
+      () => {
+        finish(Boolean(auth.currentUser));
+      }
+    );
+  });
+}
+
+export async function ensureSilentAnonymousAuth(): Promise<boolean> {
+  if (auth.currentUser) {
+    writeSessionFlag(SILENT_AUTH_SESSION_KEY, 'ok');
+    return true;
+  }
+  if (anonymousAuthPromise) {
+    return anonymousAuthPromise;
+  }
+
+  anonymousAuthPromise = (async () => {
+    try {
+      const restored = await waitForInitialAuthState();
+      if (restored || auth.currentUser) {
+        writeSessionFlag(SILENT_AUTH_SESSION_KEY, 'ok');
+        return true;
+      }
+
+      const sessionFlag = readSessionFlag(SILENT_AUTH_SESSION_KEY);
+      if (sessionFlag === 'rate_limited') {
+        if (!rateLimitInfoLogged) {
+          rateLimitInfoLogged = true;
+          console.info('Silent anonymous auth ditunda: auth/too-many-requests.');
+        }
+        return false;
+      }
+      if (sessionFlag === 'attempted' || sessionFlag === 'ok') {
+        return false;
+      }
+
+      writeSessionFlag(SILENT_AUTH_SESSION_KEY, 'attempted');
+      await signInAnonymously(auth);
+      writeSessionFlag(SILENT_AUTH_SESSION_KEY, 'ok');
+      return true;
+    } catch (error: any) {
+      const code = String(error?.code || '');
+      const message = String(error?.message || '');
+      if (code === 'auth/too-many-requests' || message.includes('auth/too-many-requests')) {
+        writeSessionFlag(SILENT_AUTH_SESSION_KEY, 'rate_limited');
+        if (!rateLimitInfoLogged) {
+          rateLimitInfoLogged = true;
+          console.info('Silent anonymous auth ditunda: auth/too-many-requests.');
+        }
+        return false;
+      }
+      console.warn('Silent anonymous auth warning:', error);
+      return false;
+    } finally {
+      anonymousAuthPromise = null;
+    }
+  })();
+
   return anonymousAuthPromise;
 }
 void ensureSilentAnonymousAuth();
@@ -388,6 +484,7 @@ export class P2PManager {
   private onRemoteStreamsChangedCallback?: (streams: Record<string, MediaStream>) => void;
   private onLocalStreamUpdatedCallback?: (localStream: MediaStream) => void;
   private onCallMediaConnectedCallback?: (peerNrp: string) => void;
+  private onCallErrorCallback?: (message: string) => void;
   private onCallTypeChangedCallback?: (callType: 'voice' | 'video') => void;
   private onCallPeersChangedCallback?: (peers: CallParticipant[]) => void;
 
@@ -1328,6 +1425,7 @@ export class P2PManager {
       onRemoteStreamsChanged?: (streams: Record<string, MediaStream>) => void;
       onLocalStreamUpdated?: (localStream: MediaStream) => void;
       onCallMediaConnected?: (peerNrp: string) => void;
+      onCallError?: (message: string) => void;
       onCallTypeChanged?: (callType: 'voice' | 'video') => void;
       onCallPeersChanged?: (peers: CallParticipant[]) => void;
     }
@@ -1354,6 +1452,7 @@ export class P2PManager {
     this.onRemoteStreamsChangedCallback = callbacks.onRemoteStreamsChanged;
     this.onLocalStreamUpdatedCallback = callbacks.onLocalStreamUpdated;
     this.onCallMediaConnectedCallback = callbacks.onCallMediaConnected;
+    this.onCallErrorCallback = callbacks.onCallError;
     this.onCallTypeChangedCallback = callbacks.onCallTypeChanged;
     this.onCallPeersChangedCallback = callbacks.onCallPeersChanged;
 
@@ -2486,11 +2585,12 @@ export class P2PManager {
           soundManager.stopAllRingtones();
           this.onCallSignalCallback?.(peerNrp, 'ANSWERED');
           this.emitAllCallPeers();
+          const cleanRoomId = (typeof data.callId === 'string' && data.callId.trim() ? data.callId : callId).trim();
           if (
-            livekitManager.getCurrentRoomName() !== callId ||
+            livekitManager.getCurrentRoomName().trim() !== cleanRoomId ||
             (!livekitManager.isConnected && !livekitManager.isActive())
           ) {
-            void this.connectLiveKitForCall(callId, peerNrp, this.activeFirestoreCallType === 'video');
+            void this.connectLiveKitForCall(cleanRoomId, peerNrp, this.activeFirestoreCallType === 'video');
           }
           return;
         }
@@ -5688,10 +5788,16 @@ export class P2PManager {
     isVideo: boolean
   ): Promise<void> {
     const cleanPeer = normalizeNrp(peerNrp);
-    if (!callId || !this.myNrp || this.isEndingCall) return;
+    const cleanCallId = (callId || '').trim();
+    if (!cleanCallId || !this.myNrp || this.isEndingCall) {
+      if (!this.isEndingCall && !cleanCallId) {
+        this.onCallErrorCallback?.('Gagal: ID panggilan kosong');
+      }
+      return;
+    }
 
-    this.activeFirestoreCallId = callId;
-    this.activeRoomId = callId;
+    this.activeFirestoreCallId = cleanCallId;
+    this.activeRoomId = cleanCallId;
     this.activeCallPeerNrp = cleanPeer;
     this.activeFirestoreCallType = isVideo ? 'video' : 'voice';
 
@@ -5702,13 +5808,13 @@ export class P2PManager {
     } catch {}
 
     await livekitManager.connectToRoom({
-      roomName: callId,
+      roomName: cleanCallId,
       identity: this.myNrp,
       participantName: this.myProfile?.name || `Prajurit (${this.myNrp})`,
       isVideo,
       callbacks: {
         onConnected: () => {
-          if (this.isEndingCall || this.activeFirestoreCallId !== callId) return;
+          if (this.isEndingCall || this.activeFirestoreCallId !== cleanCallId) return;
           this.isCallConnected = true;
           this.isMediaActuallyConnected = true;
           this.primaryPeerCallStatus = 'connected';
@@ -5739,6 +5845,13 @@ export class P2PManager {
           };
           this.onRemoteStreamCallback?.(stream);
           this.emitRemoteStreamsByNrp();
+          if (!this.isEndingCall && this.activeFirestoreCallId === cleanCallId && !this.isMediaActuallyConnected) {
+            this.isCallConnected = true;
+            this.isMediaActuallyConnected = true;
+            this.primaryPeerCallStatus = 'connected';
+            this.onCallMediaConnectedCallback?.(cleanPeer);
+            this.emitAllCallPeers();
+          }
         },
         onRemoteStreamsChanged: (streams) => {
           this.remoteStreamsByNrp = { ...streams };
@@ -5748,30 +5861,37 @@ export class P2PManager {
           this.emitRemoteStreamsByNrp();
         },
         onError: (err) => {
-          console.error('LiveKit call connection failed:', err);
+          const msg = formatLiveKitError(err);
+          console.error('LiveKit call connection failed:', msg, err);
+          this.onCallErrorCallback?.(msg);
         },
       },
     });
   }
 
   private answerLiveKitCall(callId: string, callerNrp: string, isVideo: boolean): void {
+    const cleanCallId = (callId || '').trim();
     const cleanCaller = normalizeNrp(callerNrp);
+    if (!cleanCallId) {
+      this.onCallErrorCallback?.('Gagal: ID panggilan kosong');
+      return;
+    }
     this.incomingFirestoreCall = null;
-    this.activeFirestoreCallId = callId;
-    this.activeRoomId = callId;
+    this.activeFirestoreCallId = cleanCallId;
+    this.activeRoomId = cleanCallId;
     this.activeCallPeerNrp = cleanCaller;
     this.activeFirestoreCallType = isVideo ? 'video' : 'voice';
     this.firestoreCallRole = 'callee';
     this.primaryPeerCallStatus = 'connecting';
     this.isEndingCall = false;
 
-    this.subscribeToFirestoreCallDoc(callId, cleanCaller, 'callee');
+    this.subscribeToFirestoreCallDoc(cleanCallId, cleanCaller, 'callee');
 
     void ensureSilentAnonymousAuth()
       .then(() =>
-        updateDoc(doc(db, 'waau_calls', callId), {
+        updateDoc(doc(db, 'waau_calls', cleanCallId), {
           status: 'answered',
-          answer: { type: 'answer', sdp: `LIVEKIT:${callId}` },
+          answer: { type: 'answer', sdp: `LIVEKIT:${cleanCallId}` },
           updatedAt: serverTimestamp(),
         })
       )
@@ -5779,7 +5899,7 @@ export class P2PManager {
         console.warn('waau_calls LiveKit answer update warning:', err);
       });
 
-    void this.connectLiveKitForCall(callId, cleanCaller, isVideo);
+    void this.connectLiveKitForCall(cleanCallId, cleanCaller, isVideo);
   }
 
   startCall(peerNrp: string, stream: MediaStream | null, type: 'voice' | 'video'): MediaConnection | null {
@@ -5925,11 +6045,12 @@ export class P2PManager {
     } catch (e) {}
 
     // 1. LiveKit room connection directly using callId from Firestore or native Android Terima intent
-    const resolvedCallId =
+    const resolvedCallId = (
       (callIdOverride && callIdOverride.trim()) ||
       this.incomingFirestoreCall?.callId ||
       this.activeFirestoreCallId ||
-      '';
+      ''
+    ).trim();
     const resolvedCallerNrp = normalizeNrp(
       callerNrpOverride || this.incomingFirestoreCall?.callerNrp || this.activeCallPeerNrp || ''
     );
@@ -5981,14 +6102,24 @@ export class P2PManager {
           });
           if (ringingDoc) {
             const docData = ringingDoc.data();
+            const docCallId = (typeof docData.callId === 'string' && docData.callId.trim() ? docData.callId : ringingDoc.id).trim();
             this.answerLiveKitCall(
-              ringingDoc.id,
+              docCallId,
               normalizeNrp(docData.callerNrp || resolvedCallerNrp),
               docData.callType === 'video' || resolvedIsVideo
             );
+          } else if (!this.isEndingCall) {
+            this.onCallErrorCallback?.('Gagal: Panggilan tidak ditemukan');
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.error('Failed querying incoming waau_calls:', err);
+          if (!this.isEndingCall) {
+            this.onCallErrorCallback?.('Gagal: Gagal membaca sinyal panggilan');
+          }
+        });
+    } else {
+      this.onCallErrorCallback?.('Gagal: NRP perangkat tidak valid');
     }
   }
 

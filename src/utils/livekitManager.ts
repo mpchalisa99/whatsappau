@@ -37,6 +37,75 @@ function base64UrlEncodeJson(obj: Record<string, any>): string {
   return base64UrlEncodeBytes(bytes);
 }
 
+export function formatLiveKitError(err: unknown): string {
+  const raw =
+    typeof err === 'string'
+      ? err
+      : err instanceof Error
+        ? `${err.name ? err.name + ': ' : ''}${err.message}`
+        : String(err ?? 'Unknown error');
+  const lower = raw.toLowerCase();
+
+  if (
+    lower.includes('invalid token') ||
+    lower.includes('token') && (lower.includes('invalid') || lower.includes('expired') || lower.includes('malformed') || lower.includes('format')) ||
+    lower.includes('401') ||
+    lower.includes('403') ||
+    lower.includes('unauthorized') ||
+    lower.includes('forbidden') ||
+    lower.includes('jwt') ||
+    lower.includes('signature') ||
+    lower.includes('nbf')
+  ) {
+    return 'Gagal: Token invalid';
+  }
+  if (
+    lower.includes('notallowederror') ||
+    lower.includes('permissiondeniederror') ||
+    lower.includes('permission denied') ||
+    lower.includes('permission dismissed') ||
+    lower.includes('izin mic')
+  ) {
+    return 'Gagal: Izin mic ditolak';
+  }
+  if (
+    lower.includes('notfounderror') ||
+    lower.includes('devicesnotfounderror') ||
+    lower.includes('device not found')
+  ) {
+    return 'Gagal: Mic tidak ditemukan';
+  }
+  if (
+    lower.includes('invalid url') ||
+    lower.includes('err_invalid_url') ||
+    lower.includes('failed to construct \'websocket\'') ||
+    lower.includes('url salah')
+  ) {
+    return 'Gagal: URL salah';
+  }
+  if (lower.includes('crypto') && lower.includes('tersedia')) {
+    return 'Gagal: Crypto tidak tersedia';
+  }
+  if (
+    lower.includes('network') ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('could not establish') ||
+    lower.includes('connection error') ||
+    lower.includes('econn') ||
+    lower.includes('websocket') ||
+    lower.includes('offline')
+  ) {
+    return 'Gagal: Jaringan gagal';
+  }
+
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'Gagal: Koneksi gagal';
+  if (cleaned.startsWith('Gagal:')) return cleaned.slice(0, 52);
+  return `Gagal: ${cleaned.slice(0, 44)}`;
+}
+
 /**
  * Generate a LiveKit AccessToken JWT (HS256) in the browser/WebView using Web Crypto API.
  */
@@ -46,6 +115,22 @@ export async function generateLiveKitToken(
   participantName?: string,
   ttlSeconds: number = 3600
 ): Promise<string> {
+  const cleanRoom = (roomName || '').trim();
+  const cleanIdentity = (identity || '').trim();
+  if (!cleanRoom) {
+    throw new Error('Room name (callId) kosong');
+  }
+  if (!cleanIdentity) {
+    throw new Error('Identitas perangkat (NRP) kosong');
+  }
+  if (!LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
+    throw new Error('Token invalid: kredensial API kosong');
+  }
+  if (typeof window === 'undefined' || !window.crypto?.subtle) {
+    throw new Error('Web Crypto API tidak tersedia');
+  }
+
+  const safeTtl = Math.max(3600, Number.isFinite(ttlSeconds) ? Math.floor(ttlSeconds) : 3600);
   const nowSec = Math.floor(Date.now() / 1000);
   const header = {
     alg: 'HS256',
@@ -53,14 +138,14 @@ export async function generateLiveKitToken(
   };
   const payload = {
     iss: LIVEKIT_API_KEY,
-    sub: identity,
-    name: participantName || identity,
-    nbf: nowSec - 10,
-    exp: nowSec + ttlSeconds,
-    jti: `${identity}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    sub: cleanIdentity,
+    name: (participantName || cleanIdentity).trim(),
+    nbf: nowSec - 60,
+    exp: nowSec + safeTtl,
+    jti: `${cleanIdentity}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     video: {
-      room: roomName,
       roomJoin: true,
+      room: cleanRoom,
       canPublish: true,
       canSubscribe: true,
       canPublishData: true,
@@ -167,7 +252,12 @@ class LiveKitManager {
         existing.muted = false;
         (existing as HTMLAudioElement).volume = 1.0;
       }
-      existing.play().catch(() => {});
+      const playPromise = existing.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch((playErr) => {
+          console.warn('LiveKit remote audio play blocked:', playErr);
+        });
+      }
     } catch (err) {
       console.warn('LiveKit audio attach warning:', err);
     }
@@ -271,9 +361,13 @@ class LiveKitManager {
     callbacks?: LiveKitCallbacks;
   }): Promise<boolean> {
     const myEpoch = ++this.connectEpoch;
-    const cleanRoom = opts.roomName.trim();
-    const cleanIdentity = normalizeNrp(opts.identity) || opts.identity.trim();
-    if (!cleanRoom || !cleanIdentity) return false;
+    const cleanRoom = (opts.roomName || '').trim();
+    const cleanIdentity = (normalizeNrp(opts.identity) || opts.identity || '').trim();
+    if (!cleanRoom || !cleanIdentity) {
+      const msg = !cleanRoom ? 'Gagal: Room callId kosong' : 'Gagal: NRP perangkat kosong';
+      opts.callbacks?.onError?.(msg);
+      return false;
+    }
 
     // Avoid duplicate connect if already connected to the exact same room
     if (this.room && this.currentRoomName === cleanRoom && (this.isConnected || this.isConnecting)) {
@@ -382,7 +476,27 @@ class LiveKitManager {
         this.callbacks.onDisconnected?.();
       });
 
-      await room.connect(LIVEKIT_URL, token);
+      try {
+        await room.connect(LIVEKIT_URL, token);
+      } catch (connectErr) {
+        if (this.connectEpoch === myEpoch) {
+          this.isConnected = false;
+          this.isConnecting = false;
+          const formatted = formatLiveKitError(connectErr);
+          console.error('LiveKit room.connect failed:', formatted, connectErr);
+          this.callbacks.onError?.(formatted);
+        }
+        try {
+          room.removeAllListeners();
+          await room.disconnect();
+        } catch {}
+        if (this.room === room) {
+          this.room = null;
+          this.currentRoomName = '';
+        }
+        return false;
+      }
+
       if (this.connectEpoch !== myEpoch) {
         try {
           await room.disconnect();
@@ -390,11 +504,25 @@ class LiveKitManager {
         return false;
       }
 
+      // Guard: ensure Connected callback ran even if room.connect resolved synchronously
+      if (!this.isConnected && room.state === 'connected') {
+        this.isConnected = true;
+        this.isConnecting = false;
+        this.callbacks.onConnected?.(cleanRoom);
+        try {
+          room.startAudio().catch(() => {});
+        } catch {}
+      }
+
       // Immediately enable microphone (and camera for video calls)
       try {
         await room.localParticipant.setMicrophoneEnabled(this.desiredMicEnabled);
       } catch (micErr) {
         console.warn('LiveKit microphone enable warning:', micErr);
+        const micMsg = formatLiveKitError(micErr);
+        if (micMsg.includes('Izin mic') || micMsg.includes('Mic tidak ditemukan')) {
+          this.callbacks.onError?.(micMsg);
+        }
       }
       if (this.desiredCameraEnabled) {
         try {
@@ -420,8 +548,9 @@ class LiveKitManager {
       if (this.connectEpoch === myEpoch) {
         this.isConnected = false;
         this.isConnecting = false;
-        console.error('LiveKit connectToRoom error:', err);
-        this.callbacks.onError?.(err);
+        const formatted = formatLiveKitError(err);
+        console.error('LiveKit connectToRoom error:', formatted, err);
+        this.callbacks.onError?.(formatted);
       }
       return false;
     }

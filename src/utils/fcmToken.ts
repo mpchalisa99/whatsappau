@@ -1,7 +1,8 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getAuth, signInAnonymously } from 'firebase/auth';
+import { getAuth } from 'firebase/auth';
 import { getFirestore, doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { ensureSilentAnonymousAuth } from './p2pManager';
 
 const firebaseApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
@@ -49,7 +50,8 @@ export async function saveFcmTokenToFirestore(myNrp: string, token: string): Pro
     if (lastSavedKey === saveKey) return;
 
     if (!auth.currentUser) {
-      await signInAnonymously(auth);
+      const authed = await ensureSilentAnonymousAuth();
+      if (!authed || !auth.currentUser) return;
     }
 
     await setDoc(

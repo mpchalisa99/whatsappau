@@ -159,6 +159,7 @@ export default function App() {
     type: 'voice' | 'video';
     direction: 'incoming' | 'outgoing';
     callStatus: 'calling' | 'ringing' | 'connecting' | 'connected';
+    callError?: string | null;
     localStream: MediaStream | null;
     remoteStream: MediaStream | null;
   } | null>(null);
@@ -1161,11 +1162,12 @@ export default function App() {
         }
         setActiveCall((prev) => {
           if (prev) {
+            const nowConnected = prev.callStatus === 'connected' || hasLiveTrack;
             return {
               ...prev,
               remoteStream,
-              callStatus:
-                prev.callStatus === 'connected' || hasLiveTrack ? 'connected' : 'connecting',
+              callStatus: nowConnected ? 'connected' : 'connecting',
+              callError: nowConnected ? null : prev.callError,
             };
           }
           return prev;
@@ -1189,15 +1191,25 @@ export default function App() {
           callConnectedAtRef.current = Date.now();
         }
         setActiveCall((prev) => {
-          if (prev && (normalizeNrp(prev.peerNrp) === cleanPeer || p2pManager.getActiveCallParticipantNrps().includes(cleanPeer))) {
+          if (
+            prev &&
+            (!cleanPeer ||
+              !normalizeNrp(prev.peerNrp) ||
+              normalizeNrp(prev.peerNrp) === cleanPeer ||
+              p2pManager.getActiveCallParticipantNrps().includes(cleanPeer))
+          ) {
             return {
               ...prev,
               remoteStream: prev.remoteStream || p2pManager.remoteStream,
               callStatus: 'connected',
+              callError: null,
             };
           }
           return prev;
         });
+      },
+      onCallError: (errorMessage) => {
+        setActiveCall((prev) => (prev ? { ...prev, callError: errorMessage } : prev));
       },
       onCallTypeChanged: (nextType) => {
         setRemoteStreamVersion((v) => v + 1);
@@ -1735,6 +1747,7 @@ export default function App() {
         type,
         direction: 'outgoing',
         callStatus: 'calling',
+        callError: null,
         localStream: null,
         remoteStream: null,
       });
@@ -1800,6 +1813,7 @@ export default function App() {
       type: (isVideoCall ? 'video' : 'voice') as 'voice' | 'video',
       direction: 'incoming' as const,
       callStatus: 'connecting' as const,
+      callError: null,
       localStream: null,
       remoteStream: null,
     };
@@ -2179,6 +2193,7 @@ export default function App() {
           type={activeCall.type}
           direction={activeCall.direction}
           callStatus={activeCall.callStatus}
+          callError={activeCall.callError}
           localStream={activeCall.localStream}
           remoteStream={activeCall.remoteStream || p2pManager.remoteStream}
           remoteStreamsByNrp={remoteStreamsByNrp}

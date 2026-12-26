@@ -28,6 +28,7 @@ interface CallScreenProps {
   type: 'voice' | 'video';
   direction: 'incoming' | 'outgoing';
   callStatus: 'calling' | 'ringing' | 'connecting' | 'connected';
+  callError?: string | null;
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
   remoteStreamsByNrp?: Record<string, MediaStream>;
@@ -239,6 +240,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   avatar,
   type,
   callStatus,
+  callError,
   localStream,
   remoteStream,
   remoteStreamsByNrp,
@@ -604,12 +606,22 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         <p className="text-xs text-gray-400 mt-0.5 tabular-nums truncate max-w-full px-2">
           {headerSubtitle}
         </p>
-        <p className="text-sm font-medium text-gray-200 mt-1 tabular-nums">
-          {!effectiveConnected && callStatus === 'calling' && 'Memanggil...'}
-          {!effectiveConnected && callStatus === 'ringing' && 'Berdering...'}
-          {!effectiveConnected && callStatus === 'connecting' && 'Menyambung...'}
+        <p
+          className={`text-sm font-medium mt-1 tabular-nums ${
+            callError && !effectiveConnected ? 'text-red-400' : 'text-gray-200'
+          }`}
+        >
+          {callError && !effectiveConnected && callError}
+          {!callError && !effectiveConnected && callStatus === 'calling' && 'Memanggil...'}
+          {!callError && !effectiveConnected && callStatus === 'ringing' && 'Berdering...'}
+          {!callError && !effectiveConnected && callStatus === 'connecting' && 'Menyambung...'}
           {effectiveConnected && `Terhubung · ${formatDuration(durationSeconds)}`}
         </p>
+        {callError && effectiveConnected && (
+          <span className="mt-1.5 text-[11px] font-semibold text-red-300 bg-red-500/15 border border-red-400/30 px-3 py-0.5 rounded-full">
+            {callError}
+          </span>
+        )}
         {participantNotice && (
           <span className="mt-1.5 text-[11px] font-medium text-[#25D366] bg-[#00A884]/15 border border-[#00A884]/30 px-3 py-0.5 rounded-full">
             {participantNotice}
@@ -707,7 +719,13 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                     {getInitial(peerName)}
                   </div>
                 )}
-                <span className="text-xs text-gray-400 animate-pulse">Menyambung video...</span>
+                {callError && !effectiveConnected ? (
+                  <span className="text-xs font-semibold text-red-300 bg-red-500/15 px-3 py-1 rounded-full border border-red-400/30">
+                    {callError}
+                  </span>
+                ) : (
+                  <span className="text-xs text-gray-400 animate-pulse">Menyambung video...</span>
+                )}
               </div>
             )}
 
@@ -743,7 +761,12 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                 {getInitial(peerName)}
               </div>
             )}
-            {callStatus === 'connecting' && !effectiveConnected && (
+            {callError && !effectiveConnected && (
+              <span className="mt-3 text-xs font-semibold text-red-300 bg-red-500/15 px-3.5 py-1 rounded-full border border-red-400/30 text-center max-w-[90vw]">
+                {callError}
+              </span>
+            )}
+            {!callError && callStatus === 'connecting' && !effectiveConnected && (
               <span className="mt-3 text-xs font-semibold text-amber-300 bg-amber-500/10 px-3.5 py-1 rounded-full border border-amber-400/20">
                 Menyambungkan Jalur Suara...
               </span>
