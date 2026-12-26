@@ -9,7 +9,7 @@ import masterNrp from '../data/masterNrp.json';
 const MASTER_NRP_MAP = masterNrp as Record<string, string>;
 
 interface OnboardingModalProps {
-  onComplete: (profile: UserProfile) => void;
+  onComplete: (profile: UserProfile) => string | void;
 }
 
 export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete }) => {
@@ -17,11 +17,13 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete }) 
   const [unit, setUnit] = useState('');
   const [nrp, setNrp] = useState('');
   const [error, setError] = useState('');
+  const [submitError, setSubmitError] = useState('');
   const [logoError, setLogoError] = useState(false);
 
   const handleNrpChange = (rawVal: string) => {
     const cleanNrp = rawVal.replace(/\D/g, '').slice(0, 6);
     setNrp(cleanNrp);
+    setSubmitError('');
 
     if (cleanNrp.length === 6) {
       const matchedName = MASTER_NRP_MAP[cleanNrp];
@@ -40,8 +42,10 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete }) 
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setSubmitError('');
     const cleanNrp = nrp.trim();
-    if (!cleanNrp || !unit.trim()) {
+    const cleanUnit = unit.trim();
+    if (!cleanNrp || !cleanUnit) {
       setError('Semua kolom wajib diisi.');
       return;
     }
@@ -57,19 +61,33 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete }) 
       return;
     }
 
-    p2pManager.unlockSilentAudioLoop();
+    setError('');
+
+    try {
+      p2pManager.unlockSilentAudioLoop();
+    } catch (audioErr) {
+      console.info('Audio unlock dilewati saat masuk:', audioErr);
+    }
 
     const profile: UserProfile = {
       id: cleanNrp,
       name: matchedName,
       rank: matchedName.split(' ')[0] || 'Prajurit',
-      unit: unit.trim(),
+      unit: cleanUnit,
       avatar: '',
       statusText: 'Siaga Pertahanan Udara Nasional',
       isOnline: true,
     };
 
-    onComplete(profile);
+    try {
+      const result = onComplete(profile);
+      if (typeof result === 'string' && result.trim()) {
+        setSubmitError(result.trim());
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? 'Gagal masuk terminal');
+      setSubmitError(`Gagal registrasi: ${msg.slice(0, 80)}`);
+    }
   };
 
   return (
@@ -126,12 +144,13 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete }) 
               type="text"
               placeholder="cth: Diskomlekau / Skadron 11"
               value={unit}
-              onChange={(e) => setUnit(e.target.value)}
+              onChange={(e) => {
+                setUnit(e.target.value);
+                if (submitError) setSubmitError('');
+              }}
               className="w-full px-4 py-3 bg-[#111B21] border border-[#374248] rounded-xl text-sm text-white focus:outline-none focus:border-[#00A884]"
             />
           </div>
-
-          {error && <p className="text-xs text-red-400 font-medium">{error}</p>}
 
           <button
             type="submit"
@@ -140,6 +159,12 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete }) 
             <CheckCircle2 className="w-5 h-5" />
             <span>Daftar & Masuk Terminal</span>
           </button>
+
+          {(error || submitError) && (
+            <p className="text-xs text-red-400 font-medium text-center pt-1">
+              {submitError || error}
+            </p>
+          )}
         </form>
 
         <p className="text-[10px] text-center text-gray-400 mt-6 flex items-center justify-center gap-1">

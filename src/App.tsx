@@ -1276,11 +1276,37 @@ export default function App() {
     };
   }, [currentUserId]);
 
-  const handleCompleteOnboarding = (profile: UserProfile) => {
+  const handleCompleteOnboarding = (profile: UserProfile): string | void => {
+    try {
+      const serialized = JSON.stringify(profile);
+      localStorage.setItem('wau_user_profile', serialized);
+      localStorage.setItem('whatsappau_profile', serialized);
+    } catch (storageErr) {
+      const msg = storageErr instanceof Error ? storageErr.message : String(storageErr);
+      return `Gagal menyimpan profil lokal: ${msg.slice(0, 60)}`;
+    }
+
+    // Enter main terminal immediately without waiting for Firebase
     setCurrentUser(profile);
-    localStorage.setItem('wau_user_profile', JSON.stringify(profile));
-    localStorage.setItem('whatsappau_profile', JSON.stringify(profile));
-    void p2pManager.registerFcmToken(undefined, profile.id);
+
+    // Run Firebase/FCM sync strictly in the background with a 5-second timeout
+    setTimeout(() => {
+      void (async () => {
+        let timeoutId: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            p2pManager.registerFcmToken(undefined, profile.id),
+            new Promise<never>((_, reject) => {
+              timeoutId = setTimeout(() => reject(new Error('Timeout sinkronisasi Firebase (5 detik)')), 5000);
+            }),
+          ]);
+        } catch (syncErr) {
+          console.info('Sinkronisasi Firebase latar belakang dilewati:', syncErr);
+        } finally {
+          if (timeoutId) clearTimeout(timeoutId);
+        }
+      })();
+    }, 0);
   };
 
   const handleUpdateProfile = (updated: UserProfile) => {

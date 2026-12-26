@@ -1,12 +1,4 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
-import { getFirestore, doc, setDoc, serverTimestamp } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
-import { ensureSilentAnonymousAuth } from './p2pManager';
-
-const firebaseApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
-const auth = getAuth(firebaseApp);
+import { supabaseSignaling } from './supabaseClient';
 
 const NRP_PATTERN = /^[0-9]{6}$/;
 const MAX_FCM_TOKEN_LENGTH = 512;
@@ -31,14 +23,14 @@ const handleFcmTokenEvent = (event: Event): void => {
   try {
     const token = extractTokenFromEvent(event);
     if (token && activeListenerNrp) {
-      void saveFcmTokenToFirestore(activeListenerNrp, token);
+      void saveFcmTokenLocallyAndSync(activeListenerNrp, token);
     }
   } catch (err) {
-    console.warn('FCM skip:', err);
+    console.info('FCM skip:', err);
   }
 };
 
-export async function saveFcmTokenToFirestore(myNrp: string, token: string): Promise<void> {
+export async function saveFcmTokenLocallyAndSync(myNrp: string, token: string): Promise<void> {
   try {
     const cleanNrp = String(myNrp ?? '').trim();
     const cleanToken = String(token ?? '').trim();
@@ -49,27 +41,29 @@ export async function saveFcmTokenToFirestore(myNrp: string, token: string): Pro
     const saveKey = `${cleanNrp}:${cleanToken}`;
     if (lastSavedKey === saveKey) return;
 
-    if (!auth.currentUser) {
-      const authed = await ensureSilentAnonymousAuth();
-      if (!authed || !auth.currentUser) return;
-    }
+    try {
+      localStorage.setItem('wau_fcm_token', cleanToken);
+    } catch {}
 
-    await setDoc(
-      doc(db, 'waau_fcm_tokens', cleanNrp),
+    await supabaseSignaling.broadcast(
+      'profile_presence',
       {
         nrp: cleanNrp,
         fcmToken: cleanToken,
         platform: 'android',
-        updatedAt: serverTimestamp(),
+        updatedAt: Date.now(),
       },
-      { merge: true }
+      4000
     );
 
     lastSavedKey = saveKey;
   } catch (err) {
-    console.warn('FCM skip:', err);
+    console.info('FCM sync skip:', err);
   }
 }
+
+// Keep export alias for backward compatibility
+export const saveFcmTokenToFirestore = saveFcmTokenLocallyAndSync;
 
 export function registerFcmToken(myNrp: string): void {
   try {
@@ -89,10 +83,10 @@ export function registerFcmToken(myNrp: string): void {
     if (typeof bridgeTokenRaw === 'string') {
       const bridgeToken = bridgeTokenRaw.trim();
       if (bridgeToken) {
-        void saveFcmTokenToFirestore(cleanNrp, bridgeToken);
+        void saveFcmTokenLocallyAndSync(cleanNrp, bridgeToken);
       }
     }
   } catch (err) {
-    console.warn('FCM skip:', err);
+    console.info('FCM skip:', err);
   }
 }

@@ -1,29 +1,4 @@
 import Peer, { DataConnection, MediaConnection } from 'peerjs';
-import { initializeApp } from 'firebase/app';
-import { getAuth, onAuthStateChanged, signInAnonymously } from 'firebase/auth';
-import {
-  getFirestore,
-  doc,
-  collection,
-  addDoc,
-  setDoc,
-  updateDoc,
-  deleteDoc,
-  getDoc,
-  getDocs,
-  getDocFromServer,
-  query,
-  where,
-  limit,
-  onSnapshot,
-  enableNetwork,
-  serverTimestamp,
-  arrayUnion,
-  Timestamp,
-  Unsubscribe,
-  DocumentReference,
-} from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
 import masterNrp from '../data/masterNrp.json';
 import { UserProfile, Message, CallAction, StatusStory, CallParticipant } from '../types';
 import {
@@ -38,13 +13,12 @@ import {
 import { saveFileToLocalDb, getFileObjectUrlFromLocalDb } from './fileStorage';
 import { soundManager } from './audio';
 import { livekitManager, formatLiveKitError } from './livekitManager';
+import { supabaseSignaling } from './supabaseClient';
 
 const MASTER_NRP_MAP = masterNrp as Record<string, string>;
 
-// Initialize Firebase App & Firestore using explicit firestoreDatabaseId
-const firebaseApp = initializeApp(firebaseConfig);
-const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
-const auth = getAuth(firebaseApp);
+type Unsubscribe = () => void;
+type DocumentReference = { id: string; path: string };
 
 enum OperationType {
   CREATE = 'create',
@@ -55,172 +29,20 @@ enum OperationType {
   WRITE = 'write',
 }
 
-interface FirestoreErrorInfo {
-  error: string;
-  operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
-  };
-}
-
 function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
 ): never {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid ?? null,
-      email: auth.currentUser?.email ?? null,
-      emailVerified: auth.currentUser?.emailVerified ?? null,
-      isAnonymous: auth.currentUser?.isAnonymous ?? null,
-      tenantId: auth.currentUser?.tenantId ?? null,
-      providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
-    },
-    operationType,
-    path,
-  };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  const errMsg = error instanceof Error ? error.message : String(error);
+  console.info('Signaling Error:', JSON.stringify({ error: errMsg, operationType, path }));
+  throw new Error(errMsg);
 }
 
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
-  }
+function makeDocRef(path: string): DocumentReference {
+  const parts = path.split('/');
+  return { id: parts[parts.length - 1] || path, path };
 }
-const SILENT_AUTH_SESSION_KEY = 'wau_silent_anon_auth';
-let anonymousAuthPromise: Promise<boolean> | null = null;
-let authStateChecked = false;
-let rateLimitInfoLogged = false;
-
-function readSessionFlag(key: string): string | null {
-  try {
-    return typeof window !== 'undefined' ? window.sessionStorage?.getItem(key) ?? null : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeSessionFlag(key: string, value: string): void {
-  try {
-    if (typeof window !== 'undefined') {
-      window.sessionStorage?.setItem(key, value);
-    }
-  } catch {}
-}
-
-function waitForInitialAuthState(): Promise<boolean> {
-  if (auth.currentUser) {
-    authStateChecked = true;
-    writeSessionFlag(SILENT_AUTH_SESSION_KEY, 'ok');
-    return Promise.resolve(true);
-  }
-  if (authStateChecked) {
-    return Promise.resolve(false);
-  }
-  return new Promise<boolean>((resolve) => {
-    let settled = false;
-    let unsubscribe: (() => void) | null = null;
-    const finish = (hasUser: boolean) => {
-      if (settled) return;
-      settled = true;
-      authStateChecked = true;
-      if (timer) clearTimeout(timer);
-      try {
-        unsubscribe?.();
-      } catch {}
-      if (hasUser) {
-        writeSessionFlag(SILENT_AUTH_SESSION_KEY, 'ok');
-      }
-      resolve(hasUser);
-    };
-    const timer = setTimeout(() => finish(Boolean(auth.currentUser)), 2500);
-    unsubscribe = onAuthStateChanged(
-      auth,
-      (user) => {
-        finish(Boolean(user));
-      },
-      () => {
-        finish(Boolean(auth.currentUser));
-      }
-    );
-  });
-}
-
-export async function ensureSilentAnonymousAuth(): Promise<boolean> {
-  if (auth.currentUser) {
-    writeSessionFlag(SILENT_AUTH_SESSION_KEY, 'ok');
-    return true;
-  }
-  if (anonymousAuthPromise) {
-    return anonymousAuthPromise;
-  }
-
-  anonymousAuthPromise = (async () => {
-    try {
-      const restored = await waitForInitialAuthState();
-      if (restored || auth.currentUser) {
-        writeSessionFlag(SILENT_AUTH_SESSION_KEY, 'ok');
-        return true;
-      }
-
-      const sessionFlag = readSessionFlag(SILENT_AUTH_SESSION_KEY);
-      if (sessionFlag === 'rate_limited') {
-        if (!rateLimitInfoLogged) {
-          rateLimitInfoLogged = true;
-          console.info('Silent anonymous auth ditunda: auth/too-many-requests.');
-        }
-        return false;
-      }
-      if (sessionFlag === 'attempted' || sessionFlag === 'ok') {
-        return false;
-      }
-
-      writeSessionFlag(SILENT_AUTH_SESSION_KEY, 'attempted');
-      await signInAnonymously(auth);
-      writeSessionFlag(SILENT_AUTH_SESSION_KEY, 'ok');
-      return true;
-    } catch (error: any) {
-      const code = String(error?.code || '');
-      const message = String(error?.message || '');
-      if (code === 'auth/too-many-requests' || message.includes('auth/too-many-requests')) {
-        writeSessionFlag(SILENT_AUTH_SESSION_KEY, 'rate_limited');
-        if (!rateLimitInfoLogged) {
-          rateLimitInfoLogged = true;
-          console.info('Silent anonymous auth ditunda: auth/too-many-requests.');
-        }
-        return false;
-      }
-      console.warn('Silent anonymous auth warning:', error);
-      return false;
-    } finally {
-      anonymousAuthPromise = null;
-    }
-  })();
-
-  return anonymousAuthPromise;
-}
-void ensureSilentAnonymousAuth();
-void testConnection();
 
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -401,7 +223,7 @@ export class P2PManager {
   private hasRemoteRelayCandidate: boolean = false;
   private lastIceError: string = '';
 
-  // Automatic Registered NRP Directory (users + device_tokens + waau_profiles)
+  // Automatic Registered NRP Directory (synced via Supabase Realtime Broadcast + masterNrp.json)
   private directoryUsersUnsub: Unsubscribe | null = null;
   private directoryTokensUnsub: Unsubscribe | null = null;
   private directoryProfilesUnsub: Unsubscribe | null = null;
@@ -409,6 +231,8 @@ export class P2PManager {
   private rawTokensDocs: Map<string, any> = new Map();
   private rawProfilesDocs: Map<string, any> = new Map();
   private mergedDirectoryPeers: UserProfile[] = [];
+  private receivedFileChunks: Map<string, any> = new Map();
+  private receivedCallDocs: Map<string, any> = new Map();
 
   // Multi-Peer Mesh Group Call State (up to 8 total participants)
   private activeRoomId: string = '';
@@ -1231,8 +1055,6 @@ export class P2PManager {
   private async syncMyProfileToFirestore(online: boolean): Promise<void> {
     if (!this.myNrp || !this.myProfile) return;
     if (!/^[0-9]{6}$/.test(this.myNrp)) return;
-    await ensureSilentAnonymousAuth();
-    const path = `waau_profiles/${this.myNrp}`;
     try {
       const resolvedMasterName = MASTER_NRP_MAP[this.myNrp];
       const resolvedDisplayName = (
@@ -1241,6 +1063,11 @@ export class P2PManager {
         `Prajurit (${this.myNrp})`
       ).slice(0, 100);
 
+      const rawToken =
+        this.cachedFcmToken ||
+        (typeof localStorage !== 'undefined' ? localStorage.getItem('wau_fcm_token') || '' : '');
+      const cleanToken = rawToken && rawToken.length <= 512 ? rawToken : '';
+
       const payload: Record<string, any> = {
         nrp: this.myNrp,
         name: resolvedDisplayName,
@@ -1248,7 +1075,7 @@ export class P2PManager {
         unit: (this.myProfile.unit || 'Satuan AU').slice(0, 80),
         showOnline: Boolean(this.showOnlinePresence),
         online: Boolean(online),
-        updatedAt: serverTimestamp(),
+        updatedAt: Date.now(),
       };
       if (this.myProfile.avatar && this.myProfile.avatar.length <= 28000) {
         payload.avatar = this.myProfile.avatar;
@@ -1256,71 +1083,14 @@ export class P2PManager {
       if (this.myProfile.statusText) {
         payload.statusText = this.myProfile.statusText.slice(0, 200);
       }
-      const rawToken =
-        this.cachedFcmToken ||
-        (typeof localStorage !== 'undefined' ? localStorage.getItem('wau_fcm_token') || '' : '');
-      const cleanToken = rawToken && rawToken.length <= 512 ? rawToken : '';
       if (cleanToken) {
         payload.fcmToken = cleanToken;
       }
 
-      await setDoc(doc(db, 'waau_profiles', this.myNrp), payload);
-
-      // Sync profile to global users & device_tokens collections for automatic NRP directory
-      const userDirPayload: Record<string, any> = {
-        nrp: this.myNrp,
-        userId: this.myNrp,
-        displayName: resolvedDisplayName,
-        name: resolvedDisplayName,
-        rank: payload.rank,
-        unit: payload.unit,
-        fcmToken: cleanToken,
-        showOnline: payload.showOnline,
-        online: payload.online,
-        isOnline: payload.online,
-        updatedAt: serverTimestamp(),
-      };
-      if (payload.avatar) userDirPayload.avatar = payload.avatar;
-      if (payload.statusText) userDirPayload.statusText = payload.statusText;
-      try {
-        await setDoc(doc(db, 'users', this.myNrp), userDirPayload);
-      } catch (err) {
-        try {
-          handleFirestoreError(err, OperationType.WRITE, `users/${this.myNrp}`);
-        } catch (loggedErr) {
-          console.warn('Firestore users sync error:', loggedErr);
-        }
-      }
-
-      const tokenDirPayload: Record<string, any> = {
-        nrp: this.myNrp,
-        userId: this.myNrp,
-        displayName: resolvedDisplayName,
-        name: resolvedDisplayName,
-        rank: payload.rank,
-        unit: payload.unit,
-        token: cleanToken,
-        fcmToken: cleanToken,
-        showOnline: payload.showOnline,
-        online: payload.online,
-        isOnline: payload.online,
-        updatedAt: serverTimestamp(),
-      };
-      try {
-        await setDoc(doc(db, 'device_tokens', this.myNrp), tokenDirPayload);
-      } catch (err) {
-        try {
-          handleFirestoreError(err, OperationType.WRITE, `device_tokens/${this.myNrp}`);
-        } catch (loggedErr) {
-          console.warn('Firestore device_tokens sync error:', loggedErr);
-        }
-      }
+      this.rawProfilesDocs.set(this.myNrp, payload);
+      await supabaseSignaling.broadcast('profile_presence', payload, 4000);
     } catch (error) {
-      try {
-        handleFirestoreError(error, OperationType.WRITE, path);
-      } catch (e) {
-        console.warn('Firestore profile sync error:', e);
-      }
+      console.info('Supabase profile presence sync dilewati:', error);
     }
   }
 
@@ -1457,11 +1227,8 @@ export class P2PManager {
     this.onCallPeersChangedCallback = callbacks.onCallPeersChanged;
 
     this.ensureRemoteAudioElement();
-    void ensureSilentAnonymousAuth().then(() => {
-      if (!this.myNrp) return;
-      this.startFirestoreListeners();
-      void this.syncMyProfileToFirestore(true);
-    });
+    this.startFirestoreListeners();
+    void this.syncMyProfileToFirestore(true);
 
     this.connectPeer();
     void this.registerFcmToken();
@@ -1577,60 +1344,6 @@ export class P2PManager {
 
   private startDirectoryListeners() {
     this.stopDirectoryListeners();
-
-    this.directoryUsersUnsub = onSnapshot(
-      query(collection(db, 'users'), limit(5000)),
-      (snapshot) => {
-        this.rawUsersDocs.clear();
-        snapshot.forEach((d) => {
-          this.rawUsersDocs.set(d.id, d.data());
-        });
-        this.rebuildMergedDirectory();
-      },
-      (err) => {
-        try {
-          handleFirestoreError(err, OperationType.LIST, 'users');
-        } catch (loggedErr) {
-          console.warn('Firestore users directory listener warning:', loggedErr);
-        }
-      }
-    );
-
-    this.directoryTokensUnsub = onSnapshot(
-      query(collection(db, 'device_tokens'), limit(5000)),
-      (snapshot) => {
-        this.rawTokensDocs.clear();
-        snapshot.forEach((d) => {
-          this.rawTokensDocs.set(d.id, d.data());
-        });
-        this.rebuildMergedDirectory();
-      },
-      (err) => {
-        try {
-          handleFirestoreError(err, OperationType.LIST, 'device_tokens');
-        } catch (loggedErr) {
-          console.warn('Firestore device_tokens directory listener warning:', loggedErr);
-        }
-      }
-    );
-
-    this.directoryProfilesUnsub = onSnapshot(
-      query(collection(db, 'waau_profiles'), limit(5000)),
-      (snapshot) => {
-        this.rawProfilesDocs.clear();
-        snapshot.forEach((d) => {
-          this.rawProfilesDocs.set(d.id, d.data());
-        });
-        this.rebuildMergedDirectory();
-      },
-      (err) => {
-        try {
-          handleFirestoreError(err, OperationType.LIST, 'waau_profiles');
-        } catch (loggedErr) {
-          console.warn('Firestore waau_profiles directory listener warning:', loggedErr);
-        }
-      }
-    );
   }
 
   private stopFirestoreMessagesListener() {
@@ -1638,12 +1351,7 @@ export class P2PManager {
       clearTimeout(this.firestoreMessagesReconnectTimer);
       this.firestoreMessagesReconnectTimer = null;
     }
-    if (this.firestoreMessagesUnsub) {
-      try {
-        this.firestoreMessagesUnsub();
-      } catch {}
-      this.firestoreMessagesUnsub = null;
-    }
+    this.firestoreMessagesUnsub = null;
   }
 
   private scheduleFirestoreMessagesReconnect() {
@@ -1654,158 +1362,104 @@ export class P2PManager {
     }
     this.firestoreMessagesReconnectTimer = setTimeout(() => {
       this.firestoreMessagesReconnectTimer = null;
-      if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
-      void enableNetwork(db)
-        .catch(() => {})
-        .then(() => ensureSilentAnonymousAuth())
-        .then((ok) => {
-          if (ok && this.myNrp) {
-            this.attachFirestoreMessagesListener();
-          } else if (this.myNrp) {
-            this.scheduleFirestoreMessagesReconnect();
-          }
-        });
+      supabaseSignaling.reconnect();
     }, 2000);
   }
 
   private attachFirestoreMessagesListener() {
-    if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
-    if (!auth.currentUser) {
-      this.scheduleFirestoreMessagesReconnect();
-      return;
-    }
-    this.stopFirestoreMessagesListener();
-
-    const msgQuery = query(
-      collection(db, 'waau_messages'),
-      where('toNrp', '==', this.myNrp),
-      limit(50)
-    );
-    this.firestoreMessagesUnsub = onSnapshot(
-      msgQuery,
-      { includeMetadataChanges: false },
-      (snapshot) => {
-        snapshot.docChanges().forEach((change) => {
-          if (change.type === 'added') {
-            try {
-              const docId = change.doc.id;
-              const data = change.doc.data();
-              void this.processFirestoreMessageDoc(docId, data).catch((procErr) => {
-                console.warn('Error processing Firestore message doc:', docId, procErr);
-              });
-            } catch (docErr) {
-              console.warn('Malformed Firestore message snapshot item:', docErr);
-            }
-          }
-        });
-      },
-      (error) => {
-        try {
-          handleFirestoreError(error, OperationType.LIST, 'waau_messages');
-        } catch (e) {
-          console.error('Firestore waau_messages listener error:', e);
-        }
-        if (this.firestoreMessagesUnsub) {
-          try {
-            this.firestoreMessagesUnsub();
-          } catch {}
-          this.firestoreMessagesUnsub = null;
-        }
-        this.scheduleFirestoreMessagesReconnect();
-      }
-    );
+    this.startFirestoreListeners();
   }
 
   private scheduleFirestoreCallsReconnect() {
-    if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
-    if (this.firestoreCallsReconnectTimer) {
-      clearTimeout(this.firestoreCallsReconnectTimer);
-      this.firestoreCallsReconnectTimer = null;
-    }
-    this.firestoreCallsReconnectTimer = setTimeout(() => {
-      this.firestoreCallsReconnectTimer = null;
-      if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
-      void enableNetwork(db)
-        .catch(() => {})
-        .then(() => ensureSilentAnonymousAuth())
-        .then((ok) => {
-          if (ok && this.myNrp) {
-            this.attachFirestoreIncomingCallsListener();
-          } else if (this.myNrp) {
-            this.scheduleFirestoreCallsReconnect();
-          }
-        });
-    }, 2000);
+    this.scheduleFirestoreMessagesReconnect();
   }
 
   private attachFirestoreIncomingCallsListener() {
-    if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
-    if (!auth.currentUser) {
-      this.scheduleFirestoreCallsReconnect();
-      return;
-    }
-    if (this.firestoreCallsReconnectTimer) {
-      clearTimeout(this.firestoreCallsReconnectTimer);
-      this.firestoreCallsReconnectTimer = null;
-    }
-    if (this.firestoreIncomingCallsUnsub) {
-      try {
-        this.firestoreIncomingCallsUnsub();
-      } catch {}
-      this.firestoreIncomingCallsUnsub = null;
+    this.startFirestoreListeners();
+  }
+
+  private handleRealtimeCallSignal(data: Record<string, any>): void {
+    const callId = String(data?.callId || data?.roomId || '').trim();
+    if (!callId) return;
+
+    const callerNrp = normalizeNrp(data.callerNrp || '');
+    const calleeNrp = normalizeNrp(data.calleeNrp || '');
+    const status = String(data.status || '').toLowerCase().trim();
+    this.receivedCallDocs.set(callId, { ...data, callId });
+
+    // Incoming call update addressed to me
+    if (calleeNrp === this.myNrp && callerNrp && callerNrp !== this.myNrp) {
+      void this.handleIncomingFirestoreCallSnapshot(callId, { ...data, callId });
     }
 
-    const callQuery = query(
-      collection(db, 'waau_calls'),
-      where('calleeNrp', '==', this.myNrp),
-      limit(10)
-    );
-    this.firestoreIncomingCallsUnsub = onSnapshot(
-      callQuery,
-      { includeMetadataChanges: false },
-      (snapshot) => {
-        snapshot.docChanges().forEach((change) => {
-          const callId = change.doc.id;
-          const data = change.doc.data();
-          if (change.type === 'added' || change.type === 'modified') {
-            void this.handleIncomingFirestoreCallSnapshot(callId, data);
-          } else if (change.type === 'removed') {
-            const callerNrp = normalizeNrp(
-              data?.callerNrp || this.incomingFirestoreCall?.callerNrp || this.activeCallPeerNrp || ''
-            );
-            if (this.extraMeshPeers.has(callerNrp)) {
-              this.endedFirestoreCallIds.add(callId);
-              this.removeMeshPeer(callerNrp);
-            } else if (
-              this.activeFirestoreCallId === callId ||
-              this.incomingFirestoreCall?.callId === callId
-            ) {
-              this.endedFirestoreCallIds.add(callId);
-              this.queuedMeshInvites.delete(callId);
-              this.incomingFirestoreCall = null;
-              this.stopAllCallAudioAndNativeUi();
-              if (callerNrp) {
-                this.handleRemoteCallTerminated(callerNrp);
-              }
-            }
-          }
-        });
-      },
-      (error) => {
-        try {
-          handleFirestoreError(error, OperationType.LIST, 'waau_calls');
-        } catch (e) {
-          console.error('Firestore waau_calls listener error:', e);
+    // Active call status update (e.g. caller sees callee accepted/rejected/ended, or callee sees caller cancelled/ended)
+    if (this.activeFirestoreCallId && this.activeFirestoreCallId === callId) {
+      const peerNrp = callerNrp === this.myNrp ? calleeNrp : callerNrp;
+      if (this.isTerminalCallStatus(status)) {
+        this.endedFirestoreCallIds.add(callId);
+        if (!this.isEndingCall) {
+          this.stopAllCallAudioAndNativeUi();
+          this.handleRemoteCallTerminated(peerNrp || this.activeCallPeerNrp);
         }
-        if (this.firestoreIncomingCallsUnsub) {
-          try {
-            this.firestoreIncomingCallsUnsub();
-          } catch {}
-          this.firestoreIncomingCallsUnsub = null;
-        }
-        this.scheduleFirestoreCallsReconnect();
+        return;
       }
+
+      if (data.callType === 'video' && this.activeFirestoreCallType !== 'video') {
+        this.handleRemoteUpgradedToVideo();
+      }
+
+      if (callerNrp === this.myNrp && status === 'ringing') {
+        this.hasPeerSignaledCall = true;
+        this.primaryPeerCallStatus = 'ringing';
+        this.clearCallRetryTimers();
+        this.onCallSignalCallback?.(calleeNrp, 'RINGING');
+        this.emitAllCallPeers();
+        return;
+      }
+
+      const isLiveKitCall =
+        this.isLiveKitSdp(data.offer?.sdp) || this.isLiveKitSdp(data.answer?.sdp);
+      if (callerNrp === this.myNrp && isLiveKitCall && status === 'answered') {
+        this.hasPeerSignaledCall = true;
+        if (!this.callAnsweredAt) {
+          this.callAnsweredAt = Date.now();
+        }
+        if (this.primaryPeerCallStatus !== 'connected') {
+          this.primaryPeerCallStatus = 'connecting';
+        }
+        this.clearCallRetryTimers();
+        soundManager.stopAllRingtones();
+        this.onCallSignalCallback?.(calleeNrp, 'ANSWERED');
+        this.emitAllCallPeers();
+        if (
+          livekitManager.getCurrentRoomName().trim() !== callId ||
+          (!livekitManager.isConnected && !livekitManager.isActive())
+        ) {
+          void this.connectLiveKitForCall(callId, calleeNrp, this.activeFirestoreCallType === 'video');
+        }
+      }
+    }
+  }
+
+  private handleRealtimeCallDelete(data: Record<string, any>): void {
+    const callId = String(data?.callId || '').trim();
+    if (!callId) return;
+    this.receivedCallDocs.delete(callId);
+    const callerNrp = normalizeNrp(
+      data?.callerNrp || data?.fromNrp || this.incomingFirestoreCall?.callerNrp || this.activeCallPeerNrp || ''
     );
+    if (
+      this.activeFirestoreCallId === callId ||
+      this.incomingFirestoreCall?.callId === callId
+    ) {
+      this.endedFirestoreCallIds.add(callId);
+      this.queuedMeshInvites.delete(callId);
+      this.incomingFirestoreCall = null;
+      this.stopAllCallAudioAndNativeUi();
+      if (callerNrp) {
+        this.handleRemoteCallTerminated(callerNrp);
+      }
+    }
   }
 
   public async refreshFirestoreNetworkAndListeners(forceRebind: boolean = false): Promise<void> {
@@ -1813,38 +1467,14 @@ export class P2PManager {
     if (this.isRefreshingFirestore) return;
     this.isRefreshingFirestore = true;
     try {
-      await enableNetwork(db).catch(() => {});
-      const authed = await ensureSilentAnonymousAuth();
-      if (!authed) {
-        this.scheduleFirestoreMessagesReconnect();
-        return;
-      }
-      if (forceRebind || !this.isFirestoreSignalingActive) {
-        this.isFirestoreSignalingActive = true;
-        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-          this.onConnectionStatusCallback?.('connected');
-        }
-        this.attachFirestoreMessagesListener();
-        this.attachFirestoreIncomingCallsListener();
-        if (
-          !this.directoryUsersUnsub ||
-          !this.directoryTokensUnsub ||
-          !this.directoryProfilesUnsub
-        ) {
-          this.startDirectoryListeners();
-        }
+      if (forceRebind || !supabaseSignaling.getIsSubscribed()) {
+        supabaseSignaling.reconnect();
       } else {
-        if (!this.firestoreMessagesUnsub) {
-          this.attachFirestoreMessagesListener();
-        }
-        if (!this.firestoreIncomingCallsUnsub) {
-          this.attachFirestoreIncomingCallsListener();
-        }
+        this.startFirestoreListeners();
       }
       this.flushOutboxQueue();
     } catch (e) {
-      console.warn('Firestore refresh warning:', e);
-      this.scheduleFirestoreMessagesReconnect();
+      console.info('Supabase refresh warning:', e);
     } finally {
       this.isRefreshingFirestore = false;
     }
@@ -1856,53 +1486,84 @@ export class P2PManager {
       clearTimeout(this.firestoreCallsReconnectTimer);
       this.firestoreCallsReconnectTimer = null;
     }
-    if (this.firestoreIncomingCallsUnsub) {
-      try {
-        this.firestoreIncomingCallsUnsub();
-      } catch {}
-      this.firestoreIncomingCallsUnsub = null;
-    }
+    this.firestoreIncomingCallsUnsub = null;
     this.stopDirectoryListeners();
     this.isFirestoreSignalingActive = false;
+    supabaseSignaling.disconnect();
   }
 
   private startFirestoreListeners() {
     if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
-    if (!auth.currentUser) {
-      void ensureSilentAnonymousAuth().then(() => {
-        if (this.myNrp && !this.isFirestoreSignalingActive) {
-          this.startFirestoreListeners();
-        }
-      });
-      return;
-    }
-    this.stopFirestoreListeners();
-
     this.isFirestoreSignalingActive = true;
-    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-      this.onConnectionStatusCallback?.('connected');
-    }
 
-    // 0. Real-time NRP Directory across users, device_tokens, and waau_profiles
-    this.startDirectoryListeners();
-
-    // 1. Real-time Firestore listener for encrypted chat & tactical signaling (waau_messages)
-    this.attachFirestoreMessagesListener();
-
-    // 2. Real-time Firestore listener for incoming WebRTC calls (waau_calls)
-    this.attachFirestoreIncomingCallsListener();
+    supabaseSignaling.ensureSubscribed({
+      onStatusChange: (status) => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          this.onConnectionStatusCallback?.('disconnected');
+          return;
+        }
+        this.onConnectionStatusCallback?.(status);
+        if (status === 'connected') {
+          this.flushOutboxQueue();
+        }
+      },
+      onCallSignal: (payload) => {
+        try {
+          this.handleRealtimeCallSignal(payload);
+        } catch (err) {
+          console.info('Supabase call_signal error:', err);
+        }
+      },
+      onCallDelete: (payload) => {
+        try {
+          this.handleRealtimeCallDelete(payload);
+        } catch (err) {
+          console.info('Supabase call_delete error:', err);
+        }
+      },
+      onChatMessage: (payload) => {
+        try {
+          const toNrp = normalizeNrp(payload?.toNrp || '');
+          if (toNrp !== this.myNrp) return;
+          const docId = String(payload?.docId || payload?.msgId || `sb_${Date.now()}`);
+          void this.processFirestoreMessageDoc(docId, payload).catch((procErr) => {
+            console.info('Error processing Supabase chat_message:', docId, procErr);
+          });
+        } catch (err) {
+          console.info('Malformed Supabase chat_message:', err);
+        }
+      },
+      onFileChunk: (payload) => {
+        try {
+          const toNrp = normalizeNrp(payload?.toNrp || '');
+          if (toNrp !== this.myNrp) return;
+          const fileId = String(payload?.fileId || '').trim();
+          const chunkIndex = Number(payload?.chunkIndex);
+          if (!fileId || !Number.isInteger(chunkIndex)) return;
+          const key = `${fileId}_c_${chunkIndex}`;
+          this.receivedFileChunks.set(key, payload);
+          if (this.receivedFileChunks.size > 400) {
+            const firstKey = this.receivedFileChunks.keys().next().value;
+            if (firstKey) this.receivedFileChunks.delete(firstKey);
+          }
+        } catch (err) {
+          console.info('Malformed Supabase file_chunk:', err);
+        }
+      },
+      onProfilePresence: (payload) => {
+        try {
+          const nrp = normalizeNrp(payload?.nrp || '');
+          if (!nrp || nrp === this.myNrp || !/^[0-9]{6}$/.test(nrp)) return;
+          const prev = this.rawProfilesDocs.get(nrp) || {};
+          this.rawProfilesDocs.set(nrp, { ...prev, ...payload, nrp });
+          this.rebuildMergedDirectory();
+        } catch {}
+      },
+    });
   }
 
-  private async deleteFirestoreMessageDoc(docId: string): Promise<void> {
-    const path = `waau_messages/${docId}`;
-    try {
-      await deleteDoc(doc(db, 'waau_messages', docId));
-    } catch (error: any) {
-      if (error?.code === 'not-found') return;
-      try {
-        handleFirestoreError(error, OperationType.DELETE, path);
-      } catch (e) {}
-    }
+  private async deleteFirestoreMessageDoc(_docId: string): Promise<void> {
+    // No-op: Supabase Realtime Broadcast messages are ephemeral (history lives in localStorage)
   }
 
   private async processFirestoreMessageDoc(docId: string, data: any): Promise<void> {
@@ -2163,15 +1824,15 @@ export class P2PManager {
     }
 
     const safeId = `${opts.packetType.toLowerCase()}_${opts.msgId.replace(/[^a-zA-Z0-9_-]/g, '')}_${Math.random().toString(36).slice(2, 6)}`.slice(0, 120);
-    const path = `waau_messages/${safeId}`;
 
     const docData: Record<string, any> = {
+      docId: safeId,
       msgId: (opts.packetType === 'WAU_ACK' && opts.replyMsgId ? opts.replyMsgId : opts.msgId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120),
       packetType: opts.packetType,
       fromNrp: this.myNrp,
       toNrp: cleanTarget,
       timestamp: typeof opts.timestamp === 'number' && Number.isFinite(opts.timestamp) ? opts.timestamp : Date.now(),
-      createdAt: serverTimestamp(),
+      createdAt: Date.now(),
     };
 
     if (opts.packetType === 'WAU_ACK' && opts.replyMsgId) {
@@ -2257,23 +1918,14 @@ export class P2PManager {
     }
 
     try {
-      if (!auth.currentUser) {
-        await ensureSilentAnonymousAuth();
+      const res = await supabaseSignaling.broadcast('chat_message', docData, 8000);
+      if (res.ok) {
+        return { ok: true };
       }
-      await Promise.race([
-        setDoc(doc(db, 'waau_messages', safeId), docData),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Koneksi Firestore timeout saat mengirim pesan.')), 12000)
-        ),
-      ]);
-      return { ok: true };
+      return { ok: false, error: res.error || 'Gagal mengirim pesan melalui Supabase Realtime.' };
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error);
-      try {
-        handleFirestoreError(error, OperationType.CREATE, path);
-      } catch (e) {
-        console.warn('Firestore write waau_messages failed:', e);
-      }
+      console.info('Supabase chat_message broadcast failed:', errMsg);
       return { ok: false, error: errMsg };
     }
   }
@@ -2287,13 +1939,11 @@ export class P2PManager {
 
     // Ignore stale calls (> 45 seconds old) still sitting in ringing
     const rawCreatedMs =
-      data.createdAt instanceof Timestamp
-        ? data.createdAt.toMillis()
-        : typeof data.createdAt?.seconds === 'number'
-          ? data.createdAt.seconds * 1000
-          : typeof data.createdAt === 'number'
-            ? data.createdAt
-            : 0;
+      typeof data.createdAt?.seconds === 'number'
+        ? data.createdAt.seconds * 1000
+        : typeof data.createdAt === 'number'
+          ? data.createdAt
+          : 0;
     if (rawCreatedMs > 0 && data.status !== 'answered') {
       const ageMs = Date.now() - rawCreatedMs;
       if (ageMs > STALE_CALL_MAX_AGE_MS) {
@@ -2515,6 +2165,14 @@ export class P2PManager {
   }
 
   private subscribeToFirestoreCallDoc(
+    _callId: string,
+    _peerNrp: string,
+    _role: 'caller' | 'callee'
+  ) {
+    // Active call updates are routed directly via Supabase Realtime Broadcast (waau_signaling)
+  }
+
+  private _unusedLegacyCallDocListener(
     callId: string,
     peerNrp: string,
     role: 'caller' | 'callee'
@@ -2524,11 +2182,8 @@ export class P2PManager {
       this.firestoreActiveCallUnsub = null;
     }
 
-    const callDocRef = doc(db, 'waau_calls', callId);
-    this.firestoreActiveCallUnsub = onSnapshot(
-      callDocRef,
-      { includeMetadataChanges: false },
-      async (snap) => {
+    const callDocRef = makeDocRef(`waau_calls/${callId}`);
+    const _noop = async (snap: any) => {
         if (!snap.exists()) {
           if (this.activeFirestoreCallId === callId && !this.isEndingCall) {
             this.endedFirestoreCallIds.add(callId);
@@ -2683,10 +2338,11 @@ export class P2PManager {
             if (this.roomParticipants.length > 2 && reOfferIsVideo) {
               await this.applyGroupVideoResolutionLimit();
             }
-            await updateDoc(callDocRef, {
+            await supabaseSignaling.broadcast('call_signal', {
+              callId,
               answer: { type: answerDesc.type, sdp: answerDesc.sdp || '' },
               renegotiateBy: this.myNrp,
-              updatedAt: serverTimestamp(),
+              updatedAt: Date.now(),
             });
           } catch (err) {
             console.error('Error applying re-offer SDP:', err);
@@ -2707,15 +2363,9 @@ export class P2PManager {
             this.ingestRemoteIceArray(pc, data.callerIce);
           }
         }
-      },
-      (error) => {
-        try {
-          handleFirestoreError(error, OperationType.GET, `waau_calls/${callId}`);
-        } catch (e) {
-          console.error('Firestore call doc listener error:', e);
-        }
-      }
-    );
+    };
+    void callDocRef;
+    void _noop;
   }
 
   private ingestRemoteIceArray(pc: RTCPeerConnection | null, list: any[]) {
@@ -2766,40 +2416,11 @@ export class P2PManager {
     }
   }
 
-  private subscribeToFirestoreCandidates(callId: string, role: 'caller' | 'callee') {
+  private subscribeToFirestoreCandidates(_callId: string, _role: 'caller' | 'callee') {
     if (this.firestoreCandidatesUnsub) {
       this.firestoreCandidatesUnsub();
       this.firestoreCandidatesUnsub = null;
     }
-
-    // Caller listens to calleeCandidates; Callee listens to callerCandidates
-    const remoteSubcollection = role === 'caller' ? 'calleeCandidates' : 'callerCandidates';
-    const q = query(
-      collection(db, 'waau_calls', callId, remoteSubcollection),
-      limit(100)
-    );
-
-    this.firestoreCandidatesUnsub = onSnapshot(
-      q,
-      { includeMetadataChanges: false },
-      (snapshot) => {
-        snapshot.docChanges().forEach((change) => {
-          if (change.type !== 'added') return;
-          this.processRemoteIceCandidate(this.firestorePc, change.doc.data(), change.doc.id);
-        });
-      },
-      (error) => {
-        try {
-          handleFirestoreError(
-            error,
-            OperationType.LIST,
-            `waau_calls/${callId}/${remoteSubcollection}`
-          );
-        } catch (e) {
-          console.error('Firestore ICE candidates listener error:', e);
-        }
-      }
-    );
   }
 
   private async flushPendingRemoteIceCandidates(pc: RTCPeerConnection) {
@@ -2818,52 +2439,11 @@ export class P2PManager {
   }
 
   private async writeFirestoreIceCandidate(
-    callId: string,
-    role: 'caller' | 'callee',
-    candidate: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }
+    _callId: string,
+    _role: 'caller' | 'callee',
+    _candidate: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }
   ) {
-    if (!candidate.candidate || this.endedFirestoreCallIds.has(callId)) return;
-    await ensureSilentAnonymousAuth();
-    const localSubcollection = role === 'caller' ? 'callerCandidates' : 'calleeCandidates';
-    const arrayField = role === 'caller' ? 'callerIce' : 'calleeIce';
-
-    const plainForArray = {
-      candidate: String(candidate.candidate).slice(0, 4096),
-      sdpMid: candidate.sdpMid ? String(candidate.sdpMid).slice(0, 64) : null,
-      sdpMLineIndex:
-        typeof candidate.sdpMLineIndex === 'number' ? candidate.sdpMLineIndex : null,
-    };
-
-    const plainForSubcol = {
-      ...plainForArray,
-      createdAt: serverTimestamp(),
-    };
-
-    const tasks: Promise<any>[] = [
-      addDoc(collection(db, 'waau_calls', callId, localSubcollection), plainForSubcol).catch(
-        (error) => {
-          if (!this.isEndingCall) {
-            console.error(`Failed writing ICE candidate to ${localSubcollection}:`, error);
-          }
-        }
-      ),
-    ];
-
-    if (this.localIceArrayCount < 55) {
-      this.localIceArrayCount += 1;
-      tasks.push(
-        updateDoc(doc(db, 'waau_calls', callId), {
-          [arrayField]: arrayUnion(plainForArray),
-          updatedAt: serverTimestamp(),
-        }).catch((error) => {
-          if (!this.isEndingCall) {
-            console.warn(`Failed appending ICE candidate to ${arrayField}:`, error);
-          }
-        })
-      );
-    }
-
-    await Promise.all(tasks);
+    // LiveKit Cloud handles media transport & ICE directly
   }
 
   private async flushBufferedLocalIceCandidates(
@@ -3527,43 +3107,35 @@ export class P2PManager {
       if (this.firestoreCallRole === 'caller') {
         await pc.setLocalDescription(offerDesc);
         this.lastSentLocalOfferSdp = offerDesc.sdp || '';
-        await updateDoc(doc(db, 'waau_calls', this.activeFirestoreCallId), {
+        await supabaseSignaling.broadcast('call_signal', {
+          callId: this.activeFirestoreCallId,
           offer: { type: offerDesc.type, sdp: offerDesc.sdp || '' },
           renegotiateBy: this.myNrp,
-          updatedAt: serverTimestamp(),
+          updatedAt: Date.now(),
         });
       }
     } catch (err) {
-      console.error('Firestore WebRTC ICE restart error:', err);
+      console.error('Supabase WebRTC ICE restart error:', err);
     }
   }
 
   private async answerFirestoreCall(callId: string, stream: MediaStream) {
-    await ensureSilentAnonymousAuth();
     let incoming = this.incomingFirestoreCall;
     if (!incoming || incoming.callId !== callId) {
-      // Fallback: fetch latest call document from Firestore if needed
-      try {
-        const snap = await getDoc(doc(db, 'waau_calls', callId));
-        if (snap.exists()) {
-          const d = snap.data();
-          if (d?.offer?.sdp) {
-            incoming = {
-              callId,
-              roomId: typeof d.roomId === 'string' ? d.roomId : undefined,
-              participants: Array.isArray(d.participants) ? d.participants : undefined,
-              callerNrp: normalizeNrp(d.callerNrp || ''),
-              callerName: d.callerName || 'Prajurit',
-              callerRank: d.callerRank || 'Prajurit AU',
-              callerAvatar: d.callerAvatar || '',
-              callType: d.callType === 'video' ? 'video' : 'voice',
-              offer: { type: (d.offer.type || 'offer') as RTCSdpType, sdp: d.offer.sdp },
-              callerIce: Array.isArray(d.callerIce) ? d.callerIce : undefined,
-            };
-          }
-        }
-      } catch (err) {
-        console.error('Failed reading call offer from Firestore:', err);
+      const d = this.receivedCallDocs.get(callId);
+      if (d?.offer?.sdp) {
+        incoming = {
+          callId,
+          roomId: typeof d.roomId === 'string' ? d.roomId : undefined,
+          participants: Array.isArray(d.participants) ? d.participants : undefined,
+          callerNrp: normalizeNrp(d.callerNrp || ''),
+          callerName: d.callerName || 'Prajurit',
+          callerRank: d.callerRank || 'Prajurit AU',
+          callerAvatar: d.callerAvatar || '',
+          callType: d.callType === 'video' ? 'video' : 'voice',
+          offer: { type: (d.offer.type || 'offer') as RTCSdpType, sdp: d.offer.sdp },
+          callerIce: Array.isArray(d.callerIce) ? d.callerIce : undefined,
+        };
       }
     }
     if (!incoming || incoming.callId !== callId) return;
@@ -3629,10 +3201,13 @@ export class P2PManager {
         await this.applyGroupVideoResolutionLimit();
       }
 
-      await updateDoc(doc(db, 'waau_calls', callId), {
+      await supabaseSignaling.broadcast('call_signal', {
+        callId,
+        callerNrp: incoming.callerNrp,
+        calleeNrp: this.myNrp,
         answer: { type: answerDesc.type, sdp: answerDesc.sdp || '' },
         status: 'answered',
-        updatedAt: serverTimestamp(),
+        updatedAt: Date.now(),
       });
 
       await this.flushBufferedLocalIceCandidates(callId, 'callee');
@@ -3679,20 +3254,13 @@ export class P2PManager {
 
   private async deleteFirestoreCall(callId: string): Promise<void> {
     if (!callId) return;
-    for (const subcol of ['callerCandidates', 'calleeCandidates']) {
-      try {
-        const candSnap = await getDocs(
-          query(collection(db, 'waau_calls', callId, subcol), limit(100))
-        );
-        await Promise.all(
-          candSnap.docs.map((d) => deleteDoc(d.ref).catch(() => {}))
-        );
-      } catch (e) {}
-    }
-
-    try {
-      await deleteDoc(doc(db, 'waau_calls', callId));
-    } catch (e) {}
+    this.receivedCallDocs.delete(callId);
+    void supabaseSignaling.broadcast('call_delete', {
+      callId,
+      fromNrp: this.myNrp,
+      toNrp: this.activeCallPeerNrp,
+      updatedAt: Date.now(),
+    });
   }
 
   public updateLocalProfile(profile: UserProfile) {
@@ -4832,33 +4400,26 @@ export class P2PManager {
       return { online: true };
     }
 
-    // 1. Check Firestore profile/presence directory first (fast & works across cellular CGNAT)
+    // 1. Check cached Supabase Realtime presence directory first
     let firestoreOnline = false;
-    try {
-      const snap = await getDoc(doc(db, 'waau_profiles', cleanNrp));
-      if (snap.exists()) {
-        const p = snap.data();
-        const visibleOnline = Boolean(p.online && p.showOnline !== false);
-        firestoreOnline = visibleOnline;
-        this.firestoreOnlinePeers.set(cleanNrp, visibleOnline);
-        this.onContactDiscoveredCallback?.({
-          id: cleanNrp,
-          name: p.name || `Prajurit (${cleanNrp})`,
-          rank: p.rank || 'Prajurit AU',
-          unit: p.unit || 'Satuan AU',
-          avatar: p.avatar || '',
-          statusText: p.statusText || 'Siap Terhubung',
-          isOnline: visibleOnline,
-        });
-        this.onPeerPresenceCallback?.(cleanNrp, visibleOnline);
-        if (visibleOnline) {
-          return { online: true };
-        }
+    const cachedProfile = this.rawProfilesDocs.get(cleanNrp);
+    if (cachedProfile) {
+      const visibleOnline = Boolean(cachedProfile.online && cachedProfile.showOnline !== false);
+      firestoreOnline = visibleOnline;
+      this.firestoreOnlinePeers.set(cleanNrp, visibleOnline);
+      this.onContactDiscoveredCallback?.({
+        id: cleanNrp,
+        name: cachedProfile.name || MASTER_NRP_MAP[cleanNrp] || `Prajurit (${cleanNrp})`,
+        rank: cachedProfile.rank || 'Prajurit AU',
+        unit: cachedProfile.unit || 'Satuan AU',
+        avatar: cachedProfile.avatar || '',
+        statusText: cachedProfile.statusText || 'Siap Terhubung',
+        isOnline: visibleOnline,
+      });
+      this.onPeerPresenceCallback?.(cleanNrp, visibleOnline);
+      if (visibleOnline) {
+        return { online: true };
       }
-    } catch (error) {
-      try {
-        handleFirestoreError(error, OperationType.GET, `waau_profiles/${cleanNrp}`);
-      } catch (e) {}
     }
 
     if (this.isDataConnHealthy(this.connections.get(cleanNrp))) {
@@ -4928,25 +4489,21 @@ export class P2PManager {
   ): Promise<DataConnection | undefined> {
     const cleanNrp = normalizeNrp(peerNrp);
     if (cleanNrp.length === 6) {
-      getDoc(doc(db, 'waau_profiles', cleanNrp))
-        .then((snap) => {
-          if (snap.exists()) {
-            const p = snap.data();
-            const isOnline = Boolean(p.online && p.showOnline !== false);
-            this.firestoreOnlinePeers.set(cleanNrp, isOnline);
-            this.onContactDiscoveredCallback?.({
-              id: cleanNrp,
-              name: p.name || `Prajurit (${cleanNrp})`,
-              rank: p.rank || 'Prajurit AU',
-              unit: p.unit || 'Satuan AU',
-              avatar: p.avatar || '',
-              statusText: p.statusText || 'Siap Terhubung',
-              isOnline,
-            });
-            this.onPeerPresenceCallback?.(cleanNrp, isOnline);
-          }
-        })
-        .catch(() => {});
+      const p = this.rawProfilesDocs.get(cleanNrp);
+      if (p) {
+        const isOnline = Boolean(p.online && p.showOnline !== false);
+        this.firestoreOnlinePeers.set(cleanNrp, isOnline);
+        this.onContactDiscoveredCallback?.({
+          id: cleanNrp,
+          name: p.name || MASTER_NRP_MAP[cleanNrp] || `Prajurit (${cleanNrp})`,
+          rank: p.rank || 'Prajurit AU',
+          unit: p.unit || 'Satuan AU',
+          avatar: p.avatar || '',
+          statusText: p.statusText || 'Siap Terhubung',
+          isOnline,
+        });
+        this.onPeerPresenceCallback?.(cleanNrp, isOnline);
+      }
     }
 
     this.ensureConnected();
@@ -4991,7 +4548,7 @@ export class P2PManager {
     const cleanNrp = normalizeNrp(peerNrp);
     if (!cleanNrp) return;
 
-    // Sync Firestore call state if an active Firestore call matches this peer
+    // Sync Supabase Realtime call state if an active call matches this peer
     if (
       this.activeFirestoreCallId &&
       (!this.activeCallPeerNrp || this.activeCallPeerNrp === cleanNrp)
@@ -4999,35 +4556,32 @@ export class P2PManager {
       const callId = this.activeFirestoreCallId;
       if (action === 'HANGUP') {
         this.endedFirestoreCallIds.add(callId);
-        updateDoc(doc(db, 'waau_calls', callId), {
-          status: 'hangup',
-          updatedAt: serverTimestamp(),
-        })
-          .catch(() => {})
+        void supabaseSignaling
+          .broadcast('call_signal', {
+            callId,
+            callerNrp: this.myNrp,
+            calleeNrp: cleanNrp,
+            status: 'hangup',
+            updatedAt: Date.now(),
+          })
           .finally(() => {
-            setTimeout(() => void this.deleteFirestoreCall(callId), 800);
+            setTimeout(() => void this.deleteFirestoreCall(callId), 600);
           });
       }
     } else if (action === 'HANGUP' && this.myNrp) {
-      // Also clean up any pending ringing call doc from this caller
-      try {
-        const q = query(
-          collection(db, 'waau_calls'),
-          where('calleeNrp', '==', this.myNrp),
-          limit(10)
-        );
-        const snap = await getDocs(q);
-        for (const d of snap.docs) {
-          const data = d.data();
-          if (normalizeNrp(data?.callerNrp || '') === cleanNrp) {
-            this.endedFirestoreCallIds.add(d.id);
-            await updateDoc(d.ref, { status: 'hangup', updatedAt: serverTimestamp() }).catch(
-              () => {}
-            );
-            setTimeout(() => void this.deleteFirestoreCall(d.id), 800);
-          }
+      for (const [docCallId, data] of Array.from(this.receivedCallDocs.entries())) {
+        if (normalizeNrp(data?.callerNrp || '') === cleanNrp) {
+          this.endedFirestoreCallIds.add(docCallId);
+          void supabaseSignaling.broadcast('call_signal', {
+            callId: docCallId,
+            callerNrp: cleanNrp,
+            calleeNrp: this.myNrp,
+            status: 'hangup',
+            updatedAt: Date.now(),
+          });
+          setTimeout(() => void this.deleteFirestoreCall(docCallId), 600);
         }
-      } catch (e) {}
+      }
     }
 
     const signalPacket = {
@@ -5487,12 +5041,10 @@ export class P2PManager {
       throw new Error(`NRP tujuan tidak valid (${peerNrp}).`);
     }
 
-    await ensureSilentAnonymousAuth();
-
-    const CHUNK_SIZE = 400 * 1024; // 400 KB raw binary per chunk -> ~546 KB encrypted base64 (< 1 MiB Firestore limit)
+    const CHUNK_SIZE = 120 * 1024; // 120 KB raw binary per chunk -> ~160 KB encrypted base64 (safe for Supabase Realtime Broadcast)
     const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
     if (totalChunks > 250) {
-      throw new Error('Ukuran file melebihi batas maksimal 100 MB.');
+      throw new Error('Ukuran file melebihi batas maksimal 30 MB.');
     }
 
     const msgId =
@@ -5505,7 +5057,6 @@ export class P2PManager {
     const localBlobUrl = await saveFileToLocalDb(fileId, file, file.name, resolvedMime);
 
     const aesKey = await derivePairAesKey(this.myNrp, cleanNrp);
-    const uploadedChunkIds: string[] = [];
 
     try {
       for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
@@ -5514,27 +5065,28 @@ export class P2PManager {
         const sliceBuffer = await file.slice(start, end).arrayBuffer();
         const encryptedChunk = await encryptBinaryChunk(aesKey, new Uint8Array(sliceBuffer));
 
-        const chunkDocId = `${fileId}_c_${chunkIndex}`.slice(0, 120);
-        await setDoc(doc(db, 'waau_file_chunks', chunkDocId), {
-          fileId,
-          chunkIndex,
-          totalChunks,
-          fromNrp: this.myNrp,
-          toNrp: cleanNrp,
-          iv: encryptedChunk.iv,
-          data: encryptedChunk.ciphertext,
-          createdAt: serverTimestamp(),
-        });
-        uploadedChunkIds.push(chunkDocId);
+        const res = await supabaseSignaling.broadcast(
+          'file_chunk',
+          {
+            fileId,
+            chunkIndex,
+            totalChunks,
+            fromNrp: this.myNrp,
+            toNrp: cleanNrp,
+            iv: encryptedChunk.iv,
+            data: encryptedChunk.ciphertext,
+            createdAt: Date.now(),
+          },
+          8000
+        );
+        if (!res.ok) {
+          throw new Error(res.error || 'Gagal mengirim potongan lampiran melalui Supabase Realtime.');
+        }
 
         const pct = Math.round(((chunkIndex + 1) / totalChunks) * 100);
         onProgress?.(pct);
       }
     } catch (err) {
-      // Clean up any partial uploaded chunks on failure
-      await Promise.allSettled(
-        uploadedChunkIds.map((cId) => deleteDoc(doc(db, 'waau_file_chunks', cId)))
-      );
       throw err;
     }
 
@@ -5660,46 +5212,24 @@ export class P2PManager {
           return;
         }
 
-        await ensureSilentAnonymousAuth();
         const aesKey = await derivePairAesKey(this.myNrp, peerNrp);
         const decryptedParts: Uint8Array[] = [];
-        const chunkDocIdsToDelete: string[] = [];
-
-        let fallbackByIndex: Map<number, { id: string; data: any }> | null = null;
+        const usedKeys: string[] = [];
 
         for (let i = 0; i < totalChunks; i++) {
-          const deterministicId = `${fileId}_c_${i}`.slice(0, 120);
-          let chunkDocId = deterministicId;
-          let chunkData: any = null;
-
-          const snap = await getDoc(doc(db, 'waau_file_chunks', deterministicId));
-          if (snap.exists()) {
-            chunkData = snap.data();
-          } else {
-            if (!fallbackByIndex) {
-              fallbackByIndex = new Map();
-              const qSnap = await getDocs(
-                query(collection(db, 'waau_file_chunks'), where('fileId', '==', fileId))
-              );
-              qSnap.forEach((d) => {
-                const dData = d.data();
-                if (typeof dData?.chunkIndex === 'number') {
-                  fallbackByIndex!.set(dData.chunkIndex, { id: d.id, data: dData });
-                }
-              });
-            }
-            const found = fallbackByIndex.get(i);
-            if (found) {
-              chunkDocId = found.id;
-              chunkData = found.data;
-            }
+          const deterministicId = `${fileId}_c_${i}`;
+          let chunkData = this.receivedFileChunks.get(deterministicId);
+          const waitStart = Date.now();
+          while (!chunkData && Date.now() - waitStart < 15000) {
+            await new Promise((r) => setTimeout(r, 150));
+            chunkData = this.receivedFileChunks.get(deterministicId);
           }
 
           if (!chunkData || !chunkData.data) {
-            throw new Error(`Potongan file #${i + 1}/${totalChunks} tidak ditemukan di server.`);
+            throw new Error(`Potongan file #${i + 1}/${totalChunks} tidak diterima.`);
           }
 
-          chunkDocIdsToDelete.push(chunkDocId);
+          usedKeys.push(deterministicId);
           const partBytes = chunkData.iv
             ? await decryptBinaryChunk(aesKey, chunkData.data, chunkData.iv)
             : base64ToUint8(chunkData.data);
@@ -5714,13 +5244,9 @@ export class P2PManager {
         });
         const localUrl = await saveFileToLocalDb(fileId, fullBlob, fileName, mimeType);
         this.onFileChunkUpdateCallback?.(peerNrp, msgId, fileId, 100, localUrl || undefined);
-
-        // Delete temporary chunk documents after successful local persistence
-        await Promise.allSettled(
-          chunkDocIdsToDelete.map((cId) => deleteDoc(doc(db, 'waau_file_chunks', cId)))
-        );
+        usedKeys.forEach((k) => this.receivedFileChunks.delete(k));
       } catch (err) {
-        console.error('Failed to reassemble chunked file from Firestore:', err);
+        console.error('Failed to reassemble chunked file from Supabase Realtime:', err);
         this.onFileChunkUpdateCallback?.(peerNrp, msgId, fileId, -1);
       } finally {
         this.inProgressChunkDownloads.delete(fileId);
@@ -5767,19 +5293,13 @@ export class P2PManager {
 
   private async markCallEndedInFirestore(callId: string): Promise<void> {
     if (!callId) return;
-    try {
-      await updateDoc(doc(db, 'waau_calls', callId), {
-        status: 'ended',
-        updatedAt: serverTimestamp(),
-      });
-    } catch {
-      try {
-        await updateDoc(doc(db, 'waau_calls', callId), {
-          status: 'hangup',
-          updatedAt: serverTimestamp(),
-        });
-      } catch {}
-    }
+    await supabaseSignaling.broadcast('call_signal', {
+      callId,
+      callerNrp: this.myNrp,
+      calleeNrp: this.activeCallPeerNrp,
+      status: 'ended',
+      updatedAt: Date.now(),
+    });
   }
 
   private async connectLiveKitForCall(
@@ -5887,16 +5407,19 @@ export class P2PManager {
 
     this.subscribeToFirestoreCallDoc(cleanCallId, cleanCaller, 'callee');
 
-    void ensureSilentAnonymousAuth()
-      .then(() =>
-        updateDoc(doc(db, 'waau_calls', cleanCallId), {
-          status: 'answered',
-          answer: { type: 'answer', sdp: `LIVEKIT:${cleanCallId}` },
-          updatedAt: serverTimestamp(),
-        })
-      )
+    void supabaseSignaling
+      .broadcast('call_signal', {
+        callId: cleanCallId,
+        roomId: cleanCallId,
+        callerNrp: cleanCaller,
+        calleeNrp: this.myNrp,
+        callType: isVideo ? 'video' : 'voice',
+        status: 'answered',
+        answer: { type: 'answer', sdp: `LIVEKIT:${cleanCallId}` },
+        updatedAt: Date.now(),
+      })
       .catch((err) => {
-        console.warn('waau_calls LiveKit answer update warning:', err);
+        console.info('Supabase LiveKit answer broadcast warning:', err);
       });
 
     void this.connectLiveKitForCall(cleanCallId, cleanCaller, isVideo);
@@ -5983,7 +5506,6 @@ export class P2PManager {
     this.emitAllCallPeers();
 
     try {
-      await ensureSilentAnonymousAuth();
       if (this.isEndingCall || this.activeFirestoreCallId !== callId) return;
 
       const callPayload: Record<string, any> = {
@@ -5999,23 +5521,38 @@ export class P2PManager {
         offer: { type: 'offer', sdp: `LIVEKIT:${callId}` },
         callerIce: [],
         calleeIce: [],
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
       };
       if (this.myProfile?.avatar && this.myProfile.avatar.length <= 28000) {
         callPayload.callerAvatar = this.myProfile.avatar;
       }
 
-      await setDoc(doc(db, 'waau_calls', callId), callPayload);
+      this.receivedCallDocs.set(callId, callPayload);
+      const res = await supabaseSignaling.broadcast('call_signal', callPayload, 6000);
+      if (!res.ok) {
+        this.onCallErrorCallback?.(res.error || 'Gagal: Sinyal panggilan gagal dikirim');
+      }
       this.callDocCreated = true;
 
-      this.subscribeToFirestoreCallDoc(callId, cleanNrp, 'caller');
+      // Retry ring signal briefly if still waiting for answer
+      setTimeout(() => {
+        if (
+          !this.isEndingCall &&
+          this.activeFirestoreCallId === callId &&
+          !this.hasPeerSignaledCall &&
+          !this.isMediaActuallyConnected
+        ) {
+          void supabaseSignaling.broadcast('call_signal', {
+            ...callPayload,
+            updatedAt: Date.now(),
+          });
+        }
+      }, 2000);
     } catch (error) {
-      try {
-        handleFirestoreError(error, OperationType.CREATE, `waau_calls/${callId}`);
-      } catch (e) {
-        console.error('Failed creating Firestore LiveKit call trigger:', e);
-      }
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error('Failed sending Supabase LiveKit call trigger:', msg);
+      this.onCallErrorCallback?.(`Gagal: ${msg.slice(0, 44)}`);
       if (!this.isEndingCall) {
         this.handleRemoteCallTerminated(cleanNrp);
       }
@@ -6067,57 +5604,34 @@ export class P2PManager {
       return;
     }
 
-    // 2. Fallback query to waau_calls if native Terima arrived before onSnapshot delivered callId
+    // 2. Fallback check in received Supabase call cache if native Terima arrived early
     this.pendingAnswerStream = null;
     this.startFirestoreListeners();
     if (this.myNrp && /^[0-9]{6}$/.test(this.myNrp)) {
-      void ensureSilentAnonymousAuth()
-        .then(() =>
-          getDocs(
-            query(collection(db, 'waau_calls'), where('calleeNrp', '==', this.myNrp), limit(10))
-          )
-        )
-        .then((snap) => {
-          if (this.isEndingCall || livekitManager.isActive()) return;
-          const ringingDoc = snap.docs.find((d) => {
-            const docData = d.data();
-            if (docData?.status !== 'ringing') return false;
-            if (resolvedCallerNrp && normalizeNrp(docData.callerNrp || '') !== resolvedCallerNrp) {
-              return false;
-            }
-            const createdMs =
-              docData.createdAt instanceof Timestamp
-                ? docData.createdAt.toMillis()
-                : typeof docData.createdAt?.seconds === 'number'
-                  ? docData.createdAt.seconds * 1000
-                  : typeof docData.createdAt === 'number'
-                    ? docData.createdAt
-                    : 0;
-            if (createdMs > 0 && Date.now() - createdMs > STALE_CALL_MAX_AGE_MS) {
-              this.endedFirestoreCallIds.add(d.id);
-              void this.deleteFirestoreCall(d.id);
-              return false;
-            }
-            return true;
-          });
-          if (ringingDoc) {
-            const docData = ringingDoc.data();
-            const docCallId = (typeof docData.callId === 'string' && docData.callId.trim() ? docData.callId : ringingDoc.id).trim();
-            this.answerLiveKitCall(
-              docCallId,
-              normalizeNrp(docData.callerNrp || resolvedCallerNrp),
-              docData.callType === 'video' || resolvedIsVideo
-            );
-          } else if (!this.isEndingCall) {
-            this.onCallErrorCallback?.('Gagal: Panggilan tidak ditemukan');
-          }
-        })
-        .catch((err) => {
-          console.error('Failed querying incoming waau_calls:', err);
-          if (!this.isEndingCall) {
-            this.onCallErrorCallback?.('Gagal: Gagal membaca sinyal panggilan');
-          }
-        });
+      let found: { id: string; data: any } | null = null;
+      for (const [docId, docData] of Array.from(this.receivedCallDocs.entries())) {
+        if (docData?.status !== 'ringing') continue;
+        if (normalizeNrp(docData.calleeNrp || '') !== this.myNrp) continue;
+        if (resolvedCallerNrp && normalizeNrp(docData.callerNrp || '') !== resolvedCallerNrp) continue;
+        const createdMs = typeof docData.createdAt === 'number' ? docData.createdAt : 0;
+        if (createdMs > 0 && Date.now() - createdMs > STALE_CALL_MAX_AGE_MS) {
+          this.endedFirestoreCallIds.add(docId);
+          void this.deleteFirestoreCall(docId);
+          continue;
+        }
+        found = { id: docId, data: docData };
+        break;
+      }
+      if (found) {
+        const docCallId = (typeof found.data.callId === 'string' && found.data.callId.trim() ? found.data.callId : found.id).trim();
+        this.answerLiveKitCall(
+          docCallId,
+          normalizeNrp(found.data.callerNrp || resolvedCallerNrp),
+          found.data.callType === 'video' || resolvedIsVideo
+        );
+      } else if (!this.isEndingCall) {
+        this.onCallErrorCallback?.('Gagal: Panggilan tidak ditemukan');
+      }
     } else {
       this.onCallErrorCallback?.('Gagal: NRP perangkat tidak valid');
     }
@@ -6212,10 +5726,14 @@ export class P2PManager {
         (window as any).AndroidBridge?.setSpeakerphoneOn?.(true);
       } catch {}
       if (this.activeFirestoreCallId) {
-        void updateDoc(doc(db, 'waau_calls', this.activeFirestoreCallId), {
+        void supabaseSignaling.broadcast('call_signal', {
+          callId: this.activeFirestoreCallId,
+          callerNrp: this.myNrp,
+          calleeNrp: this.activeCallPeerNrp,
           callType: 'video',
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
+          status: 'answered',
+          updatedAt: Date.now(),
+        });
       }
       this.onCallTypeChangedCallback?.('video');
       return updated;
@@ -6309,11 +5827,12 @@ export class P2PManager {
         const sdp = offerDesc.sdp || '';
         onOfferSent(sdp);
         await pc.setLocalDescription(offerDesc);
-        await updateDoc(targetDocRef, {
+        await supabaseSignaling.broadcast('call_signal', {
+          callId: targetDocRef.id,
           callType: 'video',
           offer: { type: offerDesc.type, sdp },
           renegotiateBy: this.myNrp,
-          updatedAt: serverTimestamp(),
+          updatedAt: Date.now(),
         });
       } catch (err) {
         console.error('Failed renegotiating video upgrade on PC:', err);
@@ -6321,7 +5840,7 @@ export class P2PManager {
     };
 
     if (this.firestorePc && this.activeFirestoreCallId) {
-      await renegotiatePc(this.firestorePc, doc(db, 'waau_calls', this.activeFirestoreCallId), (sdp) => {
+      await renegotiatePc(this.firestorePc, makeDocRef(`waau_calls/${this.activeFirestoreCallId}`), (sdp) => {
         this.lastSentLocalOfferSdp = sdp;
       });
     }
@@ -6532,15 +6051,7 @@ export class P2PManager {
   }
 
   private async deleteMeshSessionDoc(sess: MeshPeerSession): Promise<void> {
-    for (const subcol of ['callerCandidates', 'calleeCandidates']) {
-      try {
-        const candSnap = await getDocs(query(collection(sess.docRef, subcol), limit(100)));
-        await Promise.all(candSnap.docs.map((d) => deleteDoc(d.ref).catch(() => {})));
-      } catch (e) {}
-    }
-    try {
-      await deleteDoc(sess.docRef);
-    } catch (e) {}
+    this.receivedCallDocs.delete(sess.callId);
   }
 
   private removeMeshPeer(peerNrp: string) {
@@ -6577,65 +6088,6 @@ export class P2PManager {
 
     this.stopRoomPeersListener();
     this.listenedRoomPeersId = roomId;
-
-    this.roomPeersUnsub = onSnapshot(
-      query(
-        collection(db, 'waau_calls', roomId, 'peers'),
-        where('roomId', '==', roomId),
-        limit(50)
-      ),
-      { includeMetadataChanges: false },
-      (snapshot) => {
-        if (this.isEndingCall || this.activeRoomId !== roomId) return;
-        snapshot.docChanges().forEach((ch) => {
-          const d = ch.doc.data();
-          if (!d) return;
-          const callerNrp = normalizeNrp(d.callerNrp || '');
-          const calleeNrp = normalizeNrp(d.calleeNrp || '');
-          const fromNrp = normalizeNrp(d.fromNrp || '');
-          const toNrp = normalizeNrp(d.toNrp || '');
-          const peerNrp =
-            callerNrp === this.myNrp
-              ? calleeNrp || (fromNrp === this.myNrp ? toNrp : fromNrp)
-              : callerNrp;
-
-          if (ch.type === 'removed') {
-            if (peerNrp && this.extraMeshPeers.has(peerNrp)) {
-              this.removeMeshPeer(peerNrp);
-            }
-            return;
-          }
-
-          if (d.status === 'hangup') {
-            if (peerNrp && this.extraMeshPeers.has(peerNrp)) {
-              this.removeMeshPeer(peerNrp);
-            }
-            return;
-          }
-
-          if (Array.isArray(d.participants)) {
-            this.syncMeshParticipantsFromRemote(roomId, d.participants);
-          }
-
-          // Auto-accept incoming Offer directed to me in waau_calls/{roomId}/peers/{pairId}
-          if (
-            (calleeNrp === this.myNrp || toNrp === this.myNrp) &&
-            callerNrp &&
-            callerNrp !== this.myNrp &&
-            d.offer?.sdp &&
-            !this.hasCallPeer(callerNrp) &&
-            !this.pendingMeshPeerInits.has(callerNrp)
-          ) {
-            const pairId =
-              typeof d.pairId === 'string' && d.pairId
-                ? d.pairId
-                : ch.doc.id;
-            void this.listenForMeshPeerOffer(callerNrp, roomId, pairId);
-          }
-        });
-      },
-      () => {}
-    );
   }
 
   private syncMeshParticipantsFromRemote(roomId: string, participants: string[]) {
@@ -6702,11 +6154,6 @@ export class P2PManager {
   }
 
   private attachMeshDocListeners(sess: MeshPeerSession) {
-    const peerNrp = sess.peerNrp;
-    const pc = sess.pc;
-    const role = sess.role;
-    const remoteSub = role === 'caller' ? 'calleeCandidates' : 'callerCandidates';
-
     if (sess.candUnsub) {
       sess.candUnsub();
       sess.candUnsub = null;
@@ -6715,148 +6162,7 @@ export class P2PManager {
       sess.callUnsub();
       sess.callUnsub = null;
     }
-
-    sess.candUnsub = onSnapshot(
-      query(collection(sess.docRef, remoteSub), limit(100)),
-      { includeMetadataChanges: false },
-      (snap) => {
-        snap.docChanges().forEach((ch) => {
-          if (ch.type === 'added') {
-            this.processMeshIceCandidate(sess, ch.doc.data(), ch.doc.id);
-          }
-        });
-      },
-      () => {}
-    );
-
-    sess.callUnsub = onSnapshot(
-      sess.docRef,
-      { includeMetadataChanges: false },
-      async (snap) => {
-        if (this.extraMeshPeers.get(peerNrp) !== sess) return;
-        if (!snap.exists()) {
-          // Only tear down if the signaling doc existed before; if callee is waiting on peer doc creation, keep listening
-          if (sess.callDocCreated) {
-            this.removeMeshPeer(peerNrp);
-          }
-          return;
-        }
-        sess.callDocCreated = true;
-        const d = snap.data();
-        if (!d) return;
-        if (d.status === 'hangup') {
-          this.removeMeshPeer(peerNrp);
-          return;
-        }
-        if (d.callType === 'video' && this.activeFirestoreCallType !== 'video') {
-          this.handleRemoteUpgradedToVideo();
-        }
-        if (d.roomId && Array.isArray(d.participants)) {
-          this.syncMeshParticipantsFromRemote(d.roomId, d.participants);
-        }
-        if (role === 'caller' && d.status === 'ringing' && sess.status === 'calling') {
-          // Internal room mesh pairs (pairId set) auto-connect silently without ringing UI
-          sess.status = sess.pairId ? 'connecting' : 'ringing';
-          this.emitAllCallPeers();
-        }
-
-        const iceArr = role === 'caller' ? d.calleeIce : d.callerIce;
-        if (Array.isArray(iceArr)) {
-          iceArr.forEach((raw) => this.processMeshIceCandidate(sess, raw));
-        }
-
-        if (
-          d.answer?.sdp &&
-          d.answer.sdp !== sess.lastAppliedRemoteSdp &&
-          d.answer.sdp !== sess.lastSentLocalAnswerSdp &&
-          pc.signalingState === 'have-local-offer' &&
-          !sess.isSettingRemoteDesc
-        ) {
-          try {
-            sess.isSettingRemoteDesc = true;
-            sess.isRemoteDescReady = false;
-            await pc.setRemoteDescription(
-              new RTCSessionDescription({
-                type: (d.answer.type || 'answer') as RTCSdpType,
-                sdp: d.answer.sdp,
-              })
-            );
-            sess.lastAppliedRemoteSdp = d.answer.sdp;
-            sess.isRemoteDescReady = true;
-            for (const c of sess.pendingRemoteIceCandidates.splice(0)) {
-              await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
-            }
-            if (sess.status !== 'connected') {
-              sess.status = 'connecting';
-              this.emitAllCallPeers();
-            }
-            this.startMeshSessionMonitor(sess);
-          } catch (err) {
-            console.warn('Mesh setRemoteDescription answer err:', err);
-          } finally {
-            sess.isSettingRemoteDesc = false;
-          }
-        }
-
-        if (
-          d.offer?.sdp &&
-          d.offer.sdp !== sess.lastAppliedRemoteSdp &&
-          d.offer.sdp !== sess.lastSentLocalOfferSdp &&
-          !sess.isSettingRemoteDesc
-        ) {
-          try {
-            sess.isSettingRemoteDesc = true;
-            sess.isRemoteDescReady = false;
-            const callIsVideo =
-              d.callType === 'video' || this.activeFirestoreCallType === 'video';
-            const readyStream = await this.ensureLocalStream(callIsVideo, true);
-            if (this.extraMeshPeers.get(peerNrp) !== sess || this.isEndingCall) return;
-
-            if (pc.signalingState !== 'stable') {
-              await pc.setLocalDescription({ type: 'rollback' });
-            }
-            await pc.setRemoteDescription(
-              new RTCSessionDescription({
-                type: (d.offer.type || 'offer') as RTCSdpType,
-                sdp: d.offer.sdp,
-              })
-            );
-            sess.lastAppliedRemoteSdp = d.offer.sdp;
-            sess.isRemoteDescReady = true;
-            for (const c of sess.pendingRemoteIceCandidates.splice(0)) {
-              await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
-            }
-            this.ensureVideoTransceiversSendRecv(pc, readyStream, callIsVideo);
-
-            const ans = await pc.createAnswer();
-            await pc.setLocalDescription(ans);
-            sess.lastSentLocalAnswerSdp = ans.sdp || '';
-            if (callIsVideo) {
-              await this.applyGroupVideoResolutionLimit();
-            }
-            const updatePayload: Record<string, any> = {
-              answer: { type: ans.type, sdp: ans.sdp || '' },
-              updatedAt: serverTimestamp(),
-            };
-            if (d.status === 'ringing' && role === 'callee') {
-              updatePayload.status = 'answered';
-            } else {
-              updatePayload.renegotiateBy = this.myNrp;
-            }
-            await updateDoc(sess.docRef, updatePayload);
-            for (const c of sess.bufferedLocalIceCandidates.splice(0)) {
-              await this.writeMeshIceCandidate(sess, c);
-            }
-            this.startMeshSessionMonitor(sess);
-          } catch (err) {
-            console.warn('Mesh offer/re-offer error:', err);
-          } finally {
-            sess.isSettingRemoteDesc = false;
-          }
-        }
-      },
-      () => {}
-    );
+    // Legacy Firestore mesh subcollection listeners are replaced by LiveKit rooms + waau_signaling broadcast.
   }
 
   private startMeshSessionMonitor(sess: MeshPeerSession) {
@@ -6954,10 +6260,11 @@ export class P2PManager {
               const restartOffer = await sess.pc.createOffer({ iceRestart: true });
               await sess.pc.setLocalDescription(restartOffer);
               sess.lastSentLocalOfferSdp = restartOffer.sdp || '';
-              await updateDoc(sess.docRef, {
+              await supabaseSignaling.broadcast('call_signal', {
+                callId: sess.callId,
                 offer: { type: restartOffer.type, sdp: restartOffer.sdp || '' },
                 renegotiateBy: this.myNrp,
-                updatedAt: serverTimestamp(),
+                updatedAt: Date.now(),
               });
             } catch {}
           }
@@ -7100,24 +6407,23 @@ export class P2PManager {
     candidate: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }
   ) {
     if (!candidate.candidate || this.endedFirestoreCallIds.has(sess.callId)) return;
-    await ensureSilentAnonymousAuth();
-    const localSub = sess.role === 'caller' ? 'callerCandidates' : 'calleeCandidates';
-    const arrayField = sess.role === 'caller' ? 'callerIce' : 'calleeIce';
     const plain = {
       candidate: String(candidate.candidate).slice(0, 4096),
       sdpMid: candidate.sdpMid ? String(candidate.sdpMid).slice(0, 64) : null,
       sdpMLineIndex: typeof candidate.sdpMLineIndex === 'number' ? candidate.sdpMLineIndex : null,
     };
-    await addDoc(collection(sess.docRef, localSub), {
-      ...plain,
-      createdAt: serverTimestamp(),
-    }).catch(() => {});
     if (sess.localIceArrayCount < 55) {
       sess.localIceArrayCount += 1;
-      await updateDoc(sess.docRef, {
-        [arrayField]: arrayUnion(plain),
-        updatedAt: serverTimestamp(),
-      }).catch(() => {});
+      await supabaseSignaling
+        .broadcast('call_signal', {
+          callId: sess.callId,
+          fromNrp: this.myNrp,
+          toNrp: sess.peerNrp,
+          iceCandidate: plain,
+          role: sess.role,
+          updatedAt: Date.now(),
+        })
+        .catch(() => {});
     }
   }
 
@@ -7159,13 +6465,12 @@ export class P2PManager {
 
     this.pendingMeshPeerInits.add(cleanPeer);
     try {
-      await ensureSilentAnonymousAuth();
       const callIsVideo = this.activeFirestoreCallType === 'video';
       const readyStream = await this.ensureLocalStream(callIsVideo, true);
       if (this.hasCallPeer(cleanPeer) || this.isEndingCall) return;
 
-      const docRef = doc(db, 'waau_calls', roomId, 'peers', pairId);
       const docPath = `waau_calls/${roomId}/peers/${pairId}`;
+      const docRef = makeDocRef(docPath);
       const callId = `${roomId}_${pairId}`.slice(0, 120);
       const meta = this.lookupPeerMeta(cleanPeer);
 
@@ -7209,7 +6514,6 @@ export class P2PManager {
 
     this.pendingMeshPeerInits.add(cleanTarget);
     try {
-      await ensureSilentAnonymousAuth();
       const callIsVideo = this.activeFirestoreCallType === 'video';
       const isGroup = participants.length > 2 || this.roomParticipants.length > 2;
       const readyStream = await this.ensureLocalStream(callIsVideo, isGroup);
@@ -7217,10 +6521,7 @@ export class P2PManager {
 
       const meta = this.lookupPeerMeta(cleanTarget);
 
-      // When ringing an idle new participant (ringTarget=true), create a top-level waau_calls invite
-      // so their calleeNrp listener + FCM push wakes them up immediately.
-      // For peer-to-peer mesh links between room members (ringTarget=false), isolate signaling in
-      // waau_calls/{roomId}/peers/{fromNrp}_to_{toNrp}.
+      // Ring new participant via waau_signaling broadcast with roomId/participants
       const usePairSubcollection = !ringTarget;
       const fromNrp = this.myNrp < cleanTarget ? this.myNrp : cleanTarget;
       const toNrp = this.myNrp < cleanTarget ? cleanTarget : this.myNrp;
@@ -7228,12 +6529,10 @@ export class P2PManager {
       const callId = usePairSubcollection
         ? `${roomId}_${pairId}`.slice(0, 120)
         : `call_${this.myNrp}_${cleanTarget}_${Date.now()}`.slice(0, 120);
-      const docRef = usePairSubcollection
-        ? doc(db, 'waau_calls', roomId, 'peers', pairId)
-        : doc(db, 'waau_calls', callId);
       const docPath = usePairSubcollection
         ? `waau_calls/${roomId}/peers/${pairId}`
         : `waau_calls/${callId}`;
+      const docRef = makeDocRef(docPath);
 
       const sess = this.createMeshSessionPeerConnection(
         cleanTarget,
@@ -7279,8 +6578,8 @@ export class P2PManager {
               offer,
               callerIce: [],
               calleeIce: [],
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
             }
           : {
               callId,
@@ -7295,15 +6594,15 @@ export class P2PManager {
               offer,
               callerIce: [],
               calleeIce: [],
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
             };
         if (this.myProfile?.avatar && this.myProfile.avatar.length <= 28000) {
           payload.callerAvatar = this.myProfile.avatar;
         }
 
-        // Write doc BEFORE attaching onSnapshot listeners to avoid premature !snap.exists() tear-down
-        await setDoc(docRef, payload);
+        // Broadcast signaling payload over Supabase Realtime waau_signaling channel
+        await supabaseSignaling.broadcast('call_signal', payload);
         sess.callDocCreated = true;
         this.attachMeshDocListeners(sess);
         if (callIsVideo && isGroup) {
@@ -7336,7 +6635,6 @@ export class P2PManager {
 
     this.pendingMeshPeerInits.add(callerNrp);
     try {
-      await ensureSilentAnonymousAuth();
       const callIsVideo = data.callType === 'video' || this.activeFirestoreCallType === 'video';
       const readyStream = await this.ensureLocalStream(callIsVideo, true);
       if (this.hasCallPeer(callerNrp) || this.isEndingCall) return;
@@ -7346,7 +6644,7 @@ export class P2PManager {
         rank: data.callerRank || this.lookupPeerMeta(callerNrp).rank,
         avatar: data.callerAvatar || this.lookupPeerMeta(callerNrp).avatar,
       };
-      const docRef = doc(db, 'waau_calls', callId);
+      const docRef = makeDocRef(`waau_calls/${callId}`);
       const sess = this.createMeshSessionPeerConnection(
         callerNrp,
         callId,
@@ -7385,10 +6683,11 @@ export class P2PManager {
         if (callIsVideo) {
           await this.applyGroupVideoResolutionLimit();
         }
-        await updateDoc(docRef, {
+        await supabaseSignaling.broadcast('call_signal', {
+          callId,
           answer: { type: ans.type, sdp: ans.sdp || '' },
           status: 'answered',
-          updatedAt: serverTimestamp(),
+          updatedAt: Date.now(),
         });
         for (const c of sess.bufferedLocalIceCandidates.splice(0)) {
           await this.writeMeshIceCandidate(sess, c);
@@ -7435,22 +6734,28 @@ export class P2PManager {
       }
     }
 
-    // Update primary & existing mesh docs so existing peer(s) sync participants into the room
+    // Broadcast group update so existing peer(s) sync participants into the room
     if (this.activeFirestoreCallId && !this.endedFirestoreCallIds.has(this.activeFirestoreCallId)) {
-      void updateDoc(doc(db, 'waau_calls', this.activeFirestoreCallId), {
-        roomId,
-        participants: updatedParticipants,
-        updatedAt: serverTimestamp(),
-      }).catch((err) => {
-        console.warn('waau_calls group update warning:', err);
-      });
+      void supabaseSignaling
+        .broadcast('call_signal', {
+          callId: this.activeFirestoreCallId,
+          roomId,
+          participants: updatedParticipants,
+          updatedAt: Date.now(),
+        })
+        .catch((err) => {
+          console.warn('waau_signaling group update warning:', err);
+        });
     }
     for (const sess of this.extraMeshPeers.values()) {
-      void updateDoc(sess.docRef, {
-        roomId,
-        participants: updatedParticipants,
-        updatedAt: serverTimestamp(),
-      }).catch(() => {});
+      void supabaseSignaling
+        .broadcast('call_signal', {
+          callId: sess.callId,
+          roomId,
+          participants: updatedParticipants,
+          updatedAt: Date.now(),
+        })
+        .catch(() => {});
     }
 
     if (this.activeFirestoreCallType === 'video') {
@@ -7472,14 +6777,16 @@ export class P2PManager {
     this.stopAllCallAudioAndNativeUi();
     void this.sendCallSignal(cleanNrp, 'HANGUP');
 
-    // Hang up & delete any extra mesh call docs too
+    // Hang up & clean any extra mesh sessions too
     for (const sess of this.extraMeshPeers.values()) {
       const cid = sess.callId;
       this.endedFirestoreCallIds.add(cid);
-      updateDoc(sess.docRef, {
-        status: 'hangup',
-        updatedAt: serverTimestamp(),
-      })
+      supabaseSignaling
+        .broadcast('call_signal', {
+          callId: cid,
+          status: 'hangup',
+          updatedAt: Date.now(),
+        })
         .catch(() => {})
         .finally(() => {
           setTimeout(() => void this.deleteMeshSessionDoc(sess), 800);
