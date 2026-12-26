@@ -220,26 +220,13 @@ export default function App() {
       }
     }
 
-    // Sort: contacts with active chat threads first, then online status, then alphabetical (A-Z)
-    const chatteredNrpSet = new Set<string>();
-    chats.forEach((c) => {
-      if (!c.isGroup && c.id) {
-        chatteredNrpSet.add(normalizeNrp(c.id));
-      }
-    });
-
+    // Sort strictly A-Z based on name (with fallback Prajurit (${nrp}) if name empty)
     return Array.from(map.values()).sort((a, b) => {
-      const aChat = chatteredNrpSet.has(a.id);
-      const bChat = chatteredNrpSet.has(b.id);
-      if (aChat !== bChat) return aChat ? -1 : 1;
-
-      const aOn = onlinePeers[a.id] ?? a.isOnline ?? false;
-      const bOn = onlinePeers[b.id] ?? b.isOnline ?? false;
-      if (aOn !== bOn) return aOn ? -1 : 1;
-
-      return (a.name || '').localeCompare(b.name || '', 'id', { sensitivity: 'base' });
+      const nameA = (a.name && String(a.name).trim()) || `Prajurit (${a.id})`;
+      const nameB = (b.name && String(b.name).trim()) || `Prajurit (${b.id})`;
+      return nameA.localeCompare(nameB, 'id', { sensitivity: 'base' });
     });
-  }, [directoryPeers, contacts, onlinePeers, chats, currentUser?.id]);
+  }, [directoryPeers, contacts, onlinePeers, currentUser?.id]);
 
   // Refs to keep P2P callbacks fresh without re-initializing PeerJS
   const contactsRef = useRef(mergedContacts);

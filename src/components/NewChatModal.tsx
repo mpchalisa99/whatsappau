@@ -48,10 +48,10 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
     const q = contactSearch.toLowerCase().trim();
     if (!q) return contacts;
     return contacts.filter((c) => {
-      const name = (c.name || '').toLowerCase();
-      const id = (c.id || '').toLowerCase();
-      const unit = (c.unit || '').toLowerCase();
-      const rank = (c.rank || '').toLowerCase();
+      const name = ((c.name && String(c.name).trim()) || `Prajurit (${c.id})`).toLowerCase();
+      const id = String(c.id || '').trim().toLowerCase();
+      const unit = String(c.unit || '').trim().toLowerCase();
+      const rank = String(c.rank || '').trim().toLowerCase();
       return name.includes(q) || id.includes(q) || unit.includes(q) || rank.includes(q);
     });
   }, [contacts, contactSearch]);
