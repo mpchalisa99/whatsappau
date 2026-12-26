@@ -171,6 +171,7 @@ export default function App() {
           ...existing,
           ...dirPeer,
           id: cleanId,
+          nrp: cleanId,
           name: dirPeer.name && !dirPeer.name.startsWith('Prajurit (') ? dirPeer.name.trim() : existing.name,
           rank: dirPeer.rank && dirPeer.rank !== 'Prajurit AU' ? dirPeer.rank : existing.rank,
           unit: dirPeer.unit && dirPeer.unit !== 'Satuan AU' && dirPeer.unit !== 'TNI AU' ? dirPeer.unit : existing.unit,
@@ -181,6 +182,7 @@ export default function App() {
         map.set(cleanId, {
           ...dirPeer,
           id: cleanId,
+          nrp: cleanId,
           name: (dirPeer.name && String(dirPeer.name).trim()) || `Prajurit (${cleanId})`,
           isOnline: onlinePeers[cleanId] ?? dirPeer.isOnline ?? false,
         });
@@ -196,6 +198,8 @@ export default function App() {
         const isDirGeneric = !existing.name || existing.name === `Prajurit (${cleanId})`;
         map.set(cleanId, {
           ...existing,
+          id: cleanId,
+          nrp: cleanId,
           name: isDirGeneric && localContact.name ? localContact.name.trim() : existing.name,
           rank: localContact.rank || existing.rank,
           unit: localContact.unit || existing.unit,
@@ -206,6 +210,7 @@ export default function App() {
         map.set(cleanId, {
           ...localContact,
           id: cleanId,
+          nrp: cleanId,
           name: (localContact.name && String(localContact.name).trim()) || `Prajurit (${cleanId})`,
           isOnline: onlinePeers[cleanId] ?? localContact.isOnline ?? false,
         });

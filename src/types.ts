@@ -1,5 +1,6 @@
 export interface UserProfile {
   id: string; // Peer ID / 6-digit NRP (e.g. "524189")
+  nrp?: string; // 6-digit NRP alias
   name: string;
   rank: string; // e.g. "Kolonel Pnb", "Mayor Lek", "Lettu Tek", "Serka"
   unit: string; // e.g. "Skadron Udara 11", "Kosek IKN", "Sopsau"
@@ -7,6 +8,7 @@ export interface UserProfile {
   statusText: string;
   isOnline: boolean;
   lastSeen?: string;
+  searchKey?: string;
 }
 
 export type MessageType = 'text' | 'image' | 'voice' | 'document' | 'location' | 'contact';

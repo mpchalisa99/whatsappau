@@ -67,6 +67,9 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
     const q = debouncedContactSearch.toLowerCase().trim();
     if (!q) return contacts;
     return contacts.filter((c) => {
+      if (c.searchKey) {
+        return c.searchKey.includes(q);
+      }
       const name = ((c.name && String(c.name).trim()) || `Prajurit (${c.id})`).toLowerCase();
       const id = String(c.id || '').trim().toLowerCase();
       const unit = String(c.unit || '').trim().toLowerCase();
@@ -324,7 +327,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                   const displayName = (c.name && c.name.trim()) || `Prajurit (${c.id})`;
                   return (
                     <div
-                      key={c.id}
+                      key={c.nrp || c.id}
                       style={{ contentVisibility: 'auto', containIntrinsicSize: '0 60px' }}
                       onClick={() => onStartChat(c)}
                       className={`flex items-center gap-3.5 p-2.5 rounded-xl cursor-pointer transition-colors ${
@@ -558,7 +561,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                   const displayName = (c.name && c.name.trim()) || `Prajurit (${c.id})`;
                   return (
                     <div
-                      key={c.id}
+                      key={c.nrp || c.id}
                       style={{ contentVisibility: 'auto', containIntrinsicSize: '0 50px' }}
                       onClick={() => {
                         if (isSelected) {

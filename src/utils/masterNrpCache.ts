@@ -20,14 +20,17 @@ export function getCachedMasterNrpProfiles(): { list: UserProfile[]; map: Map<st
       if (!cleanId) continue;
       const cleanName = (rawName && String(rawName).trim()) || `Prajurit (${cleanId})`;
       const cleanRank = cleanName.split(' ')[0] || 'Prajurit AU';
+      const searchKey = `${cleanName} ${cleanId} TNI AU ${cleanRank}`.toLowerCase();
       const profile: UserProfile = {
         id: cleanId,
+        nrp: cleanId,
         name: cleanName,
         rank: cleanRank,
         unit: 'TNI AU',
         avatar: '',
         statusText: 'Terdaftar di Direktori TNI AU',
         isOnline: false,
+        searchKey,
       };
       map.set(cleanId, profile);
       list.push(profile);
