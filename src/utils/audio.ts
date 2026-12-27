@@ -219,15 +219,68 @@ class SoundManager {
     } catch {}
   }
 
+  private hasNativeBridge(): boolean {
+    try {
+      const bridge = (window as any)?.AndroidBridge;
+      return Boolean(
+        bridge &&
+          (typeof bridge.startRingtone === 'function' ||
+            typeof bridge.playRingtone === 'function')
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private stopLocalWebAudioOnly() {
+    if (this.ringtoneAudio) {
+      try {
+        this.ringtoneAudio.pause();
+        this.ringtoneAudio.currentTime = 0;
+      } catch {}
+    }
+
+    if (this.ringtoneInterval) {
+      clearInterval(this.ringtoneInterval);
+      this.ringtoneInterval = null;
+    }
+
+    if (this.vibrateInterval) {
+      clearInterval(this.vibrateInterval);
+      this.vibrateInterval = null;
+    }
+
+    this.activeOscillators.forEach((osc) => {
+      try {
+        osc.stop();
+        osc.disconnect();
+      } catch (e) {}
+    });
+    this.activeOscillators = [];
+
+    if (typeof navigator !== 'undefined' && navigator.vibrate) {
+      try {
+        navigator.vibrate(0);
+      } catch (e) {}
+    }
+  }
+
   /**
-   * Play continuous incoming call ringtone (Dual Tone 440Hz + 480Hz)
-   * Priority: unlocked HTML5 Audio -> Web Audio API -> Android native ringtone + vibration.
+   * Play continuous incoming call ringtone.
+   * On Android APK: delegates 100% to native MediaPlayer/Ringtone (USAGE_NOTIFICATION_RINGTONE)
+   * and disables WebView HTML5/Web Audio ringtone to avoid blocking, quiet playback, or echo.
+   * On web browser fallback: uses HTML5 Audio / Web Audio API.
    */
   startIncomingRingtone() {
-    this.stopRingtone();
+    this.stopLocalWebAudioOnly();
     this.isRinging = true;
 
-    // Trigger Android / mobile vibration immediately
+    if (this.hasNativeBridge()) {
+      this.triggerNativeRingtoneFallback();
+      return;
+    }
+
+    // Web browser fallback only
     this.startVibrationLoop();
 
     const audio = this.ensureRingtoneElement();
@@ -246,17 +299,15 @@ class SoundManager {
             .catch(() => {
               if (!this.isRinging) return;
               this.startWebAudioFallback();
-              this.triggerNativeRingtoneFallback();
             });
         }
         return;
       } catch {
-        // Fall through to Web Audio / native fallback
+        // Fall through to Web Audio fallback
       }
     }
 
     this.startWebAudioFallback();
-    this.triggerNativeRingtoneFallback();
   }
 
   /**
@@ -318,37 +369,7 @@ class SoundManager {
    */
   stopRingtone() {
     this.isRinging = false;
-
-    if (this.ringtoneAudio) {
-      try {
-        this.ringtoneAudio.pause();
-        this.ringtoneAudio.currentTime = 0;
-      } catch {}
-    }
-
-    if (this.ringtoneInterval) {
-      clearInterval(this.ringtoneInterval);
-      this.ringtoneInterval = null;
-    }
-
-    if (this.vibrateInterval) {
-      clearInterval(this.vibrateInterval);
-      this.vibrateInterval = null;
-    }
-
-    this.activeOscillators.forEach((osc) => {
-      try {
-        osc.stop();
-        osc.disconnect();
-      } catch (e) {}
-    });
-    this.activeOscillators = [];
-
-    if (typeof navigator !== 'undefined' && navigator.vibrate) {
-      try {
-        navigator.vibrate(0);
-      } catch (e) {}
-    }
+    this.stopLocalWebAudioOnly();
 
     try {
       (window as any).AndroidBridge?.stopRingtone?.();
@@ -369,9 +390,9 @@ if (typeof window !== 'undefined') {
   window.addEventListener('click', unlockOnFirstGesture, { once: true, passive: true });
 
   window.addEventListener('focus', () => {
-    // If user returns to app and we are not expecting an active call ring, ensure all sounds are quiet
+    // Only clean up local WebView audio on focus; never kill an active native Android incoming ringtone
     if (!soundManager['isRinging']) {
-      soundManager.stopAllRingtones();
+      soundManager['stopLocalWebAudioOnly']();
     }
   });
 }
