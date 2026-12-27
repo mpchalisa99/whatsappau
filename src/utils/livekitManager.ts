@@ -18,11 +18,15 @@ import { normalizeNrp } from './crypto';
  * Helper Web Crypto API HS256 di bawah ini dibuat khusus agar prototipe APK internal
  * dapat langsung berjalan tanpa server tambahan.
  */
-export const LIVEKIT_URL =
-  import.meta.env.VITE_LIVEKIT_URL || 'wss://whatsappau-sg-7hdv5qku.livekit.cloud';
-const LIVEKIT_API_KEY = import.meta.env.VITE_LIVEKIT_API_KEY || 'APInYAhSKTK34RU';
-const LIVEKIT_API_SECRET =
-  import.meta.env.VITE_LIVEKIT_API_SECRET || 'qBPRQhYJP47pPpf8PyhQVd7MxjB11p3OWBE6EFoPhzf';
+export const LIVEKIT_URL = (
+  import.meta.env.VITE_LIVEKIT_URL || 'wss://whatsappau-sg-7hdv5qku.livekit.cloud'
+).trim();
+const LIVEKIT_API_KEY = (
+  import.meta.env.VITE_LIVEKIT_API_KEY || 'APInYAhSKTK34RU'
+).trim();
+const LIVEKIT_API_SECRET = (
+  import.meta.env.VITE_LIVEKIT_API_SECRET || 'qBPRQhYjP47pPpf8PyhQVd7MxjBllp3OWBE6EFoPhzf'
+).trim();
 
 function base64UrlEncodeBytes(bytes: Uint8Array): string {
   let binary = '';
@@ -83,7 +87,9 @@ export async function generateLiveKitToken(
   if (!cleanIdentity) {
     throw new Error('Identitas perangkat (NRP) kosong');
   }
-  if (!LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
+  const cleanApiKey = LIVEKIT_API_KEY.trim();
+  const cleanApiSecret = LIVEKIT_API_SECRET.trim();
+  if (!cleanApiKey || !cleanApiSecret) {
     throw new Error('Token invalid: kredensial API kosong');
   }
   if (typeof window === 'undefined' || !window.crypto?.subtle) {
@@ -97,7 +103,7 @@ export async function generateLiveKitToken(
     typ: 'JWT',
   };
   const payload = {
-    iss: LIVEKIT_API_KEY,
+    iss: cleanApiKey,
     sub: cleanIdentity,
     name: (participantName || cleanIdentity).trim(),
     nbf: nowSec - 60,
@@ -112,11 +118,11 @@ export async function generateLiveKitToken(
     },
   };
 
-  const encodedHeader = base64UrlEncodeJson(header);
-  const encodedPayload = base64UrlEncodeJson(payload);
+  const encodedHeader = base64UrlEncodeJson(header).trim();
+  const encodedPayload = base64UrlEncodeJson(payload).trim();
   const signingInput = `${encodedHeader}.${encodedPayload}`;
 
-  const keyBytes = new TextEncoder().encode(LIVEKIT_API_SECRET);
+  const keyBytes = new TextEncoder().encode(cleanApiSecret);
   const cryptoKey = await window.crypto.subtle.importKey(
     'raw',
     keyBytes,
@@ -130,8 +136,8 @@ export async function generateLiveKitToken(
     cryptoKey,
     new TextEncoder().encode(signingInput)
   );
-  const encodedSignature = base64UrlEncodeBytes(new Uint8Array(signatureBuffer));
-  return `${signingInput}.${encodedSignature}`;
+  const encodedSignature = base64UrlEncodeBytes(new Uint8Array(signatureBuffer)).trim();
+  return `${signingInput}.${encodedSignature}`.replace(/\s+/g, '');
 }
 
 export interface LiveKitCallbacks {
