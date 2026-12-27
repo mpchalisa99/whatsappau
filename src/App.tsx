@@ -348,34 +348,6 @@ export default function App() {
     expiresAt: number;
   } | null>(null);
   const acceptInFlightRef = useRef(false);
-  const showSplashRef = useRef(showSplash);
-  showSplashRef.current = showSplash;
-  const pendingIncomingDelayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingIncomingDelayKeyRef = useRef<string>('');
-  const pendingIncomingMetaRef = useRef<{ callerNrp: string; callId?: string } | null>(null);
-
-  const clearPendingIncomingDelay = useCallback((callerNrpFilter?: string) => {
-    const cleanFilter = callerNrpFilter ? normalizeNrp(callerNrpFilter) : '';
-    const meta = pendingIncomingMetaRef.current;
-    if (cleanFilter && meta && meta.callerNrp && meta.callerNrp !== cleanFilter) {
-      return;
-    }
-    if (pendingIncomingDelayTimerRef.current) {
-      clearTimeout(pendingIncomingDelayTimerRef.current);
-      pendingIncomingDelayTimerRef.current = null;
-    }
-    pendingIncomingDelayKeyRef.current = '';
-    pendingIncomingMetaRef.current = null;
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (pendingIncomingDelayTimerRef.current) {
-        clearTimeout(pendingIncomingDelayTimerRef.current);
-        pendingIncomingDelayTimerRef.current = null;
-      }
-    };
-  }, []);
 
   useEffect(() => {
     contactsRef.current = mergedContacts;
@@ -584,12 +556,7 @@ export default function App() {
     // Periodic check every 5 seconds for 5-minute Auto-Dim Standby
     const standbyCheckTimer = setInterval(() => {
       const isAutoDimEnabled = privacySettingsRef.current.autoDimStandbyEnabled ?? true;
-      if (
-        !isAutoDimEnabled ||
-        incomingCallRef.current ||
-        activeCallRef.current ||
-        pendingIncomingDelayTimerRef.current
-      ) {
+      if (!isAutoDimEnabled || incomingCallRef.current || activeCallRef.current) {
         if (isStandbyActiveRef.current) {
           setIsStandbyActive(false);
         }
@@ -823,23 +790,14 @@ export default function App() {
       return;
     }
 
-    // Detect whether the app is waking from closed/splash/background/standby state
-    const wasWakingFromSleepOrClosed =
-      (typeof document !== 'undefined' && document.visibilityState !== 'visible') ||
-      isStandbyActiveRef.current ||
-      showSplashRef.current;
-
-    // t = 0: Immediately wake screen/app, dismiss splash & standby, reconnect Supabase, and persist waau_pending_call
+    // Always wake screen, dismiss splash & standby, and save pending call immediately at t = 0
     setShowSplash(false);
-    showSplashRef.current = false;
     exitStandby();
     try {
       (window as any).AndroidBridge?.setKeepScreenOn?.(true);
     } catch {}
-    if (wasWakingFromSleepOrClosed) {
-      void p2pManager.refreshFirestoreNetworkAndListeners(true);
-    }
 
+    const token = ++readyGateTokenRef.current;
     const storedPending = readPendingCallFromStorage();
     const resolvedCallId =
       callId ||
@@ -860,120 +818,67 @@ export default function App() {
       callType: isVideo ? 'video' : 'audio',
     });
 
-    const delayKey = resolvedCallId || cleanCaller || callerNrp;
-    const presentIncomingNow = (token: number) => {
-      if (readyGateTokenRef.current !== token) return;
-      if (p2pManager.isCallerRecentlyRejected(cleanCaller)) return;
-
-      const curLock = nativeDecisionLockRef.current;
-      if (curLock && Date.now() < curLock.expiresAt) {
-        if (!curLock.callerNrp || !cleanCaller || curLock.callerNrp === cleanCaller) {
-          return;
-        }
-      }
-      const latestActive = activeCallRef.current;
-      if (latestActive && (!cleanCaller || normalizeNrp(latestActive.peerNrp) === cleanCaller)) {
-        return;
-      }
-
-      setIncomingCall((prev) => {
-        if (prev && normalizeNrp(prev.callerNrp) === cleanCaller) {
-          return {
-            ...prev,
-            callerName: callerName || prev.callerName,
-            callerRank: callerRank || prev.callerRank,
-            callerAvatar: callerAvatar || prev.callerAvatar,
-            isVideo,
-            isSystemReady: true,
-            callId: resolvedCallId || prev.callId,
-          };
-        }
+    setIncomingCall((prev) => {
+      if (prev && normalizeNrp(prev.callerNrp) === cleanCaller) {
         return {
-          callerNrp,
-          callerName,
-          callerRank,
-          callerAvatar,
+          ...prev,
+          callerName: callerName || prev.callerName,
+          callerRank: callerRank || prev.callerRank,
+          callerAvatar: callerAvatar || prev.callerAvatar,
           isVideo,
           isSystemReady: true,
-          callId: resolvedCallId,
+          callId: resolvedCallId || prev.callId,
         };
-      });
-
-      if (privacySettingsRef.current.soundEnabled) {
-        soundManager.startIncomingRingtone();
       }
+      return {
+        callerNrp,
+        callerName,
+        callerRank,
+        callerAvatar,
+        isVideo,
+        isSystemReady: true,
+        callId: resolvedCallId,
+      };
+    });
 
-      try {
-        const bridge = (window as any).AndroidBridge;
-        if (resolvedCallId && bridge && typeof bridge.onCallSystemReadyWithId === 'function') {
-          bridge.onCallSystemReadyWithId(
-            callerName || 'Panggilan Masuk',
-            callerNrp || '',
-            isVideo ? 'video' : 'audio',
-            resolvedCallId
-          );
-        } else if (bridge && typeof bridge.onCallSystemReady === 'function') {
-          bridge.onCallSystemReady(
-            callerName || 'Panggilan Masuk',
-            callerNrp || '',
-            isVideo ? 'video' : 'audio'
-          );
+    if (privacySettingsRef.current.soundEnabled) {
+      soundManager.startIncomingRingtone();
+    }
+
+    try {
+      const bridge = (window as any).AndroidBridge;
+      if (resolvedCallId && bridge && typeof bridge.onCallSystemReadyWithId === 'function') {
+        bridge.onCallSystemReadyWithId(
+          callerName || 'Panggilan Masuk',
+          callerNrp || '',
+          isVideo ? 'video' : 'audio',
+          resolvedCallId
+        );
+      } else if (bridge && typeof bridge.onCallSystemReady === 'function') {
+        bridge.onCallSystemReady(
+          callerName || 'Panggilan Masuk',
+          callerNrp || '',
+          isVideo ? 'video' : 'audio'
+        );
+      }
+    } catch (e) {}
+
+    // Warm up signaling silently in the background without blocking UI or ringtone
+    void p2pManager
+      .ensureCallReadyGate(0, 1200, {
+        callerName,
+        callerNrp,
+        callType: isVideo ? 'video' : 'audio',
+      })
+      .then(() => {
+        if (readyGateTokenRef.current !== token) return;
+        const cur = incomingCallRef.current;
+        if (!cur || normalizeNrp(cur.callerNrp) !== cleanCaller) return;
+        if (p2pManager.isCallerRecentlyRejected(cleanCaller)) {
+          soundManager.stopAllRingtones();
+          setIncomingCall(null);
         }
-      } catch (e) {}
-
-      // Warm up signaling silently in the background without blocking UI or ringtone
-      void p2pManager
-        .ensureCallReadyGate(0, 1200, {
-          callerName,
-          callerNrp,
-          callType: isVideo ? 'video' : 'audio',
-        })
-        .then(() => {
-          if (readyGateTokenRef.current !== token) return;
-          const cur = incomingCallRef.current;
-          if (!cur || normalizeNrp(cur.callerNrp) !== cleanCaller) return;
-          if (p2pManager.isCallerRecentlyRejected(cleanCaller)) {
-            soundManager.stopAllRingtones();
-            setIncomingCall(null);
-          }
-        });
-    };
-
-    // Apply 5-second warm-up delay before ringing/vibrating/showing incoming call UI when waking
-    if (wasWakingFromSleepOrClosed && !incomingCallRef.current) {
-      if (
-        pendingIncomingDelayTimerRef.current &&
-        pendingIncomingDelayKeyRef.current === delayKey
-      ) {
-        // Keep the existing 5-second countdown running without resetting it on retries
-        pendingIncomingMetaRef.current = { callerNrp: cleanCaller, callId: resolvedCallId };
-        return;
-      }
-      clearPendingIncomingDelay();
-      const token = ++readyGateTokenRef.current;
-      pendingIncomingDelayKeyRef.current = delayKey;
-      pendingIncomingMetaRef.current = { callerNrp: cleanCaller, callId: resolvedCallId };
-      pendingIncomingDelayTimerRef.current = setTimeout(() => {
-        pendingIncomingDelayTimerRef.current = null;
-        pendingIncomingDelayKeyRef.current = '';
-        pendingIncomingMetaRef.current = null;
-        presentIncomingNow(token);
-      }, 5000);
-      return;
-    }
-
-    // Already waiting in the 5-second warm-up window for this call: don't bypass the delay
-    if (
-      pendingIncomingDelayTimerRef.current &&
-      pendingIncomingDelayKeyRef.current === delayKey
-    ) {
-      pendingIncomingMetaRef.current = { callerNrp: cleanCaller, callId: resolvedCallId };
-      return;
-    }
-
-    clearPendingIncomingDelay();
-    const token = ++readyGateTokenRef.current;
-    presentIncomingNow(token);
+      });
   };
 
   // Initialize PeerJS ONLY when currentUser.id changes
@@ -981,6 +886,9 @@ export default function App() {
   useEffect(() => {
     if (!currentUserId || !currentUserRef.current) return;
 
+    try {
+      (window as any).AndroidBridge?.saveUserNrp?.(currentUserId);
+    } catch {}
     registerFcmToken(currentUserId);
     p2pManager.initialize(currentUserId, currentUserRef.current, {
       onMessage: (peerNrp, message) => {
@@ -1325,6 +1233,7 @@ export default function App() {
         setConnectionStatus(status);
       },
       onIncomingCall: (_incomingCallConn, callerNrp, isVideo) => {
+        exitStandbyRef.current();
         const avatarCache = loadStoredJson<Record<string, string>>('wau_contacts_avatars', null, {});
         const contact = contactsRef.current.find((c) => c.id === callerNrp) || {
           id: callerNrp,
@@ -1334,10 +1243,17 @@ export default function App() {
           avatar: avatarCache[callerNrp] || '',
         };
 
+        try {
+          (window as any).AndroidBridge?.onIncomingCall?.(contact.name, callerNrp);
+        } catch (err) {
+          console.warn('AndroidBridge error:', err);
+        }
+
         p2pManager.sendCallSignal(callerNrp, 'RINGING');
         beginIncomingCallFlow(callerNrp, contact.name, contact.rank, contact.avatar, isVideo);
       },
       onFcmIncomingWake: (callerNrp, callerName, isVideo) => {
+        exitStandbyRef.current();
         const avatarCache = loadStoredJson<Record<string, string>>('wau_contacts_avatars', null, {});
         const contact = contactsRef.current.find((c) => c.id === callerNrp);
         const resolvedName = contact?.name || callerName || `Prajurit (${callerNrp})`;
@@ -1345,6 +1261,23 @@ export default function App() {
         const resolvedAvatar = contact?.avatar || avatarCache[callerNrp] || '';
         const stored = readPendingCallFromStorage();
         const existingCallId = stored?.roomName || stored?.callId || p2pManager.getActiveCallId() || undefined;
+
+        savePendingCallToStorage({
+          callId: existingCallId,
+          roomName: existingCallId,
+          callerNrp,
+          callerName: resolvedName,
+          callType: isVideo ? 'video' : 'audio',
+        });
+
+        try {
+          const bridge = (window as any).AndroidBridge;
+          if (existingCallId && typeof bridge?.onIncomingCallNativeWithId === 'function') {
+            bridge.onIncomingCallNativeWithId(resolvedName, callerNrp, isVideo ? 'video' : 'audio', existingCallId);
+          } else {
+            bridge?.onIncomingCall?.(resolvedName, callerNrp);
+          }
+        } catch (err) {}
 
         beginIncomingCallFlow(callerNrp, resolvedName, resolvedRank, resolvedAvatar, isVideo, existingCallId);
       },
@@ -1367,7 +1300,6 @@ export default function App() {
             return prev;
           });
         } else if (action === 'HANGUP') {
-          clearPendingIncomingDelay(cleanPeer || undefined);
           readyGateTokenRef.current++;
           soundManager.stopAllRingtones();
           clearPendingCallFromStorage();
@@ -2137,11 +2069,9 @@ export default function App() {
       callId: resolvedCallId,
       expiresAt: Date.now() + 25000,
     };
-    clearPendingIncomingDelay();
     readyGateTokenRef.current++;
     soundManager.stopAllRingtones();
     setShowSplash(false);
-    showSplashRef.current = false;
     setIncomingCall(null);
 
     try {
@@ -2204,7 +2134,6 @@ export default function App() {
     clearPendingCallFromStorage();
     if (!currentIncoming && !targetNrp) return;
 
-    clearPendingIncomingDelay();
     readyGateTokenRef.current++;
     if (targetNrp) {
       p2pManager.markCallerRejected(targetNrp);
@@ -2246,7 +2175,6 @@ export default function App() {
 
   // Real End Active Call (Two-Way Hangup)
   const handleEndActiveCall = () => {
-    clearPendingIncomingDelay();
     const curActive = activeCallRef.current;
     clearPendingCallFromStorage();
     if (!curActive) return;
@@ -2301,9 +2229,7 @@ export default function App() {
       callId?: string
     ) => {
       const cleanCaller = normalizeNrp(callerNrp || '');
-      clearPendingIncomingDelay();
       setShowSplash(false);
-      showSplashRef.current = false;
       exitStandbyRef.current();
       setIncomingCall(null);
       nativeDecisionLockRef.current = {

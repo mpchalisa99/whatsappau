@@ -2599,7 +2599,6 @@ export class P2PManager {
 
     if (this.onIncomingCallCallback) {
       this.onIncomingCallCallback(null as any, callerNrp, isVideo);
-      return;
     }
 
     this.waitForPeerOpenAndNotifyReady(

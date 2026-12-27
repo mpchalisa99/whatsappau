@@ -29,6 +29,7 @@ export const supabase: SupabaseClient = createClient(SUPABASE_URL, SUPABASE_ANON
     detectSessionInUrl: false,
   },
   realtime: {
+    heartbeatIntervalMs: 25000,
     params: {
       eventsPerSecond: 20,
     },
@@ -41,6 +42,7 @@ class SupabaseSignalingClient {
   private isSubscribed = false;
   private isSubscribing = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private pendingQueue: Array<{ event: SignalingEventName; payload: Record<string, any> }> = [];
   private activeEpoch = 0;
   private statusListeners: Set<(isOk: boolean, rawStatus: string) => void> = new Set();
@@ -84,7 +86,32 @@ class SupabaseSignalingClient {
     }
   }
 
-  private scheduleReconnect(delayMs: number = 2000): void {
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      if (!this.isSubscribed || !this.channel) return;
+      try {
+        void supabase.realtime.sendHeartbeat();
+        void this.channel.send({
+          type: 'broadcast',
+          event: 'heartbeat',
+          payload: { ts: Date.now() },
+        });
+      } catch {
+        this.isSubscribed = false;
+        this.scheduleReconnect(5000);
+      }
+    }, 25000);
+  }
+
+  private scheduleReconnect(delayMs: number = 5000): void {
     this.clearReconnectTimer();
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -176,16 +203,18 @@ class SupabaseSignalingClient {
       if (status === 'SUBSCRIBED') {
         this.isSubscribed = true;
         this.isSubscribing = false;
+        this.startHeartbeat();
         this.emitChannelState(true, 'SUBSCRIBED');
         this.handlers.onStatusChange?.('connected');
         void this.flushPendingQueue();
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        this.stopHeartbeat();
         this.isSubscribed = false;
         this.isSubscribing = false;
         const errInfo = err ? `${status}: ${err.message || String(err)}` : status;
         this.emitChannelState(false, errInfo);
         this.handlers.onStatusChange?.('disconnected');
-        this.scheduleReconnect(2000);
+        this.scheduleReconnect(5000);
       }
     });
   }
@@ -246,6 +275,7 @@ class SupabaseSignalingClient {
 
   public reconnect(): void {
     this.clearReconnectTimer();
+    this.stopHeartbeat();
     this.isSubscribed = false;
     this.isSubscribing = false;
     this.emitChannelState(false, 'RECONNECTING');
@@ -261,6 +291,7 @@ class SupabaseSignalingClient {
   public disconnect(): void {
     this.activeEpoch++;
     this.clearReconnectTimer();
+    this.stopHeartbeat();
     this.isSubscribed = false;
     this.isSubscribing = false;
     this.emitChannelState(false, 'DISCONNECTED');

@@ -1411,7 +1411,9 @@ jobs:
           if "com.google.gms.google-services" not in ab:
               ab += "\napply plugin: \"com.google.gms.google-services\"\n"
           if "firebase-messaging" not in ab:
-              ab = ab.replace("dependencies {", "dependencies {\n    implementation platform(\"com.google.firebase:firebase-bom:33.7.0\")\n    implementation \"com.google.firebase:firebase-messaging\"\n    implementation \"com.google.android.gms:play-services-code-scanner:16.1.0\"\n    implementation \"com.google.mlkit:barcode-scanning:17.3.0\"")
+              ab = ab.replace("dependencies {", "dependencies {\n    implementation platform(\"com.google.firebase:firebase-bom:33.7.0\")\n    implementation \"com.google.firebase:firebase-messaging\"\n    implementation \"com.google.android.gms:play-services-code-scanner:16.1.0\"\n    implementation \"com.google.mlkit:barcode-scanning:17.3.0\"\n    implementation \"com.squareup.okhttp3:okhttp:4.12.0\"")
+          elif "com.squareup.okhttp3:okhttp" not in ab:
+              ab = ab.replace("dependencies {", "dependencies {\n    implementation \"com.squareup.okhttp3:okhttp:4.12.0\"")
           with open("android/app/build.gradle", "w") as f:
               f.write(ab)
           EOF
@@ -1548,12 +1550,17 @@ jobs:
                   action = ET.SubElement(intent_filter, "action")
                   action.set(ns + "name", "com.google.firebase.MESSAGING_EVENT")
 
-              if ".KeepAliveService" not in existing_services:
+              ka_srv = None
+              for srv in app.findall("service"):
+                  if srv.get(ns + "name") in [".KeepAliveService", "id.mil.tniau.whatsappau.KeepAliveService"]:
+                      ka_srv = srv
+                      break
+              if ka_srv is None:
                   ka_srv = ET.SubElement(app, "service")
                   ka_srv.set(ns + "name", ".KeepAliveService")
-                  ka_srv.set(ns + "enabled", "true")
-                  ka_srv.set(ns + "exported", "false")
-                  ka_srv.set(ns + "foregroundServiceType", "dataSync|phoneCall|microphone|camera")
+              ka_srv.set(ns + "enabled", "true")
+              ka_srv.set(ns + "exported", "false")
+              ka_srv.set(ns + "foregroundServiceType", "dataSync|phoneCall")
 
               tc_srv = None
               for srv in app.findall("service"):
@@ -1728,7 +1735,6 @@ jobs:
 
               public static synchronized void rejectSystemCall() {
                   try {
-                      MyFirebaseMessagingService.cancelPendingIncomingCall();
                       MyFirebaseMessagingService.stopActiveRingtone();
                       lastSignaledKey = "";
                       lastSignaledTime = 0L;
@@ -1743,7 +1749,6 @@ jobs:
 
               public static synchronized void endSystemCall() {
                   try {
-                      MyFirebaseMessagingService.cancelPendingIncomingCall();
                       MyFirebaseMessagingService.stopActiveRingtone();
                       lastSignaledKey = "";
                       lastSignaledTime = 0L;
@@ -1936,34 +1941,260 @@ jobs:
           import android.content.pm.ServiceInfo;
           import android.net.wifi.WifiManager;
           import android.os.Build;
+          import android.os.Handler;
           import android.os.IBinder;
+          import android.os.Looper;
           import android.os.PowerManager;
           import androidx.core.app.NotificationCompat;
+          import org.json.JSONObject;
+          import java.util.concurrent.TimeUnit;
+          import java.util.concurrent.atomic.AtomicInteger;
+          import okhttp3.OkHttpClient;
+          import okhttp3.Request;
+          import okhttp3.Response;
+          import okhttp3.WebSocket;
+          import okhttp3.WebSocketListener;
 
           public class KeepAliveService extends Service {
               private static final String CHANNEL_ID = "whatsappau_keepalive";
+              private static final String SUPABASE_WS_URL =
+                      "wss://xyfxrhwqcrmjrbrnpzdm.supabase.co/realtime/v1/websocket?apikey=sb_publishable_FBZjcO0k-bDviasKAcrcGg_gktqeyT_&vsn=1.0.0";
+              private static final long HEARTBEAT_INTERVAL_MS = 25000L;
+              private static final long RECONNECT_DELAY_MS = 5000L;
               public static final String ACTION_ELEVATE_CALL_MEDIA = "id.mil.tniau.whatsappau.ELEVATE_CALL_MEDIA";
               public static final String ACTION_NORMAL_STANDBY = "id.mil.tniau.whatsappau.NORMAL_STANDBY";
+
               private PowerManager.WakeLock cpuWakeLock;
               private WifiManager.WifiLock wifiLock;
+              private final Handler wsHandler = new Handler(Looper.getMainLooper());
+              private final AtomicInteger wsRefCounter = new AtomicInteger(1);
+              private OkHttpClient wsClient;
+              private WebSocket activeWebSocket;
+              private volatile boolean isDestroyed = false;
+              private volatile boolean isWsConnected = false;
+
+              private final Runnable heartbeatRunnable = new Runnable() {
+                  @Override
+                  public void run() {
+                      if (isDestroyed) return;
+                      ensureWakeLocksHeld();
+                      WebSocket ws = activeWebSocket;
+                      if (ws != null && isWsConnected) {
+                          try {
+                              String hb = "{\"topic\":\"phoenix\",\"event\":\"heartbeat\",\"payload\":{},\"ref\":\""
+                                      + wsRefCounter.getAndIncrement() + "\"}";
+                              boolean sent = ws.send(hb);
+                              if (!sent) {
+                                  scheduleReconnect();
+                                  return;
+                              }
+                          } catch (Exception ignored) {
+                              scheduleReconnect();
+                              return;
+                          }
+                          wsHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS);
+                      } else {
+                          scheduleReconnect();
+                      }
+                  }
+              };
+
+              private final Runnable reconnectRunnable = new Runnable() {
+                  @Override
+                  public void run() {
+                      if (isDestroyed) return;
+                      ensureWakeLocksHeld();
+                      connectSupabaseWebSocket();
+                  }
+              };
+
+              private synchronized void ensureWakeLocksHeld() {
+                  try {
+                      if (cpuWakeLock == null) {
+                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                          if (pm != null) {
+                              cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WhatsappAU:BackgroundSocketWake");
+                              cpuWakeLock.setReferenceCounted(false);
+                          }
+                      }
+                      if (cpuWakeLock != null && !cpuWakeLock.isHeld()) {
+                          cpuWakeLock.acquire();
+                      }
+                  } catch (Exception ignored) {}
+                  try {
+                      if (wifiLock == null) {
+                          WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                          if (wm != null) {
+                              wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "WhatsappAU:BackgroundWifiLock");
+                              wifiLock.setReferenceCounted(false);
+                          }
+                      }
+                      if (wifiLock != null && !wifiLock.isHeld()) {
+                          wifiLock.acquire();
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private synchronized void connectSupabaseWebSocket() {
+                  if (isDestroyed) return;
+                  wsHandler.removeCallbacks(reconnectRunnable);
+                  wsHandler.removeCallbacks(heartbeatRunnable);
+                  if (activeWebSocket != null) {
+                      try {
+                          activeWebSocket.cancel();
+                      } catch (Exception ignored) {}
+                      activeWebSocket = null;
+                  }
+                  isWsConnected = false;
+
+                  if (wsClient == null) {
+                      wsClient = new OkHttpClient.Builder()
+                              .connectTimeout(15, TimeUnit.SECONDS)
+                              .readTimeout(0, TimeUnit.MILLISECONDS)
+                              .pingInterval(25, TimeUnit.SECONDS)
+                              .retryOnConnectionFailure(true)
+                              .build();
+                  }
+
+                  try {
+                      Request request = new Request.Builder()
+                              .url(SUPABASE_WS_URL)
+                              .build();
+                      activeWebSocket = wsClient.newWebSocket(request, new WebSocketListener() {
+                          @Override
+                          public void onOpen(WebSocket webSocket, Response response) {
+                              if (isDestroyed || webSocket != activeWebSocket) return;
+                              isWsConnected = true;
+                              try {
+                                  String joinMsg = "{\"topic\":\"realtime:waau_signaling\",\"event\":\"phx_join\",\"payload\":{\"config\":{\"broadcast\":{\"ack\":false,\"self\":false},\"presence\":{\"key\":\"\"}}},\"ref\":\""
+                                          + wsRefCounter.getAndIncrement() + "\"}";
+                                  webSocket.send(joinMsg);
+                              } catch (Exception ignored) {
+                                  scheduleReconnect();
+                                  return;
+                              }
+                              wsHandler.removeCallbacks(heartbeatRunnable);
+                              wsHandler.postDelayed(heartbeatRunnable, HEARTBEAT_INTERVAL_MS);
+                          }
+
+                          @Override
+                          public void onMessage(WebSocket webSocket, String text) {
+                              if (isDestroyed || webSocket != activeWebSocket || text == null || text.isEmpty()) return;
+                              handleSupabaseSocketMessage(text);
+                          }
+
+                          @Override
+                          public void onClosing(WebSocket webSocket, int code, String reason) {
+                              if (webSocket == activeWebSocket) {
+                                  isWsConnected = false;
+                              }
+                              try {
+                                  webSocket.close(1000, null);
+                              } catch (Exception ignored) {}
+                          }
+
+                          @Override
+                          public void onClosed(WebSocket webSocket, int code, String reason) {
+                              if (webSocket == activeWebSocket) {
+                                  isWsConnected = false;
+                                  scheduleReconnect();
+                              }
+                          }
+
+                          @Override
+                          public void onFailure(WebSocket webSocket, Throwable t, Response response) {
+                              if (webSocket == activeWebSocket) {
+                                  isWsConnected = false;
+                                  scheduleReconnect();
+                              }
+                          }
+                      });
+                  } catch (Exception ignored) {
+                      scheduleReconnect();
+                  }
+              }
+
+              private void scheduleReconnect() {
+                  if (isDestroyed) return;
+                  wsHandler.removeCallbacks(heartbeatRunnable);
+                  wsHandler.removeCallbacks(reconnectRunnable);
+                  wsHandler.postDelayed(reconnectRunnable, RECONNECT_DELAY_MS);
+              }
+
+              private void handleSupabaseSocketMessage(String raw) {
+                  try {
+                      JSONObject root = new JSONObject(raw);
+                      String event = root.optString("event", "");
+                      if (!"broadcast".equalsIgnoreCase(event)) return;
+                      JSONObject envelope = root.optJSONObject("payload");
+                      if (envelope == null) return;
+                      String broadcastEvent = envelope.optString("event", "");
+                      if (!"call_signal".equalsIgnoreCase(broadcastEvent) && !"call_delete".equalsIgnoreCase(broadcastEvent)) return;
+                      JSONObject data = envelope.optJSONObject("payload");
+                      if (data == null) return;
+
+                      String myNrp = getSharedPreferences("WhatsappAUPrefs", MODE_PRIVATE)
+                              .getString("my_nrp", "")
+                              .replaceAll("\\D+", "");
+                      String toNrp = data.optString("calleeNrp", data.optString("toNrp", data.optString("to", "")))
+                              .replaceAll("\\D+", "");
+                      if (myNrp.isEmpty() || (!toNrp.isEmpty() && !myNrp.equals(toNrp))) {
+                          return;
+                      }
+
+                      if ("call_delete".equalsIgnoreCase(broadcastEvent)) {
+                          MyFirebaseMessagingService.markCallHandled();
+                          MyFirebaseMessagingService.stopActiveRingtone();
+                          CallConnectionService.endSystemCall();
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          if (nm != null) nm.cancel(202);
+                          return;
+                      }
+
+                      String status = data.optString("status", "").trim().toLowerCase();
+                      String action = data.optString("action", "").trim().toLowerCase();
+
+                      if ("ended".equals(status) || "cancelled".equals(status) || "canceled".equals(status) ||
+                          "rejected".equals(status) || "hangup".equals(status) || "hangup".equals(action) ||
+                          "end".equals(action) || "cancel".equals(action)) {
+                          MyFirebaseMessagingService.markCallHandled();
+                          MyFirebaseMessagingService.stopActiveRingtone();
+                          CallConnectionService.endSystemCall();
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          if (nm != null) nm.cancel(202);
+                          return;
+                      }
+
+                      boolean isIncomingOffer = ("ringing".equals(status) && data.has("offer")) ||
+                              "offer".equals(action) || "incoming_call".equals(action);
+                      if (!isIncomingOffer || toNrp.isEmpty()) return;
+
+                      String callerNrp = data.optString("callerNrp", data.optString("fromNrp", "")).replaceAll("\\D+", "");
+                      if (!callerNrp.isEmpty() && myNrp.equals(callerNrp)) {
+                          return;
+                      }
+                      String callerName = data.optString("callerName", "Panggilan Masuk");
+                      String callType = data.optString("callType", "audio");
+                      String callId = data.optString("callId", data.optString("roomName", data.optString("roomId", "")));
+
+                      // t = 0: Wake screen, persist pending call, ring, vibrate, and show Accept/Reject UI immediately
+                      MyFirebaseMessagingService.presentIncomingCall(
+                              KeepAliveService.this,
+                              callerName,
+                              callerNrp,
+                              callType,
+                              callId
+                      );
+                  } catch (Exception ignored) {}
+              }
 
               @Override
               public void onCreate() {
                   super.onCreate();
-                  try {
-                      PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-                      if (pm != null) {
-                          cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WhatsappAU:BackgroundSocketWake");
-                          cpuWakeLock.acquire();
-                      }
-                      WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-                      if (wm != null) {
-                          wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "WhatsappAU:BackgroundWifiLock");
-                          wifiLock.acquire();
-                      }
-                  } catch (Exception ignored) {}
-
+                  isDestroyed = false;
+                  ensureWakeLocksHeld();
                   startWithServiceType(false, false);
+                  connectSupabaseWebSocket();
               }
 
               private void startWithServiceType(boolean inCall, boolean includeCamera) {
@@ -1987,11 +2218,7 @@ jobs:
 
                       if (Build.VERSION.SDK_INT >= 34) {
                           if (inCall) {
-                              int types = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-                              if (includeCamera) {
-                                  types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
-                              }
-                              startForeground(101, notification, types);
+                              startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL);
                           } else {
                               startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
                           }
@@ -2013,6 +2240,7 @@ jobs:
 
               @Override
               public int onStartCommand(Intent intent, int flags, int startId) {
+                  ensureWakeLocksHeld();
                   if (intent != null && intent.getAction() != null) {
                       if (ACTION_ELEVATE_CALL_MEDIA.equals(intent.getAction())) {
                           boolean withVideo = intent.getBooleanExtra("withVideo", false);
@@ -2021,16 +2249,33 @@ jobs:
                           startWithServiceType(false, false);
                       }
                   }
+                  if (!isWsConnected) {
+                      connectSupabaseWebSocket();
+                  }
                   return START_STICKY;
               }
 
               @Override
               public void onDestroy() {
-                  super.onDestroy();
+                  isDestroyed = true;
+                  wsHandler.removeCallbacksAndMessages(null);
+                  try {
+                      if (activeWebSocket != null) {
+                          activeWebSocket.close(1000, "service_destroyed");
+                          activeWebSocket = null;
+                      }
+                  } catch (Exception ignored) {}
+                  try {
+                      if (wsClient != null) {
+                          wsClient.dispatcher().executorService().shutdown();
+                          wsClient = null;
+                      }
+                  } catch (Exception ignored) {}
                   try {
                       if (cpuWakeLock != null && cpuWakeLock.isHeld()) cpuWakeLock.release();
                       if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
                   } catch (Exception ignored) {}
+                  super.onDestroy();
               }
 
               @Override
@@ -2271,34 +2516,16 @@ jobs:
               private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v26";
               private static final Handler ringtoneHandler = new Handler(Looper.getMainLooper());
               private static final Runnable ringtoneTimeoutRunnable = MyFirebaseMessagingService::stopActiveRingtone;
-              private static final long INCOMING_WAKE_DELAY_MS = 5000L;
               private static Ringtone activeRingtone = null;
               private static Vibrator activeVibrator = null;
-              private static Runnable pendingIncomingCallRunnable = null;
-              private static String pendingIncomingCallKey = "";
-              private static long pendingIncomingFirstSeenAt = 0L;
               private static long lastHandledCallTime = 0;
               private static long lastIncomingCallTime = 0;
               private static String lastIncomingCallKey = "";
-
-              public static synchronized void cancelPendingIncomingCall() {
-                  try {
-                      if (pendingIncomingCallRunnable != null) {
-                          ringtoneHandler.removeCallbacks(pendingIncomingCallRunnable);
-                          pendingIncomingCallRunnable = null;
-                      }
-                  } catch (Exception ignored) {
-                      pendingIncomingCallRunnable = null;
-                  }
-                  pendingIncomingCallKey = "";
-                  pendingIncomingFirstSeenAt = 0L;
-              }
 
               public static synchronized void markCallHandled() {
                   lastHandledCallTime = System.currentTimeMillis();
                   lastIncomingCallKey = "";
                   lastIncomingCallTime = 0;
-                  cancelPendingIncomingCall();
               }
 
               public static synchronized boolean isRingtonePlaying() {
@@ -2435,7 +2662,6 @@ jobs:
                                   IncomingCallActivity.activeInstance.finish();
                               }
                           } else if (combined.contains("answer") || combined.contains("accept")) {
-                              cancelPendingIncomingCall();
                               stopActiveRingtone();
                               NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                               if (nm != null) nm.cancel(202);
@@ -2610,59 +2836,12 @@ jobs:
                   final String callKey = !safeId.isEmpty() ? safeId : (safeNrp + "|" + safeName);
                   if (now - lastHandledCallTime < 6000) return;
                   if (callKey.equals(lastIncomingCallKey) && (now - lastIncomingCallTime < 12000)) return;
-
-                  // t = 0: Immediately wake screen and persist pending call before any delay
-                  wakeScreen(appCtx);
-                  MainActivity.persistPendingCallStatic(appCtx, safeName, safeNrp, safeType, safeId, "");
-
-                  KeyguardManager km = (KeyguardManager) appCtx.getSystemService(Context.KEYGUARD_SERVICE);
-                  PowerManager pm = (PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
-                  boolean isScreenLockedOrOff = (km != null && km.isKeyguardLocked()) || (pm != null && !pm.isInteractive());
-                  boolean shouldDelay = !MainActivity.isAppInForeground || isScreenLockedOrOff;
-
-                  if (shouldDelay) {
-                      // Do not reset the 5-second countdown if retries arrive for the same pending call
-                      if (callKey.equals(pendingIncomingCallKey) && pendingIncomingCallRunnable != null) {
-                          return;
-                      }
-                      long elapsedSinceFirstSeen = (callKey.equals(pendingIncomingCallKey) && pendingIncomingFirstSeenAt > 0L)
-                              ? (now - pendingIncomingFirstSeenAt)
-                              : 0L;
-                      if (elapsedSinceFirstSeen < INCOMING_WAKE_DELAY_MS) {
-                          long remainingMs = INCOMING_WAKE_DELAY_MS - elapsedSinceFirstSeen;
-                          cancelPendingIncomingCall();
-                          pendingIncomingCallKey = callKey;
-                          pendingIncomingFirstSeenAt = (elapsedSinceFirstSeen > 0L) ? (now - elapsedSinceFirstSeen) : now;
-                          pendingIncomingCallRunnable = new Runnable() {
-                              @Override
-                              public void run() {
-                                  synchronized (MyFirebaseMessagingService.class) {
-                                      if (!callKey.equals(pendingIncomingCallKey)) return;
-                                      pendingIncomingCallRunnable = null;
-                                      pendingIncomingCallKey = "";
-                                      pendingIncomingFirstSeenAt = 0L;
-                                      long fireNow = System.currentTimeMillis();
-                                      if (fireNow - lastHandledCallTime < 6000) return;
-                                      if (MainActivity.isOutgoingCallActive(safeNrp)) return;
-                                      if (callKey.equals(lastIncomingCallKey) && (fireNow - lastIncomingCallTime < 12000)) return;
-                                      lastIncomingCallKey = callKey;
-                                      lastIncomingCallTime = fireNow;
-                                      wakeScreen(appCtx);
-                                      startCallRingtone(appCtx);
-                                      CallConnectionService.signalSystemIncomingCall(appCtx, safeName, safeNrp, safeType);
-                                      showIncomingCallUiOnly(appCtx, safeName, safeNrp, safeType, safeId);
-                                  }
-                              }
-                          };
-                          ringtoneHandler.postDelayed(pendingIncomingCallRunnable, remainingMs);
-                          return;
-                      }
-                  }
-
-                  cancelPendingIncomingCall();
                   lastIncomingCallKey = callKey;
                   lastIncomingCallTime = now;
 
+                  // t = 0: Wake screen, persist pending call, ring, vibrate, and show Accept/Reject UI immediately
+                  wakeScreen(appCtx);
+                  MainActivity.persistPendingCallStatic(appCtx, safeName, safeNrp, safeType, safeId, "");
                   startCallRingtone(appCtx);
                   CallConnectionService.signalSystemIncomingCall(appCtx, safeName, safeNrp, safeType);
                   showIncomingCallUiOnly(appCtx, safeName, safeNrp, safeType, safeId);
@@ -3728,6 +3907,19 @@ jobs:
                   @JavascriptInterface
                   public void clearPendingCall() {
                       clearPendingCallStatic(MainActivity.this);
+                  }
+
+                  @JavascriptInterface
+                  public void saveUserNrp(String nrp) {
+                      try {
+                          String clean = nrp != null ? nrp.replaceAll("\\D+", "") : "";
+                          if (!clean.isEmpty()) {
+                              getSharedPreferences("WhatsappAUPrefs", MODE_PRIVATE)
+                                      .edit()
+                                      .putString("my_nrp", clean)
+                                      .apply();
+                          }
+                      } catch (Exception ignored) {}
                   }
 
                   @JavascriptInterface
