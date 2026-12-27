@@ -14,6 +14,7 @@ import { SettingsModal, PrivacySettings } from './components/SettingsModal';
 import { NewChatModal } from './components/NewChatModal';
 import { StarredMessagesModal } from './components/StarredMessagesModal';
 import { LinkedDevicesModal } from './components/LinkedDevicesModal';
+import { PermissionsSetupModal } from './components/PermissionsSetupModal';
 import {
   UserProfile,
   Chat,
@@ -104,6 +105,13 @@ export default function App() {
   const [isIdleLocked, setIsIdleLocked] = useState(false);
   const [idlePinInput, setIdlePinInput] = useState('');
   const [idlePinError, setIdlePinError] = useState('');
+  const [showPermissionsSetup, setShowPermissionsSetup] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('permissions_setup_done') !== 'true';
+    } catch {
+      return false;
+    }
+  });
 
   // Real-time peer typing & presence maps
   const [typingPeers, setTypingPeers] = useState<Record<string, 'typing' | 'recording' | false>>({});
@@ -2218,6 +2226,11 @@ export default function App() {
           onAccept={handleAcceptIncomingCall}
           onReject={handleRejectIncomingCall}
         />
+      )}
+
+      {/* First-Run Sequential Permissions Setup Dialog */}
+      {showPermissionsSetup && !incomingCall && !activeCall && !isIdleLocked && (
+        <PermissionsSetupModal onClose={() => setShowPermissionsSetup(false)} />
       )}
 
       {/* Real Active Call Screen Overlay */}

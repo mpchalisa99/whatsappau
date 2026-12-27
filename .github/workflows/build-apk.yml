@@ -1494,6 +1494,7 @@ jobs:
               "android.permission.READ_EXTERNAL_STORAGE",
               "android.permission.WRITE_EXTERNAL_STORAGE",
               "android.permission.REQUEST_INSTALL_PACKAGES",
+              "android.permission.RECEIVE_BOOT_COMPLETED",
           ]
 
           existing_perms = {el.get(ns + "name") for el in root.findall("uses-permission")}
@@ -1511,7 +1512,8 @@ jobs:
                   if act.get(ns + "name") in [".MainActivity", "id.mil.tniau.whatsappau.MainActivity"]:
                       act.set(ns + "showWhenLocked", "true")
                       act.set(ns + "turnScreenOn", "true")
-                      act.set(ns + "launchMode", "singleTask")
+                      act.set(ns + "launchMode", "singleTop")
+                      act.set(ns + "excludeFromRecents", "false")
 
               for act in list(app.findall("activity")):
                   if act.get(ns + "name") in [".IncomingCallActivity", "id.mil.tniau.whatsappau.IncomingCallActivity"]:
@@ -1522,6 +1524,20 @@ jobs:
                   rcv = ET.SubElement(app, "receiver")
                   rcv.set(ns + "name", ".CallActionReceiver")
                   rcv.set(ns + "exported", "false")
+
+              if ".BootReceiver" not in existing_receivers:
+                  boot_rcv = ET.SubElement(app, "receiver")
+                  boot_rcv.set(ns + "name", ".BootReceiver")
+                  boot_rcv.set(ns + "enabled", "true")
+                  boot_rcv.set(ns + "exported", "true")
+                  boot_filter = ET.SubElement(boot_rcv, "intent-filter")
+                  for boot_act in [
+                      "android.intent.action.BOOT_COMPLETED",
+                      "android.intent.action.MY_PACKAGE_REPLACED",
+                      "android.intent.action.QUICKBOOT_POWERON",
+                  ]:
+                      b_act = ET.SubElement(boot_filter, "action")
+                      b_act.set(ns + "name", boot_act)
 
               existing_services = {srv.get(ns + "name") for srv in app.findall("service")}
               if ".MyFirebaseMessagingService" not in existing_services:
@@ -2036,6 +2052,35 @@ jobs:
           }
           EOF
 
+          cat << 'EOF' > "$PKG_DIR/BootReceiver.java"
+          package id.mil.tniau.whatsappau;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Build;
+
+          public class BootReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  if (context == null || intent == null) return;
+                  String action = intent.getAction();
+                  if (Intent.ACTION_BOOT_COMPLETED.equals(action) ||
+                      Intent.ACTION_MY_PACKAGE_REPLACED.equals(action) ||
+                      "android.intent.action.QUICKBOOT_POWERON".equals(action)) {
+                      try {
+                          Intent serviceIntent = new Intent(context, KeepAliveService.class);
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              context.startForegroundService(serviceIntent);
+                          } else {
+                              context.startService(serviceIntent);
+                          }
+                      } catch (Exception ignored) {}
+                  }
+              }
+          }
+          EOF
+
           cat << 'EOF' > "$PKG_DIR/CallActionReceiver.java"
           package id.mil.tniau.whatsappau;
 
@@ -2075,6 +2120,14 @@ jobs:
                   if (ACTION_ACCEPT.equals(action)) {
                       wakeScreenFromReceiver(context);
                       CallConnectionService.answerSystemCall();
+                      MainActivity.persistPendingCallStatic(
+                              context,
+                              callerName != null ? callerName : "Panggilan Masuk",
+                              callerNrp != null ? callerNrp : "",
+                              callType != null ? callType : "audio",
+                              callId != null ? callId : "",
+                              "accept"
+                      );
 
                       try {
                           Intent fgsIntent = new Intent(context, KeepAliveService.class);
@@ -2105,22 +2158,14 @@ jobs:
                       context.startActivity(mainIntent);
                   } else if (ACTION_REJECT.equals(action)) {
                       CallConnectionService.rejectSystemCall();
-                      Intent rejectIntent = new Intent(context, MainActivity.class);
-                      rejectIntent.addFlags(
-                              Intent.FLAG_ACTIVITY_NEW_TASK |
-                              Intent.FLAG_ACTIVITY_SINGLE_TOP |
-                              Intent.FLAG_ACTIVITY_NO_USER_ACTION
+                      MainActivity.clearPendingCallStatic(context);
+                      MainActivity.dispatchCallDecisionIfAlive(
+                              "reject",
+                              callerName != null ? callerName : "",
+                              callerNrp != null ? callerNrp : "",
+                              callType != null ? callType : "audio",
+                              callId != null ? callId : ""
                       );
-                      rejectIntent.putExtra("incoming_call", true);
-                      rejectIntent.putExtra("callAction", callAction);
-                      rejectIntent.putExtra("auto_action", "reject");
-                      rejectIntent.putExtra("callId", callId != null ? callId : "");
-                      rejectIntent.putExtra("callerName", callerName != null ? callerName : "");
-                      rejectIntent.putExtra("callerNrp", callerNrp != null ? callerNrp : "");
-                      rejectIntent.putExtra("callType", callType != null ? callType : "audio");
-                      try {
-                          context.startActivity(rejectIntent);
-                      } catch (Exception ignored) {}
                   }
               }
 
@@ -2442,11 +2487,14 @@ jobs:
 
                   NotificationManager manager = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
 
+                  MainActivity.persistPendingCallStatic(ctx, safeName, safeNrp, safeType, safeId, "");
+
                   Intent mainIntent = new Intent(ctx, MainActivity.class);
                   mainIntent.addFlags(
                           Intent.FLAG_ACTIVITY_NEW_TASK |
                           Intent.FLAG_ACTIVITY_SINGLE_TOP |
-                          Intent.FLAG_ACTIVITY_CLEAR_TOP
+                          Intent.FLAG_ACTIVITY_CLEAR_TOP |
+                          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                   );
                   mainIntent.putExtra("incoming_call", true);
                   mainIntent.putExtra("callerName", safeName);
@@ -2456,6 +2504,28 @@ jobs:
 
                   PendingIntent mainPendingIntent = PendingIntent.getActivity(
                           ctx, 202, mainIntent,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                  );
+
+                  Intent acceptIntent = new Intent(ctx, CallActionReceiver.class);
+                  acceptIntent.setAction(CallActionReceiver.ACTION_ACCEPT);
+                  acceptIntent.putExtra("callerName", safeName);
+                  acceptIntent.putExtra("callerNrp", safeNrp);
+                  acceptIntent.putExtra("callType", safeType);
+                  acceptIntent.putExtra("callId", safeId);
+                  PendingIntent acceptPendingIntent = PendingIntent.getBroadcast(
+                          ctx, 203, acceptIntent,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                  );
+
+                  Intent rejectIntent = new Intent(ctx, CallActionReceiver.class);
+                  rejectIntent.setAction(CallActionReceiver.ACTION_REJECT);
+                  rejectIntent.putExtra("callerName", safeName);
+                  rejectIntent.putExtra("callerNrp", safeNrp);
+                  rejectIntent.putExtra("callType", safeType);
+                  rejectIntent.putExtra("callId", safeId);
+                  PendingIntent rejectPendingIntent = PendingIntent.getBroadcast(
+                          ctx, 204, rejectIntent,
                           PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                   );
 
@@ -2476,14 +2546,16 @@ jobs:
                   NotificationCompat.Builder headsUpBuilder = new NotificationCompat.Builder(ctx, CALL_LOCK_CHANNEL_ID)
                           .setSmallIcon(android.R.drawable.sym_call_incoming)
                           .setContentTitle(callerHeader)
-                          .setContentText("video".equalsIgnoreCase(safeType) ? "Panggilan Video Masuk • Ketuk untuk membuka" : "Panggilan Suara Masuk • Ketuk untuk membuka")
+                          .setContentText("video".equalsIgnoreCase(safeType) ? "Panggilan Video Masuk • Ketuk Terima atau Tolak" : "Panggilan Suara Masuk • Ketuk Terima atau Tolak")
                           .setPriority(NotificationCompat.PRIORITY_MAX)
                           .setCategory(NotificationCompat.CATEGORY_CALL)
                           .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                           .setOngoing(true)
                           .setAutoCancel(true)
                           .setFullScreenIntent(mainPendingIntent, true)
-                          .setContentIntent(mainPendingIntent);
+                          .setContentIntent(mainPendingIntent)
+                          .addAction(android.R.drawable.ic_menu_call, "Terima", acceptPendingIntent)
+                          .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Tolak", rejectPendingIntent);
 
                   if (manager != null) {
                       manager.notify(202, headsUpBuilder.build());
@@ -2649,6 +2721,71 @@ jobs:
 
               private ActivityResultLauncher<Intent> qrFallbackLauncher;
 
+              private static String sanitizeJsonText(String s) {
+                  if (s == null) return "";
+                  return s.replace("\"", "").replace("\\", "").replace("\n", "").replace("\r", "").trim();
+              }
+
+              public static void persistPendingCallStatic(Context ctx, String callerName, String callerNrp, String callType, String callId, String autoAction) {
+                  try {
+                      String safeName = sanitizeJsonText(callerName);
+                      String safeNrp = sanitizeJsonText(callerNrp);
+                      String safeType = sanitizeJsonText(callType);
+                      String safeId = sanitizeJsonText(callId);
+                      String safeAction = sanitizeJsonText(autoAction);
+                      String json = "{\"callerName\":\"" + safeName + "\",\"callerNrp\":\"" + safeNrp + "\",\"callType\":\"" + safeType + "\",\"callId\":\"" + safeId + "\",\"callAction\":\"" + safeAction + "\",\"action\":\"" + safeAction + "\",\"autoAction\":\"" + safeAction + "\"}";
+                      long now = System.currentTimeMillis();
+                      if (ctx != null) {
+                          ctx.getSharedPreferences("WhatsappAUPrefs", Context.MODE_PRIVATE)
+                                  .edit()
+                                  .putString("pending_call_json", json)
+                                  .putLong("pending_call_ts", now)
+                                  .apply();
+                      }
+                      MainActivity inst = activeInstance;
+                      if (inst != null) {
+                          inst.pendingCallJson = json;
+                          inst.pendingCallTimestamp = now;
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              public static void clearPendingCallStatic(Context ctx) {
+                  try {
+                      if (ctx != null) {
+                          ctx.getSharedPreferences("WhatsappAUPrefs", Context.MODE_PRIVATE)
+                                  .edit()
+                                  .remove("pending_call_json")
+                                  .remove("pending_call_ts")
+                                  .apply();
+                      }
+                      MainActivity inst = activeInstance;
+                      if (inst != null) {
+                          inst.pendingCallJson = "";
+                          inst.pendingCallTimestamp = 0;
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              public static void dispatchCallDecisionIfAlive(String decisionAction, String callerName, String callerNrp, String callType, String callId) {
+                  MainActivity inst = activeInstance;
+                  if (inst == null) return;
+                  inst.runOnUiThread(() -> {
+                      try {
+                          if ("reject".equals(decisionAction)) {
+                              inst.setKeepScreenOn(false);
+                              inst.restoreServiceStandby();
+                              inst.resetNativeAudioRoute();
+                          }
+                          if (inst.bridge != null && inst.bridge.getWebView() != null) {
+                              String decisionJs = "accept".equals(decisionAction) ? "answer" : "reject";
+                              String js = "window.dispatchEvent(new CustomEvent('waau-native-call-decision',{detail:{decision:'" + decisionJs + "',callAction:'" + inst.safeJs(decisionAction) + "',action:'" + inst.safeJs(decisionAction) + "',callerName:'" + inst.safeJs(callerName) + "',callerNrp:'" + inst.safeJs(callerNrp) + "',callType:'" + inst.safeJs(callType) + "',callId:'" + inst.safeJs(callId) + "'}}));";
+                              inst.bridge.getWebView().evaluateJavascript(js, null);
+                          }
+                      } catch (Exception ignored) {}
+                  });
+              }
+
               public static void dispatchIncomingCallToWebView(String callerName, String callerNrp, String callType, String callId) {
                   MainActivity inst = activeInstance;
                   if (inst == null) return;
@@ -2780,10 +2917,28 @@ jobs:
                       }
                   } catch (Exception ignored) {}
 
-                  requestRequiredPermissions();
                   startKeepAliveServiceSafe();
                   fetchFcmTokenSafe();
                   handleIncomingIntent(getIntent());
+              }
+
+              private void notifyWebViewPermissionsUpdated() {
+                  runOnUiThread(() -> {
+                      try {
+                          if (this.bridge != null && this.bridge.getWebView() != null) {
+                              this.bridge.getWebView().evaluateJavascript(
+                                      "window.dispatchEvent(new CustomEvent('waau-permissions-updated'));",
+                                      null
+                              );
+                          }
+                      } catch (Exception ignored) {}
+                  });
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  notifyWebViewPermissionsUpdated();
               }
 
               private void initActivityResultLaunchers() {
@@ -2823,6 +2978,7 @@ jobs:
                   isAppInForeground = true;
                   applySystemBarsDarkTheme();
                   applyLockScreenFlags();
+                  notifyWebViewPermissionsUpdated();
                   try {
                       if (this.bridge != null && this.bridge.getWebView() != null) {
                           this.bridge.getWebView().onResume();
@@ -3226,13 +3382,19 @@ jobs:
 
                   @JavascriptInterface
                   public void onCallSystemReady(String callerName, String callerNrp, String callType) {
+                      onCallSystemReadyWithId(callerName, callerNrp, callType, "");
+                  }
+
+                  @JavascriptInterface
+                  public void onCallSystemReadyWithId(String callerName, String callerNrp, String callType, String callId) {
                       MainActivity.this.setKeepScreenOn(true);
                       String safeType = (callType != null && !callType.isEmpty()) ? callType : "audio";
                       MyFirebaseMessagingService.presentIncomingCall(
                               MainActivity.this,
                               callerName != null ? callerName : "Panggilan Masuk",
                               callerNrp != null ? callerNrp : "",
-                              safeType
+                              safeType,
+                              callId != null ? callId : ""
                       );
                   }
 
@@ -3257,6 +3419,7 @@ jobs:
                       MyFirebaseMessagingService.markCallHandled();
                       MyFirebaseMessagingService.stopActiveRingtone();
                       CallConnectionService.rejectSystemCall();
+                      clearPendingCallStatic(MainActivity.this);
                   }
 
                   @JavascriptInterface
@@ -3280,24 +3443,144 @@ jobs:
 
                   @JavascriptInterface
                   public void onIncomingCallNative(String callerName, String callerNrp, String callType) {
+                      onIncomingCallNativeWithId(callerName, callerNrp, callType, "");
+                  }
+
+                  @JavascriptInterface
+                  public void onIncomingCallNativeWithId(String callerName, String callerNrp, String callType, String callId) {
                       MainActivity.this.setKeepScreenOn(true);
                       MyFirebaseMessagingService.presentIncomingCall(
                               MainActivity.this,
                               callerName != null ? callerName : "Panggilan Masuk",
                               callerNrp != null ? callerNrp : "",
-                              callType != null ? callType : "audio"
+                              callType != null ? callType : "audio",
+                              callId != null ? callId : ""
                       );
                   }
 
                   @JavascriptInterface
                   public void bringCallToFront(String callerName, String callerNrp, String callType) {
-                      MainActivity.this.setKeepScreenOn(true);
-                      MyFirebaseMessagingService.presentIncomingCall(
-                              MainActivity.this,
-                              callerName != null ? callerName : "Panggilan Masuk",
-                              callerNrp != null ? callerNrp : "",
-                              callType != null ? callType : "audio"
-                      );
+                      onIncomingCallNativeWithId(callerName, callerNrp, callType, "");
+                  }
+
+                  @JavascriptInterface
+                  public String getPermissionsStatus() {
+                      try {
+                          boolean mic = ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+                          boolean cam = ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+                          boolean notif = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                                  ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                          boolean battery = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+                                  (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName()));
+                          boolean overlay = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(MainActivity.this);
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          boolean fullScreen = Build.VERSION.SDK_INT < 34 ||
+                                  (nm != null && nm.canUseFullScreenIntent());
+                          return "{\"isNative\":true,\"sdkInt\":" + Build.VERSION.SDK_INT +
+                                  ",\"mic\":" + mic +
+                                  ",\"camera\":" + cam +
+                                  ",\"notifications\":" + notif +
+                                  ",\"battery\":" + battery +
+                                  ",\"overlay\":" + overlay +
+                                  ",\"fullScreenIntent\":" + fullScreen + "}";
+                      } catch (Exception e) {
+                          return "{\"isNative\":true}";
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void requestMediaPermissions() {
+                      runOnUiThread(() -> {
+                          try {
+                              List<String> needed = new ArrayList<>();
+                              if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                                  needed.add(Manifest.permission.RECORD_AUDIO);
+                              }
+                              if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                                  needed.add(Manifest.permission.CAMERA);
+                              }
+                              if (!needed.isEmpty()) {
+                                  ActivityCompat.requestPermissions(MainActivity.this, needed.toArray(new String[0]), 1001);
+                              } else {
+                                  notifyWebViewPermissionsUpdated();
+                              }
+                          } catch (Exception ignored) {}
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void requestNotificationPermission() {
+                      runOnUiThread(() -> {
+                          try {
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                  ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                                  ActivityCompat.requestPermissions(MainActivity.this, new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1002);
+                              } else {
+                                  notifyWebViewPermissionsUpdated();
+                              }
+                          } catch (Exception ignored) {}
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void requestIgnoreBatteryOptimizations() {
+                      runOnUiThread(() -> {
+                          try {
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                  PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                                  if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                                      try {
+                                          Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                                          intent.setData(Uri.parse("package:" + getPackageName()));
+                                          startActivity(intent);
+                                      } catch (Exception ex) {
+                                          Intent fallback = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                                          startActivity(fallback);
+                                      }
+                                      return;
+                                  }
+                              }
+                              notifyWebViewPermissionsUpdated();
+                          } catch (Exception ignored) {}
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void requestOverlayPermission() {
+                      runOnUiThread(() -> {
+                          try {
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(MainActivity.this)) {
+                                  Intent intent = new Intent(
+                                          Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                          Uri.parse("package:" + getPackageName())
+                                  );
+                                  startActivity(intent);
+                              } else {
+                                  notifyWebViewPermissionsUpdated();
+                              }
+                          } catch (Exception ignored) {}
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void requestFullScreenIntentPermission() {
+                      runOnUiThread(() -> {
+                          try {
+                              if (Build.VERSION.SDK_INT >= 34) {
+                                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                                  if (nm != null && !nm.canUseFullScreenIntent()) {
+                                      Intent fsiIntent = new Intent(
+                                              "android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT",
+                                              Uri.parse("package:" + getPackageName())
+                                      );
+                                      startActivity(fsiIntent);
+                                      return;
+                                  }
+                              }
+                              notifyWebViewPermissionsUpdated();
+                          } catch (Exception ignored) {}
+                      });
                   }
 
                   @JavascriptInterface
@@ -3349,9 +3632,19 @@ jobs:
 
                   @JavascriptInterface
                   public String consumePendingCall() {
+                      if (pendingCallJson == null || pendingCallJson.isEmpty()) {
+                          try {
+                              String savedJson = getSharedPreferences("WhatsappAUPrefs", MODE_PRIVATE).getString("pending_call_json", "");
+                              long savedTs = getSharedPreferences("WhatsappAUPrefs", MODE_PRIVATE).getLong("pending_call_ts", 0);
+                              if (savedJson != null && !savedJson.isEmpty() && System.currentTimeMillis() - savedTs <= 45000) {
+                                  pendingCallJson = savedJson;
+                                  pendingCallTimestamp = savedTs;
+                              }
+                          } catch (Exception ignored) {}
+                      }
                       if (pendingCallJson == null || pendingCallJson.isEmpty()) return "";
                       if (System.currentTimeMillis() - pendingCallTimestamp > 45000) {
-                          pendingCallJson = "";
+                          clearPendingCall();
                           return "";
                       }
                       return pendingCallJson;
@@ -3359,7 +3652,7 @@ jobs:
 
                   @JavascriptInterface
                   public void clearPendingCall() {
-                      pendingCallJson = "";
+                      clearPendingCallStatic(MainActivity.this);
                   }
 
                   @JavascriptInterface
@@ -3377,7 +3670,7 @@ jobs:
                   public void dismissCallNotification() {
                       try {
                           MainActivity.this.setKeepScreenOn(false);
-                          pendingCallJson = "";
+                          clearPendingCallStatic(MainActivity.this);
                           activeOutgoingTargetNrp = "";
                           activeOutgoingUntil = 0;
                           MyFirebaseMessagingService.markCallHandled();

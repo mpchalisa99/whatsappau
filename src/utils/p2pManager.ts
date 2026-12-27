@@ -672,13 +672,18 @@ export class P2PManager {
     callerNrp: string,
     callType: string,
     holdRing: boolean,
-    onReadyToRing: () => void
+    onReadyToRing: () => void,
+    callId: string = ''
   ) {
     const peer = this.peerRef.current;
     const triggerReady = () => {
       try {
         const bridge = (window as any).AndroidBridge;
-        if (bridge && typeof bridge.onCallSystemReady === 'function') {
+        if (callId && bridge && typeof bridge.onCallSystemReadyWithId === 'function') {
+          bridge.onCallSystemReadyWithId(callerName, callerNrp, callType, callId);
+        } else if (callId && bridge && typeof bridge.onIncomingCallNativeWithId === 'function') {
+          bridge.onIncomingCallNativeWithId(callerName, callerNrp, callType, callId);
+        } else if (bridge && typeof bridge.onCallSystemReady === 'function') {
           bridge.onCallSystemReady(callerName, callerNrp, callType);
         } else if (bridge && typeof bridge.onIncomingCallNative === 'function') {
           bridge.onIncomingCallNative(callerName, callerNrp, callType);
@@ -2143,7 +2148,8 @@ export class P2PManager {
       callerNrp,
       isVideo ? 'video' : 'audio',
       false,
-      () => {}
+      () => {},
+      callId
     );
   }
 
