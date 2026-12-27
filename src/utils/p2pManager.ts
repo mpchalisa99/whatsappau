@@ -1636,12 +1636,21 @@ export class P2PManager {
     const callId = String(data?.callId || '').trim();
     if (!callId) return;
     this.receivedCallDocs.delete(callId);
+    const storedPending = readPendingCallFromStorage();
+    const matchesPending =
+      storedPending?.roomName === callId || storedPending?.callId === callId;
     const callerNrp = normalizeNrp(
-      data?.callerNrp || data?.fromNrp || this.incomingFirestoreCall?.callerNrp || this.activeCallPeerNrp || ''
+      data?.callerNrp ||
+        data?.fromNrp ||
+        this.incomingFirestoreCall?.callerNrp ||
+        (matchesPending ? storedPending?.callerNrp : '') ||
+        this.activeCallPeerNrp ||
+        ''
     );
     if (
       this.activeFirestoreCallId === callId ||
-      this.incomingFirestoreCall?.callId === callId
+      this.incomingFirestoreCall?.callId === callId ||
+      matchesPending
     ) {
       this.endedFirestoreCallIds.add(callId);
       this.queuedMeshInvites.delete(callId);
@@ -1650,6 +1659,8 @@ export class P2PManager {
       this.stopAllCallAudioAndNativeUi();
       if (callerNrp) {
         this.handleRemoteCallTerminated(callerNrp);
+      } else {
+        this.onCallSignalCallback?.('', 'HANGUP');
       }
     }
   }
@@ -2393,17 +2404,18 @@ export class P2PManager {
         this.incomingFirestoreCall = null;
       }
       const storedPending = readPendingCallFromStorage();
+      const matchesPending =
+        storedPending?.roomName === callId || storedPending?.callId === callId;
       if (
         isMatchingIncoming ||
         this.activeFirestoreCallId === callId ||
-        storedPending?.roomName === callId ||
-        storedPending?.callId === callId
+        matchesPending
       ) {
         clearPendingCallFromStorage();
       }
       if (this.extraMeshPeers.has(callerNrp)) {
         this.removeMeshPeer(callerNrp);
-      } else if (this.activeFirestoreCallId === callId || isMatchingIncoming) {
+      } else if (this.activeFirestoreCallId === callId || isMatchingIncoming || matchesPending) {
         this.stopAllCallAudioAndNativeUi();
         this.handleRemoteCallTerminated(callerNrp);
       }
@@ -2523,6 +2535,11 @@ export class P2PManager {
       callType: isVideo ? 'video' : 'voice',
     });
 
+    // t = 0: Keep/reconnect Supabase signaling immediately while incoming call prepares
+    if (!supabaseSignaling.getIsSubscribed()) {
+      supabaseSignaling.reconnect();
+    }
+
     this.incomingFirestoreCall = {
       callId,
       roomId: incomingRoomId || undefined,
@@ -2582,6 +2599,7 @@ export class P2PManager {
 
     if (this.onIncomingCallCallback) {
       this.onIncomingCallCallback(null as any, callerNrp, isVideo);
+      return;
     }
 
     this.waitForPeerOpenAndNotifyReady(

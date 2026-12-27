@@ -1728,6 +1728,7 @@ jobs:
 
               public static synchronized void rejectSystemCall() {
                   try {
+                      MyFirebaseMessagingService.cancelPendingIncomingCall();
                       MyFirebaseMessagingService.stopActiveRingtone();
                       lastSignaledKey = "";
                       lastSignaledTime = 0L;
@@ -1742,6 +1743,7 @@ jobs:
 
               public static synchronized void endSystemCall() {
                   try {
+                      MyFirebaseMessagingService.cancelPendingIncomingCall();
                       MyFirebaseMessagingService.stopActiveRingtone();
                       lastSignaledKey = "";
                       lastSignaledTime = 0L;
@@ -2269,16 +2271,34 @@ jobs:
               private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v26";
               private static final Handler ringtoneHandler = new Handler(Looper.getMainLooper());
               private static final Runnable ringtoneTimeoutRunnable = MyFirebaseMessagingService::stopActiveRingtone;
+              private static final long INCOMING_WAKE_DELAY_MS = 5000L;
               private static Ringtone activeRingtone = null;
               private static Vibrator activeVibrator = null;
+              private static Runnable pendingIncomingCallRunnable = null;
+              private static String pendingIncomingCallKey = "";
+              private static long pendingIncomingFirstSeenAt = 0L;
               private static long lastHandledCallTime = 0;
               private static long lastIncomingCallTime = 0;
               private static String lastIncomingCallKey = "";
+
+              public static synchronized void cancelPendingIncomingCall() {
+                  try {
+                      if (pendingIncomingCallRunnable != null) {
+                          ringtoneHandler.removeCallbacks(pendingIncomingCallRunnable);
+                          pendingIncomingCallRunnable = null;
+                      }
+                  } catch (Exception ignored) {
+                      pendingIncomingCallRunnable = null;
+                  }
+                  pendingIncomingCallKey = "";
+                  pendingIncomingFirstSeenAt = 0L;
+              }
 
               public static synchronized void markCallHandled() {
                   lastHandledCallTime = System.currentTimeMillis();
                   lastIncomingCallKey = "";
                   lastIncomingCallTime = 0;
+                  cancelPendingIncomingCall();
               }
 
               public static synchronized boolean isRingtonePlaying() {
@@ -2415,6 +2435,7 @@ jobs:
                                   IncomingCallActivity.activeInstance.finish();
                               }
                           } else if (combined.contains("answer") || combined.contains("accept")) {
+                              cancelPendingIncomingCall();
                               stopActiveRingtone();
                               NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                               if (nm != null) nm.cancel(202);
@@ -2574,26 +2595,77 @@ jobs:
               }
 
               public static synchronized void presentIncomingCall(Context ctx, String callerName, String callerNrp, String callType, String callId) {
+                  if (ctx == null) return;
+                  final Context appCtx = ctx.getApplicationContext();
                   long now = System.currentTimeMillis();
-                  String safeName = (callerName != null && !callerName.trim().isEmpty()) ? callerName.trim() : "Panggilan Masuk";
-                  String safeNrp = callerNrp != null ? callerNrp.trim() : "";
-                  String safeType = (callType != null && !callType.trim().isEmpty()) ? callType.trim() : "audio";
-                  String safeId = callId != null ? callId.trim() : "";
+                  final String safeName = (callerName != null && !callerName.trim().isEmpty()) ? callerName.trim() : "Panggilan Masuk";
+                  final String safeNrp = callerNrp != null ? callerNrp.trim() : "";
+                  final String safeType = (callType != null && !callType.trim().isEmpty()) ? callType.trim() : "audio";
+                  final String safeId = callId != null ? callId.trim() : "";
 
                   if (MainActivity.isOutgoingCallActive(safeNrp)) {
                       return;
                   }
 
-                  String callKey = !safeId.isEmpty() ? safeId : (safeNrp + "|" + safeName);
+                  final String callKey = !safeId.isEmpty() ? safeId : (safeNrp + "|" + safeName);
                   if (now - lastHandledCallTime < 6000) return;
                   if (callKey.equals(lastIncomingCallKey) && (now - lastIncomingCallTime < 12000)) return;
+
+                  // t = 0: Immediately wake screen and persist pending call before any delay
+                  wakeScreen(appCtx);
+                  MainActivity.persistPendingCallStatic(appCtx, safeName, safeNrp, safeType, safeId, "");
+
+                  KeyguardManager km = (KeyguardManager) appCtx.getSystemService(Context.KEYGUARD_SERVICE);
+                  PowerManager pm = (PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
+                  boolean isScreenLockedOrOff = (km != null && km.isKeyguardLocked()) || (pm != null && !pm.isInteractive());
+                  boolean shouldDelay = !MainActivity.isAppInForeground || isScreenLockedOrOff;
+
+                  if (shouldDelay) {
+                      // Do not reset the 5-second countdown if retries arrive for the same pending call
+                      if (callKey.equals(pendingIncomingCallKey) && pendingIncomingCallRunnable != null) {
+                          return;
+                      }
+                      long elapsedSinceFirstSeen = (callKey.equals(pendingIncomingCallKey) && pendingIncomingFirstSeenAt > 0L)
+                              ? (now - pendingIncomingFirstSeenAt)
+                              : 0L;
+                      if (elapsedSinceFirstSeen < INCOMING_WAKE_DELAY_MS) {
+                          long remainingMs = INCOMING_WAKE_DELAY_MS - elapsedSinceFirstSeen;
+                          cancelPendingIncomingCall();
+                          pendingIncomingCallKey = callKey;
+                          pendingIncomingFirstSeenAt = (elapsedSinceFirstSeen > 0L) ? (now - elapsedSinceFirstSeen) : now;
+                          pendingIncomingCallRunnable = new Runnable() {
+                              @Override
+                              public void run() {
+                                  synchronized (MyFirebaseMessagingService.class) {
+                                      if (!callKey.equals(pendingIncomingCallKey)) return;
+                                      pendingIncomingCallRunnable = null;
+                                      pendingIncomingCallKey = "";
+                                      pendingIncomingFirstSeenAt = 0L;
+                                      long fireNow = System.currentTimeMillis();
+                                      if (fireNow - lastHandledCallTime < 6000) return;
+                                      if (MainActivity.isOutgoingCallActive(safeNrp)) return;
+                                      if (callKey.equals(lastIncomingCallKey) && (fireNow - lastIncomingCallTime < 12000)) return;
+                                      lastIncomingCallKey = callKey;
+                                      lastIncomingCallTime = fireNow;
+                                      wakeScreen(appCtx);
+                                      startCallRingtone(appCtx);
+                                      CallConnectionService.signalSystemIncomingCall(appCtx, safeName, safeNrp, safeType);
+                                      showIncomingCallUiOnly(appCtx, safeName, safeNrp, safeType, safeId);
+                                  }
+                              }
+                          };
+                          ringtoneHandler.postDelayed(pendingIncomingCallRunnable, remainingMs);
+                          return;
+                      }
+                  }
+
+                  cancelPendingIncomingCall();
                   lastIncomingCallKey = callKey;
                   lastIncomingCallTime = now;
 
-                  wakeScreen(ctx);
-                  startCallRingtone(ctx);
-                  CallConnectionService.signalSystemIncomingCall(ctx, safeName, safeNrp, safeType);
-                  showIncomingCallUiOnly(ctx, safeName, safeNrp, safeType, safeId);
+                  startCallRingtone(appCtx);
+                  CallConnectionService.signalSystemIncomingCall(appCtx, safeName, safeNrp, safeType);
+                  showIncomingCallUiOnly(appCtx, safeName, safeNrp, safeType, safeId);
               }
 
               private void showIncomingMessageNotification(String senderName, String senderNrp, String preview) {
