@@ -456,6 +456,10 @@ export class P2PManager {
   private connectGuardTimer: any = null;
   private heartbeatInterval: any = null;
   private peerReconnectAttempts: number = 0;
+  private isPullingSupabaseMessages: boolean = false;
+  private lastSupabasePullAt: number = 0;
+  private supabaseSyncInterval: any = null;
+  private pendingBroadcastDeleteTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -1647,6 +1651,7 @@ export class P2PManager {
         this.startFirestoreListeners();
       }
       this.flushOutboxQueue();
+      void this.pullPendingMessagesFromSupabase(true);
     } catch (e) {
       console.info('Supabase refresh warning:', e);
     } finally {
@@ -1660,6 +1665,12 @@ export class P2PManager {
       clearTimeout(this.firestoreCallsReconnectTimer);
       this.firestoreCallsReconnectTimer = null;
     }
+    if (this.supabaseSyncInterval) {
+      clearInterval(this.supabaseSyncInterval);
+      this.supabaseSyncInterval = null;
+    }
+    this.pendingBroadcastDeleteTimers.forEach((timer) => clearTimeout(timer));
+    this.pendingBroadcastDeleteTimers.clear();
     this.firestoreIncomingCallsUnsub = null;
     this.stopDirectoryListeners();
     this.isFirestoreSignalingActive = false;
@@ -1679,6 +1690,7 @@ export class P2PManager {
         this.onConnectionStatusCallback?.(status);
         if (status === 'connected') {
           this.flushOutboxQueue();
+          void this.pullPendingMessagesFromSupabase(true);
         }
       },
       onCallSignal: (payload) => {
@@ -1700,7 +1712,7 @@ export class P2PManager {
           const toNrp = normalizeNrp(payload?.toNrp || '');
           if (toNrp !== this.myNrp) return;
           const docId = String(payload?.docId || payload?.msgId || `sb_${Date.now()}`);
-          void this.processFirestoreMessageDoc(docId, payload).catch((procErr) => {
+          void this.processFirestoreMessageDoc(docId, payload, false).catch((procErr) => {
             console.info('Error processing Supabase chat_message:', docId, procErr);
           });
         } catch (err) {
@@ -1734,14 +1746,129 @@ export class P2PManager {
         } catch {}
       },
     });
+
+    // Tarik pesan yang tertunda di tabel `messages` Supabase saat aplikasi dibuka
+    void this.pullPendingMessagesFromSupabase(true);
+
+    // Sinkronisasi cadangan periodik saat aplikasi terbuka & online
+    if (!this.supabaseSyncInterval) {
+      this.supabaseSyncInterval = setInterval(() => {
+        if (
+          this.myNrp &&
+          (typeof navigator === 'undefined' || navigator.onLine !== false) &&
+          (typeof document === 'undefined' || document.visibilityState === 'visible')
+        ) {
+          void this.pullPendingMessagesFromSupabase(false);
+        }
+      }, 12000);
+    }
   }
 
-  private async deleteFirestoreMessageDoc(_docId: string): Promise<void> {
-    // No-op: Supabase Realtime Broadcast messages are ephemeral (history lives in localStorage)
+  public async pullPendingMessagesFromSupabase(force: boolean = false): Promise<void> {
+    if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (this.isPullingSupabaseMessages) return;
+
+    const now = Date.now();
+    if (!force && now - this.lastSupabasePullAt < 1500) return;
+
+    this.isPullingSupabaseMessages = true;
+    this.lastSupabasePullAt = now;
+    try {
+      const rows = await supabaseSignaling.fetchPendingMessages(this.myNrp);
+      if (!rows || rows.length === 0) return;
+
+      const chunkRows = rows.filter((r) => r.packet_type === 'FILE_CHUNK');
+      const messageRows = rows.filter((r) => r.packet_type !== 'FILE_CHUNK');
+      const immediateDeleteIds: string[] = [];
+
+      // Muat potongan file terlebih dahulu agar reassembly pesan dokumen langsung menemukan semua chunk
+      for (const row of chunkRows) {
+        const payload = row.payload;
+        if (payload && typeof payload === 'object') {
+          const fileId = String(payload.fileId || '').trim();
+          const chunkIndex = Number(payload.chunkIndex);
+          if (fileId && Number.isInteger(chunkIndex)) {
+            const key = `${fileId}_c_${chunkIndex}`;
+            this.receivedFileChunks.set(key, payload);
+            if (this.receivedFileChunks.size > 400) {
+              const firstKey = this.receivedFileChunks.keys().next().value;
+              if (firstKey) this.receivedFileChunks.delete(firstKey);
+            }
+          }
+        }
+        immediateDeleteIds.push(row.id);
+      }
+
+      if (immediateDeleteIds.length > 0) {
+        void supabaseSignaling.deletePendingMessages(immediateDeleteIds);
+      }
+
+      const duplicateIds: string[] = [];
+      for (const row of messageRows) {
+        const payload = row.payload && typeof row.payload === 'object' ? row.payload : null;
+        if (!payload) {
+          duplicateIds.push(row.id);
+          continue;
+        }
+        const alreadyHandledDoc = this.processedFirestoreDocIds.has(row.id);
+        const alreadyHandledMsg =
+          payload.packetType === 'WAU_CHAT' &&
+          typeof payload.msgId === 'string' &&
+          this.processedMsgIds.has(payload.msgId);
+
+        if (alreadyHandledDoc || alreadyHandledMsg) {
+          duplicateIds.push(row.id);
+          continue;
+        }
+
+        await this.processFirestoreMessageDoc(row.id, { ...payload, docId: row.id }, true);
+      }
+
+      if (duplicateIds.length > 0) {
+        void supabaseSignaling.deletePendingMessages(duplicateIds);
+      }
+    } catch (err) {
+      console.info('Gagal menarik pesan tertunda dari Supabase:', err);
+    } finally {
+      this.isPullingSupabaseMessages = false;
+    }
   }
 
-  private async processFirestoreMessageDoc(docId: string, data: any): Promise<void> {
-    if (!data || this.processedFirestoreDocIds.has(docId)) return;
+  private async deleteFirestoreMessageDoc(docId: string, immediate: boolean = false): Promise<void> {
+    const cleanId = String(docId || '').trim();
+    if (!cleanId) return;
+
+    const existingTimer = this.pendingBroadcastDeleteTimers.get(cleanId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      this.pendingBroadcastDeleteTimers.delete(cleanId);
+    }
+
+    if (immediate) {
+      await supabaseSignaling.deletePendingMessage(cleanId);
+      return;
+    }
+
+    // Tunda hapus sebentar untuk jalur broadcast langsung agar upsert pengirim selesai lebih dulu
+    const timer = setTimeout(() => {
+      this.pendingBroadcastDeleteTimers.delete(cleanId);
+      void supabaseSignaling.deletePendingMessage(cleanId);
+    }, 1800);
+    this.pendingBroadcastDeleteTimers.set(cleanId, timer);
+  }
+
+  private async processFirestoreMessageDoc(
+    docId: string,
+    data: any,
+    fromSupabaseTable: boolean = false
+  ): Promise<void> {
+    if (!data || this.processedFirestoreDocIds.has(docId)) {
+      if (fromSupabaseTable && docId) {
+        void this.deleteFirestoreMessageDoc(docId, true);
+      }
+      return;
+    }
     this.processedFirestoreDocIds.add(docId);
     if (this.processedFirestoreDocIds.size > 500) {
       const first = this.processedFirestoreDocIds.values().next().value;
@@ -1940,8 +2067,8 @@ export class P2PManager {
         });
       }
     } finally {
-      // Automatically delete message document from Firestore once processed (or safely skipped)
-      void this.deleteFirestoreMessageDoc(docId);
+      // Hapus pesan sementara dari tabel `messages` Supabase setelah berhasil diproses
+      void this.deleteFirestoreMessageDoc(docId, fromSupabaseTable);
     }
   }
 
@@ -2092,14 +2219,28 @@ export class P2PManager {
     }
 
     try {
-      const res = await supabaseSignaling.broadcast('chat_message', docData, 8000);
-      if (res.ok) {
+      const [dbRes, broadcastRes] = await Promise.all([
+        supabaseSignaling.savePendingMessage({
+          id: safeId,
+          msg_id: String(docData.msgId || safeId),
+          packet_type: opts.packetType,
+          from_nrp: this.myNrp,
+          to_nrp: cleanTarget,
+          payload: docData,
+          created_at: docData.createdAt,
+        }),
+        supabaseSignaling.broadcast('chat_message', docData, 8000),
+      ]);
+      if (dbRes.ok || broadcastRes.ok) {
         return { ok: true };
       }
-      return { ok: false, error: res.error || 'Gagal mengirim pesan melalui Supabase Realtime.' };
+      return {
+        ok: false,
+        error: dbRes.error || broadcastRes.error || 'Gagal mengirim pesan melalui Supabase.',
+      };
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error);
-      console.info('Supabase chat_message broadcast failed:', errMsg);
+      console.info('Supabase chat_message send failed:', errMsg);
       return { ok: false, error: errMsg };
     }
   }
@@ -5259,22 +5400,32 @@ export class P2PManager {
         const sliceBuffer = await file.slice(start, end).arrayBuffer();
         const encryptedChunk = await encryptBinaryChunk(aesKey, new Uint8Array(sliceBuffer));
 
-        const res = await supabaseSignaling.broadcast(
-          'file_chunk',
-          {
-            fileId,
-            chunkIndex,
-            totalChunks,
-            fromNrp: this.myNrp,
-            toNrp: cleanNrp,
-            iv: encryptedChunk.iv,
-            data: encryptedChunk.ciphertext,
-            createdAt: Date.now(),
-          },
-          8000
-        );
-        if (!res.ok) {
-          throw new Error(res.error || 'Gagal mengirim potongan lampiran melalui Supabase Realtime.');
+        const chunkPayload = {
+          fileId,
+          chunkIndex,
+          totalChunks,
+          fromNrp: this.myNrp,
+          toNrp: cleanNrp,
+          iv: encryptedChunk.iv,
+          data: encryptedChunk.ciphertext,
+          createdAt: Date.now(),
+        };
+        const [dbChunkRes, res] = await Promise.all([
+          supabaseSignaling.savePendingMessage({
+            id: `${fileId}_c_${chunkIndex}`.slice(0, 140),
+            msg_id: msgId,
+            packet_type: 'FILE_CHUNK',
+            from_nrp: this.myNrp,
+            to_nrp: cleanNrp,
+            payload: chunkPayload,
+            created_at: chunkPayload.createdAt,
+          }),
+          supabaseSignaling.broadcast('file_chunk', chunkPayload, 8000),
+        ]);
+        if (!dbChunkRes.ok && !res.ok) {
+          throw new Error(
+            dbChunkRes.error || res.error || 'Gagal mengirim potongan lampiran melalui Supabase.'
+          );
         }
 
         const pct = Math.round(((chunkIndex + 1) / totalChunks) * 100);

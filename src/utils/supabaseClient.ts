@@ -270,6 +270,107 @@ class SupabaseSignalingClient {
       this.channel = null;
     }
   }
+
+  public async savePendingMessage(row: {
+    id: string;
+    msg_id: string;
+    packet_type: string;
+    from_nrp: string;
+    to_nrp: string;
+    payload: Record<string, any>;
+    created_at: number;
+  }): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const cleanId = String(row.id || '').trim().slice(0, 140);
+      const cleanFrom = String(row.from_nrp || '').replace(/\D/g, '').slice(0, 6);
+      const cleanTo = String(row.to_nrp || '').replace(/\D/g, '').slice(0, 6);
+      if (!cleanId || cleanFrom.length !== 6 || cleanTo.length !== 6) {
+        return { ok: false, error: 'Parameter pesan Supabase tidak valid.' };
+      }
+
+      const { error } = await supabase.from('messages').upsert(
+        {
+          id: cleanId,
+          msg_id: String(row.msg_id || cleanId).slice(0, 140),
+          packet_type: String(row.packet_type || 'WAU_CHAT').slice(0, 32),
+          from_nrp: cleanFrom,
+          to_nrp: cleanTo,
+          payload: row.payload,
+          created_at:
+            typeof row.created_at === 'number' && Number.isFinite(row.created_at)
+              ? Math.trunc(row.created_at)
+              : Date.now(),
+        },
+        { onConflict: 'id' }
+      );
+
+      if (error) {
+        return { ok: false, error: error.message || 'Gagal menyimpan pesan ke tabel messages.' };
+      }
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: msg };
+    }
+  }
+
+  public async fetchPendingMessages(toNrp: string): Promise<
+    Array<{
+      id: string;
+      msg_id: string;
+      packet_type: string;
+      from_nrp: string;
+      to_nrp: string;
+      payload: Record<string, any>;
+      created_at: number;
+    }>
+  > {
+    try {
+      const cleanTo = String(toNrp || '').replace(/\D/g, '').slice(0, 6);
+      if (cleanTo.length !== 6) return [];
+
+      const { data, error } = await supabase
+        .from('messages')
+        .select('id, msg_id, packet_type, from_nrp, to_nrp, payload, created_at')
+        .eq('to_nrp', cleanTo)
+        .order('created_at', { ascending: true })
+        .limit(500);
+
+      if (error || !Array.isArray(data)) {
+        return [];
+      }
+      return data as Array<{
+        id: string;
+        msg_id: string;
+        packet_type: string;
+        from_nrp: string;
+        to_nrp: string;
+        payload: Record<string, any>;
+        created_at: number;
+      }>;
+    } catch {
+      return [];
+    }
+  }
+
+  public async deletePendingMessage(id: string): Promise<void> {
+    try {
+      const cleanId = String(id || '').trim();
+      if (!cleanId) return;
+      await supabase.from('messages').delete().eq('id', cleanId);
+    } catch {}
+  }
+
+  public async deletePendingMessages(ids: string[]): Promise<void> {
+    try {
+      const cleanIds = ids.map((id) => String(id || '').trim()).filter(Boolean);
+      if (cleanIds.length === 0) return;
+      for (let i = 0; i < cleanIds.length; i += 100) {
+        const batch = cleanIds.slice(i, i + 100);
+        await supabase.from('messages').delete().in('id', batch);
+      }
+    } catch {}
+  }
 }
 
 export const supabaseSignaling = new SupabaseSignalingClient();

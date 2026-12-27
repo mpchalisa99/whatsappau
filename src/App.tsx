@@ -862,6 +862,13 @@ export default function App() {
     registerFcmToken(currentUserId);
     p2pManager.initialize(currentUserId, currentUserRef.current, {
       onMessage: (peerNrp, message) => {
+        const alreadyStored = (messagesMapRef.current[peerNrp] || []).some(
+          (m) => m.id === message.id
+        );
+        if (alreadyStored) {
+          return;
+        }
+
         // Exit standby immediately on incoming chat message
         exitStandbyRef.current();
 
@@ -879,9 +886,10 @@ export default function App() {
           if (existing.some((m) => m.id === storedMessage.id)) {
             return prev;
           }
+          const nextList = [...existing, storedMessage].sort((a, b) => a.timestamp - b.timestamp);
           return {
             ...prev,
-            [peerNrp]: [...existing, storedMessage],
+            [peerNrp]: nextList,
           };
         });
 
@@ -894,14 +902,15 @@ export default function App() {
         setChats((prev) => {
           const exists = prev.find((c) => c.id === peerNrp);
           if (exists) {
+            const isNewer = message.timestamp >= (exists.lastMessageTime || 0);
             return prev.map((c) =>
               c.id === peerNrp
                 ? {
                     ...c,
-                    lastMessage: previewText,
-                    lastMessageTime: message.timestamp,
-                    lastSenderId: peerNrp,
-                    lastMessageType: message.type,
+                    lastMessage: isNewer ? previewText : c.lastMessage,
+                    lastMessageTime: isNewer ? message.timestamp : c.lastMessageTime,
+                    lastSenderId: isNewer ? peerNrp : c.lastSenderId,
+                    lastMessageType: isNewer ? message.type : c.lastMessageType,
                     unreadCount: isViewing ? 0 : c.unreadCount + 1,
                     isOnline: true,
                   }
