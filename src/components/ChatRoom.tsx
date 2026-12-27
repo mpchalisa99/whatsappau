@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Video,
   Phone,
+  PhoneMissed,
   Paperclip,
   Smile,
   Mic,
@@ -372,6 +373,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     if (msg.type === 'voice') return `Pesan Suara (${msg.duration || 0}s)`;
     if (msg.type === 'document') return msg.fileName || 'Dokumen';
     if (msg.type === 'location') return 'Lokasi GPS';
+    if (msg.type === 'missed_call') return msg.text || 'Panggilan tak terjawab';
     return msg.text;
   };
 
@@ -1778,6 +1780,40 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           const isMe = msg.senderId === 'ME' || msg.senderId === currentUser.id;
           const isSelected = selectedMessage?.id === msg.id;
           const isHighlighted = highlightedMsgId === msg.id;
+
+          if (msg.type === 'missed_call') {
+            const isVideoMissed = msg.callType === 'video' || msg.text.toLowerCase().includes('video');
+            const timeStr = new Date(
+              typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp)
+                ? msg.timestamp
+                : Date.now()
+            ).toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+              hour12: false,
+            });
+            return (
+              <div
+                key={msg.id}
+                id={`msg-${msg.id}`}
+                className="flex justify-center my-1.5"
+              >
+                <div
+                  className={`flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs shadow-xs border ${
+                    darkMode
+                      ? 'bg-[#182229] border-[#2A3942] text-gray-200'
+                      : 'bg-white border-gray-200 text-gray-700'
+                  }`}
+                >
+                  <PhoneMissed className="w-3.5 h-3.5 text-red-400 flex-shrink-0" />
+                  <span className="font-medium">
+                    {msg.text || (isVideoMissed ? 'Panggilan video tak terjawab' : 'Panggilan suara tak terjawab')}
+                  </span>
+                  <span className="text-[10px] text-gray-400 tabular-nums">{timeStr}</span>
+                </div>
+              </div>
+            );
+          }
 
           return (
             <div

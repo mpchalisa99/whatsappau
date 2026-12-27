@@ -11,7 +11,14 @@ export interface UserProfile {
   searchKey?: string;
 }
 
-export type MessageType = 'text' | 'image' | 'voice' | 'document' | 'location' | 'contact';
+export type MessageType =
+  | 'text'
+  | 'image'
+  | 'voice'
+  | 'document'
+  | 'location'
+  | 'contact'
+  | 'missed_call';
 
 export interface MessageReaction {
   emoji: string;
@@ -38,6 +45,7 @@ export interface Message {
   duration?: number; // for voice note in seconds
   location?: { lat: number; lng: number; address: string };
   contact?: { name: string; phone: string; unit: string };
+  callType?: 'voice' | 'video';
   status: 'sent' | 'delivered' | 'read' | 'failed';
   errorText?: string;
   replyTo?: {

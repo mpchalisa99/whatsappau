@@ -1,6 +1,6 @@
 import Peer, { DataConnection, MediaConnection } from 'peerjs';
 import masterNrp from '../data/masterNrp.json';
-import { UserProfile, Message, CallAction, StatusStory, CallParticipant } from '../types';
+import { UserProfile, Message, CallAction, StatusStory, CallParticipant, CallRecord } from '../types';
 import {
   derivePairAesKey,
   encryptMessage,
@@ -451,6 +451,11 @@ export class P2PManager {
   private onCallStatusLogCallback?: (message: string) => void;
   private onCallTypeChangedCallback?: (callType: 'voice' | 'video') => void;
   private onCallPeersChangedCallback?: (peers: CallParticipant[]) => void;
+  private onMissedCallCallback?: (
+    peerNrp: string,
+    record: CallRecord,
+    chatMessage: Message
+  ) => void;
 
   private retryTimer: any = null;
   private connectGuardTimer: any = null;
@@ -460,6 +465,7 @@ export class P2PManager {
   private lastSupabasePullAt: number = 0;
   private supabaseSyncInterval: any = null;
   private pendingBroadcastDeleteTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
+  private reportedMissedCallIds: Set<string> = new Set();
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -1380,6 +1386,7 @@ export class P2PManager {
       onCallStatusLog?: (message: string) => void;
       onCallTypeChanged?: (callType: 'voice' | 'video') => void;
       onCallPeersChanged?: (peers: CallParticipant[]) => void;
+      onMissedCall?: (peerNrp: string, record: CallRecord, chatMessage: Message) => void;
     }
   ) {
     this.myNrp = normalizeNrp(nrp);
@@ -1408,6 +1415,7 @@ export class P2PManager {
     this.onCallStatusLogCallback = callbacks.onCallStatusLog;
     this.onCallTypeChangedCallback = callbacks.onCallTypeChanged;
     this.onCallPeersChangedCallback = callbacks.onCallPeersChanged;
+    this.onMissedCallCallback = callbacks.onMissedCall;
 
     this.ensureRemoteAudioElement();
     this.startFirestoreListeners();
@@ -1832,7 +1840,8 @@ export class P2PManager {
 
         const alreadyHandledDoc = this.processedFirestoreDocIds.has(row.id);
         const alreadyHandledMsg =
-          mergedPayload.packetType === 'WAU_CHAT' &&
+          (mergedPayload.packetType === 'WAU_CHAT' ||
+            mergedPayload.packetType === 'WAU_MISSED_CALL') &&
           typeof mergedPayload.msgId === 'string' &&
           this.processedMsgIds.has(mergedPayload.msgId);
 
@@ -2077,6 +2086,82 @@ export class P2PManager {
         return;
       }
 
+      if (packetType === 'WAU_MISSED_CALL') {
+        const effectiveMsgId = String(data.msgId || docId || `missed_${Date.now()}`);
+        if (this.processedMsgIds.has(effectiveMsgId)) {
+          return;
+        }
+        this.processedMsgIds.add(effectiveMsgId);
+        if (this.processedMsgIds.size > 500) {
+          const first = this.processedMsgIds.values().next().value;
+          if (first) this.processedMsgIds.delete(first);
+        }
+
+        const callType: 'voice' | 'video' =
+          data.callType === 'video' || data.msgType === 'video' ? 'video' : 'voice';
+        const safeTimestamp =
+          typeof data.timestamp === 'number' && Number.isFinite(data.timestamp)
+            ? data.timestamp
+            : typeof data.createdAt === 'number' && Number.isFinite(data.createdAt)
+            ? data.createdAt
+            : Date.now();
+        const resolvedName =
+          data.senderName || MASTER_NRP_MAP[peerNrp] || `Prajurit (${peerNrp})`;
+        const resolvedRank = data.rank || 'Prajurit AU';
+        const resolvedUnit = data.unit || 'Satuan AU';
+        const resolvedAvatar = data.avatar || '';
+        const label =
+          callType === 'video'
+            ? 'Panggilan video tak terjawab'
+            : 'Panggilan suara tak terjawab';
+
+        const missedRecord: CallRecord = {
+          id: `missed-${effectiveMsgId}`,
+          peerId: peerNrp,
+          name: resolvedName,
+          rank: resolvedRank,
+          avatar: resolvedAvatar,
+          type: callType,
+          direction: 'missed',
+          status: 'missed',
+          timestamp: safeTimestamp,
+          durationSec: 0,
+        };
+
+        const missedMsg: Message = {
+          id: effectiveMsgId,
+          chatId: peerNrp,
+          senderId: peerNrp,
+          senderName: resolvedName,
+          text: label,
+          timestamp: safeTimestamp,
+          type: 'missed_call',
+          callType,
+          status: 'delivered',
+        };
+
+        this.onMissedCallCallback?.(peerNrp, missedRecord, missedMsg);
+
+        // Munculkan notifikasi HP (native Android bridge & fallback Web Notification)
+        try {
+          (window as any).AndroidBridge?.onIncomingMessage?.(resolvedName, peerNrp, label);
+        } catch {}
+        try {
+          if (
+            typeof Notification !== 'undefined' &&
+            Notification.permission === 'granted' &&
+            typeof document !== 'undefined' &&
+            document.visibilityState !== 'visible'
+          ) {
+            new Notification(resolvedName, {
+              body: label,
+              tag: `waau-missed-${effectiveMsgId}`,
+            });
+          }
+        } catch {}
+        return;
+      }
+
       if (packetType === 'WAU_STATUS' && data.statusPayload && this.onStatusReceivedCallback) {
         const st = data.statusPayload;
         this.onStatusReceivedCallback({
@@ -2111,10 +2196,12 @@ export class P2PManager {
         | 'WAU_READ'
         | 'WAU_ACK'
         | 'WAU_DISAPPEARING'
-        | 'WAU_STATUS';
+        | 'WAU_STATUS'
+        | 'WAU_MISSED_CALL';
       iv?: string;
       data?: string;
       msgType?: string;
+      callType?: 'voice' | 'video';
       timestamp?: number;
       senderName?: string;
       rank?: string;
@@ -2174,6 +2261,7 @@ export class P2PManager {
     if (opts.iv) docData.iv = opts.iv.slice(0, 256);
     if (opts.data && opts.data.length <= 195000) docData.data = opts.data;
     if (opts.msgType) docData.msgType = String(opts.msgType).slice(0, 32);
+    if (opts.callType) docData.callType = opts.callType;
 
     if (opts.replyTo && opts.replyTo.id) {
       docData.replyTo = {
@@ -6036,6 +6124,22 @@ export class P2PManager {
         }, delayMs);
         this.callRetryTimers.push(timer);
       });
+
+      // Timeout 45 detik jika lawan tidak mengangkat / sedang offline -> kirim laporan Panggilan Tak Terjawab
+      const unansweredTimeout = setTimeout(() => {
+        if (
+          !this.isEndingCall &&
+          this.activeFirestoreCallId === callId &&
+          this.firestoreCallRole === 'caller' &&
+          !this.callAnsweredAt &&
+          !this.isMediaActuallyConnected
+        ) {
+          void this.reportMissedCall(cleanNrp, type, Date.now(), callId);
+          void this.sendCallSignal(cleanNrp, 'HANGUP');
+          this.onCallSignalCallback?.(cleanNrp, 'HANGUP');
+        }
+      }, 45000);
+      this.callRetryTimers.push(unansweredTimeout);
     } catch (error) {
       const msg = error instanceof Error ? `${error.name ? error.name + ': ' : ''}${error.message}` : String(error);
       console.error('Failed sending Supabase LiveKit call trigger:', msg);
@@ -7259,14 +7363,67 @@ export class P2PManager {
     return { ok: true };
   }
 
+  public async reportMissedCall(
+    targetNrp: string,
+    callType: 'voice' | 'video',
+    timestamp?: number,
+    callIdOverride?: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const cleanTarget = normalizeNrp(targetNrp);
+    if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp) || !/^[0-9]{6}$/.test(cleanTarget)) {
+      return { ok: false, error: 'NRP pemanggil atau tujuan tidak valid.' };
+    }
+    const dedupKey = (callIdOverride || `${cleanTarget}_${Math.floor(Date.now() / 4000)}`).trim();
+    if (this.reportedMissedCallIds.has(dedupKey)) {
+      return { ok: true };
+    }
+    this.reportedMissedCallIds.add(dedupKey);
+    if (this.reportedMissedCallIds.size > 100) {
+      const first = this.reportedMissedCallIds.values().next().value;
+      if (first) this.reportedMissedCallIds.delete(first);
+    }
+
+    const ts =
+      typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : Date.now();
+    const compactAvatar =
+      this.myProfile?.avatar && this.myProfile.avatar.length < 16000
+        ? this.myProfile.avatar
+        : undefined;
+    const msgId = `missed_${(callIdOverride || `${this.myNrp}_${cleanTarget}_${ts}`).replace(/[^a-zA-Z0-9_-]/g, '')}`.slice(0, 120);
+
+    return this.writeFirestoreMessagePacket(cleanTarget, {
+      msgId,
+      packetType: 'WAU_MISSED_CALL',
+      msgType: callType,
+      callType,
+      timestamp: ts,
+      senderName: this.myProfile?.name || MASTER_NRP_MAP[this.myNrp] || `Prajurit (${this.myNrp})`,
+      rank: this.myProfile?.rank || 'Prajurit AU',
+      unit: this.myProfile?.unit || 'Satuan AU',
+      avatar: compactAvatar,
+    });
+  }
+
   hangup(peerNrp: string) {
     const cleanNrp = normalizeNrp(peerNrp);
+    const shouldReportMissed =
+      this.firestoreCallRole === 'caller' &&
+      !this.callAnsweredAt &&
+      !this.isMediaActuallyConnected &&
+      Boolean(cleanNrp);
+    const missedCallType = this.activeFirestoreCallType;
+    const missedCallId = this.activeFirestoreCallId;
+
     this.isEndingCall = true;
     this.answerRecoveryRunId++;
     clearPendingCallFromStorage();
     void livekitManager.disconnect();
     this.stopAllCallAudioAndNativeUi();
     void this.sendCallSignal(cleanNrp, 'HANGUP');
+
+    if (shouldReportMissed) {
+      void this.reportMissedCall(cleanNrp, missedCallType, Date.now(), missedCallId || undefined);
+    }
 
     // Hang up & clean any extra mesh sessions too
     for (const sess of this.extraMeshPeers.values()) {

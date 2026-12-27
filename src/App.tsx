@@ -66,6 +66,7 @@ function buildPreviewLabel(msg: Pick<Message, 'type' | 'text' | 'fileName' | 'is
   if (msg.type === 'image') return 'Foto';
   if (msg.type === 'voice') return 'Pesan suara';
   if (msg.type === 'document') return msg.fileName || 'Dokumen';
+  if (msg.type === 'missed_call') return msg.text || 'Panggilan tak terjawab';
   return msg.text;
 }
 
@@ -1099,6 +1100,68 @@ export default function App() {
         setStatuses((prev) => {
           if (prev.some((s) => s.id === incomingStatus.id)) return prev;
           return [incomingStatus, ...prev];
+        });
+      },
+      onMissedCall: (peerNrp, record, missedMsg) => {
+        exitStandbyRef.current();
+
+        setCalls((prev) => {
+          if (prev.some((c) => c.id === record.id)) return prev;
+          return [record, ...prev].sort((a, b) => b.timestamp - a.timestamp);
+        });
+
+        setMessagesMap((prev) => {
+          const existing = prev[peerNrp] || [];
+          if (existing.some((m) => m.id === missedMsg.id)) {
+            return prev;
+          }
+          const nextList = [...existing, missedMsg].sort((a, b) => a.timestamp - b.timestamp);
+          return {
+            ...prev,
+            [peerNrp]: nextList,
+          };
+        });
+
+        const isViewing =
+          activeChatIdRef.current === peerNrp &&
+          (typeof document === 'undefined' || document.visibilityState === 'visible');
+
+        const previewText = buildPreviewLabel(missedMsg);
+        setChats((prev) => {
+          const exists = prev.find((c) => c.id === peerNrp);
+          if (exists) {
+            const isNewer = missedMsg.timestamp >= (exists.lastMessageTime || 0);
+            return prev.map((c) =>
+              c.id === peerNrp
+                ? {
+                    ...c,
+                    name: record.name || c.name,
+                    rank: record.rank || c.rank,
+                    avatar: record.avatar || c.avatar,
+                    lastMessage: isNewer ? previewText : c.lastMessage,
+                    lastMessageTime: isNewer ? missedMsg.timestamp : c.lastMessageTime,
+                    lastSenderId: isNewer ? peerNrp : c.lastSenderId,
+                    lastMessageType: isNewer ? 'missed_call' : c.lastMessageType,
+                    unreadCount: isViewing ? 0 : c.unreadCount + 1,
+                  }
+                : c
+            );
+          }
+          const newChat: Chat = {
+            id: peerNrp,
+            isGroup: false,
+            name: record.name || `Prajurit (${peerNrp})`,
+            rank: record.rank || 'Prajurit AU',
+            unit: 'Satuan AU',
+            avatar: record.avatar || '',
+            lastMessage: previewText,
+            lastMessageTime: missedMsg.timestamp,
+            lastSenderId: peerNrp,
+            lastMessageType: 'missed_call',
+            unreadCount: isViewing ? 0 : 1,
+            isOnline: false,
+          };
+          return [newChat, ...prev];
         });
       },
       onContactDiscovered: (discoveredContact) => {
