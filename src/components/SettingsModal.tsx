@@ -24,6 +24,7 @@ export interface PrivacySettings {
   secureScreen?: boolean;
   idleLockEnabled?: boolean;
   idleLockPin?: string;
+  autoDimStandbyEnabled?: boolean;
 }
 
 interface SettingsModalProps {
@@ -489,6 +490,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   </div>
                 )}
+
+                <div
+                  onClick={() =>
+                    onUpdatePrivacy({
+                      ...privacySettings,
+                      autoDimStandbyEnabled: privacySettings.autoDimStandbyEnabled !== undefined
+                        ? !privacySettings.autoDimStandbyEnabled
+                        : false,
+                    })
+                  }
+                  className={`flex items-center justify-between p-3.5 rounded-xl cursor-pointer transition-colors ${
+                    darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-100'
+                  }`}
+                >
+                  <div className="flex items-center gap-3.5 pr-3">
+                    <Moon className="w-5 h-5 text-[#00A884] flex-shrink-0" />
+                    <div>
+                      <h4 className="text-sm font-semibold">Standby Always-On (5 mnt)</h4>
+                      <p className="text-xs text-gray-400">
+                        Layar redup otomatis setelah 5 menit diam agar aplikasi selalu aktif menerima panggilan &amp; chat
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors flex-shrink-0 ${
+                      (privacySettings.autoDimStandbyEnabled ?? true)
+                        ? 'bg-[#00A884] justify-end'
+                        : 'bg-gray-500 justify-start'
+                    }`}
+                  >
+                    <span className="w-4 h-4 rounded-full bg-white shadow-md" />
+                  </span>
+                </div>
               </>
             )}
 

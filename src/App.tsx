@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { Splash } from './components/Splash';
 import { OnboardingModal } from './components/OnboardingModal';
 import { Header } from './components/Header';
@@ -15,6 +15,7 @@ import { NewChatModal } from './components/NewChatModal';
 import { StarredMessagesModal } from './components/StarredMessagesModal';
 import { LinkedDevicesModal } from './components/LinkedDevicesModal';
 import { PermissionsSetupModal } from './components/PermissionsSetupModal';
+import { StandbyOverlay } from './components/StandbyOverlay';
 import {
   UserProfile,
   Chat,
@@ -106,11 +107,40 @@ export default function App() {
       secureScreen: false,
       idleLockEnabled: false,
       idleLockPin: '',
+      autoDimStandbyEnabled: true,
     })
   );
   const [isIdleLocked, setIsIdleLocked] = useState(false);
   const [idlePinInput, setIdlePinInput] = useState('');
   const [idlePinError, setIdlePinError] = useState('');
+  const [isStandbyActive, setIsStandbyActive] = useState(false);
+  const lastUserInteractionRef = useRef<number>(Date.now());
+  const isStandbyActiveRef = useRef(false);
+  isStandbyActiveRef.current = isStandbyActive;
+
+  const exitStandby = useCallback(() => {
+    lastUserInteractionRef.current = Date.now();
+    if (isStandbyActiveRef.current) {
+      setIsStandbyActive(false);
+    }
+  }, []);
+  const exitStandbyRef = useRef(exitStandby);
+  exitStandbyRef.current = exitStandby;
+
+  const handleToggleAutoDimStandby = useCallback(() => {
+    setPrivacySettings((prev) => {
+      const current = prev.autoDimStandbyEnabled ?? true;
+      const next = !current;
+      if (!next) {
+        setIsStandbyActive(false);
+      }
+      return {
+        ...prev,
+        autoDimStandbyEnabled: next,
+      };
+    });
+  }, []);
+
   const [showPermissionsSetup, setShowPermissionsSetup] = useState<boolean>(() => {
     try {
       return localStorage.getItem('permissions_setup_done') !== 'true';
@@ -354,9 +384,11 @@ export default function App() {
     } catch (e) {}
   }, [privacySettings]);
 
-  // Keep screen awake ONLY while a call is active or ringing (like WhatsApp).
-  // Release WakeLock / FLAG_KEEP_SCREEN_ON on Chat, Contacts, or idle so Android dims/locks normally.
+  // Keep screen awake while a call is active or ringing, OR while in Mode Standby Layar Redup (Always-On).
+  // Release WakeLock / FLAG_KEEP_SCREEN_ON when not in call and not in standby so Android can sleep normally.
   const isCallActiveOrRinging = Boolean(incomingCall || activeCall);
+  const shouldKeepScreenAwake = isCallActiveOrRinging || isStandbyActive;
+
   useEffect(() => {
     let cancelled = false;
 
@@ -400,16 +432,16 @@ export default function App() {
       } catch {}
     };
 
-    if (isCallActiveOrRinging) {
+    if (shouldKeepScreenAwake) {
       void acquireScreenWakeLock();
     } else {
       releaseScreenWakeLock();
     }
 
     const handleWakeVisibility = () => {
-      if (document.visibilityState === 'visible' && isCallActiveOrRinging) {
+      if (document.visibilityState === 'visible' && shouldKeepScreenAwake) {
         void acquireScreenWakeLock();
-      } else if (document.visibilityState !== 'visible' && !isCallActiveOrRinging) {
+      } else if (document.visibilityState !== 'visible' && !shouldKeepScreenAwake) {
         releaseScreenWakeLock();
       }
     };
@@ -418,15 +450,18 @@ export default function App() {
     return () => {
       cancelled = true;
       document.removeEventListener('visibilitychange', handleWakeVisibility);
-      if (!isCallActiveOrRinging) {
+      if (!shouldKeepScreenAwake) {
         releaseScreenWakeLock();
       }
     };
-  }, [isCallActiveOrRinging]);
+  }, [shouldKeepScreenAwake]);
 
-  // Track last interaction timestamp for optional 5-minute idle privacy lock
+  // Track user activity and 5-minute idle detection for:
+  // 1) Mode Standby Layar Redup (Always-On Auto-Dim 5 Menit)
+  // 2) Optional 5-Minute Idle Privacy Lock
   useEffect(() => {
-    const IDLE_LOCK_MS = 5 * 60 * 1000;
+    const IDLE_LOCK_MS = 5 * 60 * 1000; // 300,000 ms
+    const STANDBY_TIMEOUT_MS = 5 * 60 * 1000; // 300,000 ms
     const LAST_ACTIVITY_KEY = 'wau_last_activity_time';
 
     const readLastActivity = () => {
@@ -478,6 +513,10 @@ export default function App() {
     }
 
     const onUserInteract = () => {
+      lastUserInteractionRef.current = Date.now();
+      if (isStandbyActiveRef.current) {
+        setIsStandbyActive(false);
+      }
       if (!isIdleLocked) {
         touchActivity(false);
       }
@@ -490,6 +529,21 @@ export default function App() {
       }
     };
 
+    // Periodic check every 5 seconds for 5-minute Auto-Dim Standby
+    const standbyCheckTimer = setInterval(() => {
+      const isAutoDimEnabled = privacySettingsRef.current.autoDimStandbyEnabled ?? true;
+      if (!isAutoDimEnabled || incomingCallRef.current || activeCallRef.current) {
+        if (isStandbyActiveRef.current) {
+          setIsStandbyActive(false);
+        }
+        return;
+      }
+      const elapsed = Date.now() - lastUserInteractionRef.current;
+      if (elapsed >= STANDBY_TIMEOUT_MS && !isStandbyActiveRef.current) {
+        setIsStandbyActive(true);
+      }
+    }, 5000);
+
     window.addEventListener('touchstart', onUserInteract, { passive: true });
     window.addEventListener('pointerdown', onUserInteract, { passive: true });
     window.addEventListener('keydown', onUserInteract, { passive: true });
@@ -498,6 +552,7 @@ export default function App() {
     document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
+      clearInterval(standbyCheckTimer);
       window.removeEventListener('touchstart', onUserInteract);
       window.removeEventListener('pointerdown', onUserInteract);
       window.removeEventListener('keydown', onUserInteract);
@@ -711,8 +766,9 @@ export default function App() {
       return;
     }
 
-    // Always dismiss splash immediately so incoming call buttons are never covered
+    // Always dismiss splash and standby immediately so incoming call buttons are never covered
     setShowSplash(false);
+    exitStandby();
 
     const token = ++readyGateTokenRef.current;
     const storedPending = readPendingCallFromStorage();
@@ -806,6 +862,9 @@ export default function App() {
     registerFcmToken(currentUserId);
     p2pManager.initialize(currentUserId, currentUserRef.current, {
       onMessage: (peerNrp, message) => {
+        // Exit standby immediately on incoming chat message
+        exitStandbyRef.current();
+
         const isViewing =
           activeChatIdRef.current === peerNrp &&
           (typeof document === 'undefined' || document.visibilityState === 'visible');
@@ -1073,6 +1132,7 @@ export default function App() {
         setConnectionStatus(status);
       },
       onIncomingCall: (_incomingCallConn, callerNrp, isVideo) => {
+        exitStandbyRef.current();
         const avatarCache = loadStoredJson<Record<string, string>>('wau_contacts_avatars', null, {});
         const contact = contactsRef.current.find((c) => c.id === callerNrp) || {
           id: callerNrp,
@@ -1092,6 +1152,7 @@ export default function App() {
         beginIncomingCallFlow(callerNrp, contact.name, contact.rank, contact.avatar, isVideo);
       },
       onFcmIncomingWake: (callerNrp, callerName, isVideo) => {
+        exitStandbyRef.current();
         const avatarCache = loadStoredJson<Record<string, string>>('wau_contacts_avatars', null, {});
         const contact = contactsRef.current.find((c) => c.id === callerNrp);
         const resolvedName = contact?.name || callerName || `Prajurit (${callerNrp})`;
@@ -1120,6 +1181,7 @@ export default function App() {
         beginIncomingCallFlow(callerNrp, resolvedName, resolvedRank, resolvedAvatar, isVideo, existingCallId);
       },
       onCallSignal: (peerNrp, action) => {
+        exitStandbyRef.current();
         const cleanPeer = normalizeNrp(peerNrp);
         if (action === 'RINGING') {
           setActiveCall((prev) => {
@@ -2067,6 +2129,7 @@ export default function App() {
     ) => {
       const cleanCaller = normalizeNrp(callerNrp || '');
       setShowSplash(false);
+      exitStandbyRef.current();
       setIncomingCall(null);
       nativeDecisionLockRef.current = {
         callerNrp: cleanCaller,
@@ -2274,6 +2337,11 @@ export default function App() {
         darkMode ? 'dark bg-[#0B141A]' : 'bg-[#FFFFFF]'
       }`}
     >
+      {/* Mode Standby Layar Redup (Always-On Auto-Dim 5 Menit) */}
+      {isStandbyActive && !incomingCall && !activeCall && (
+        <StandbyOverlay onWake={exitStandby} />
+      )}
+
       {/* Optional 5-Minute Idle Privacy Lock Overlay (never blocks incoming/active calls) */}
       {isIdleLocked && !incomingCall && !activeCall && (
         <div className="fixed inset-0 z-[80] bg-[#0B141A] flex flex-col items-center justify-center px-6 text-white select-none">
@@ -2590,6 +2658,8 @@ export default function App() {
             <Header
               darkMode={darkMode}
               connectionStatus={connectionStatus}
+              autoDimStandbyEnabled={privacySettings.autoDimStandbyEnabled ?? true}
+              onToggleAutoDimStandby={handleToggleAutoDimStandby}
               searchQuery={searchQuery}
               onSearchChange={setSearchQuery}
               onResetConnection={() => p2pManager.resetConnection()}

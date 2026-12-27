@@ -11,12 +11,15 @@ import {
   CircleDot,
   ArrowLeft,
   X,
+  Moon,
 } from 'lucide-react';
 import { supabaseSignaling } from '../utils/supabaseClient';
 
 interface HeaderProps {
   darkMode: boolean;
   connectionStatus: 'connected' | 'connecting' | 'disconnected';
+  autoDimStandbyEnabled?: boolean;
+  onToggleAutoDimStandby?: () => void;
   searchQuery?: string;
   onSearchChange?: (q: string) => void;
   onResetConnection?: () => void;
@@ -31,6 +34,8 @@ interface HeaderProps {
 export const Header: React.FC<HeaderProps> = ({
   darkMode,
   connectionStatus,
+  autoDimStandbyEnabled = true,
+  onToggleAutoDimStandby,
   searchQuery = '',
   onSearchChange,
   onResetConnection,
@@ -151,6 +156,22 @@ export const Header: React.FC<HeaderProps> = ({
         </span>
         <button
           type="button"
+          onClick={onToggleAutoDimStandby}
+          className={`text-[10px] font-mono font-bold tracking-tight shrink-0 px-1.5 py-0.5 rounded border transition-colors ${
+            autoDimStandbyEnabled
+              ? darkMode
+                ? 'text-[#00A884] bg-[#00A884]/15 border-[#00A884]/35 hover:bg-[#00A884]/25'
+                : 'text-emerald-700 bg-emerald-50 border-emerald-300 hover:bg-emerald-100'
+              : darkMode
+              ? 'text-gray-400 bg-gray-500/15 border-gray-500/35 hover:bg-gray-500/25'
+              : 'text-gray-500 bg-gray-100 border-gray-300 hover:bg-gray-200'
+          }`}
+          title="Standby Always-On (5 mnt): Klik untuk beralih ON/OFF"
+        >
+          {autoDimStandbyEnabled ? 'AO: ON' : 'AO: OFF'}
+        </button>
+        <button
+          type="button"
           onClick={onResetConnection}
           className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-400 hover:text-[#00A884] shrink-0"
           title="Sinkronisasi / Reset Koneksi P2P"
@@ -240,6 +261,27 @@ export const Header: React.FC<HeaderProps> = ({
               >
                 <Star className="w-4 h-4 text-[#00A884]" />
                 <span>Pesan Berbintang</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleAutoDimStandby?.();
+                }}
+                className="w-full text-left px-4 py-2.5 hover:bg-gray-100 dark:hover:bg-[#182229] flex items-center justify-between text-sm"
+              >
+                <div className="flex items-center gap-3">
+                  <Moon className={`w-4 h-4 ${autoDimStandbyEnabled ? 'text-[#00A884]' : 'text-gray-400'}`} />
+                  <span>Standby Always-On (5 mnt)</span>
+                </div>
+                <span
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                    autoDimStandbyEnabled
+                      ? 'bg-[#00A884]/20 text-[#00A884]'
+                      : 'bg-gray-500/20 text-gray-400'
+                  }`}
+                >
+                  {autoDimStandbyEnabled ? 'ON' : 'OFF'}
+                </span>
               </button>
               <button
                 type="button"
