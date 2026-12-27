@@ -1357,7 +1357,15 @@ jobs:
             "appName": "WhatsappAU",
             "webDir": "dist",
             "server": {
-              "androidScheme": "https"
+              "androidScheme": "https",
+              "cleartext": true,
+              "allowNavigation": [
+                "*.livekit.cloud",
+                "*.supabase.co"
+              ]
+            },
+            "android": {
+              "allowMixedContent": true
             },
             "plugins": {
               "SplashScreen": {
@@ -1527,6 +1535,7 @@ jobs:
           app = root.find("application")
           if app is not None:
               app.set(ns + "hardwareAccelerated", "true")
+              app.set(ns + "usesCleartextTraffic", "true")
               existing_activities = {act.get(ns + "name") for act in app.findall("activity")}
               for act in app.findall("activity"):
                   if act.get(ns + "name") in [".MainActivity", "id.mil.tniau.whatsappau.MainActivity"]:
@@ -2737,6 +2746,7 @@ jobs:
                           ws.setAllowFileAccess(true);
                           ws.setAllowContentAccess(true);
                           ws.setMediaPlaybackRequiresUserGesture(false);
+                          ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
                           webView.setLayerType(WebView.LAYER_TYPE_HARDWARE, null);
 
                           webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");

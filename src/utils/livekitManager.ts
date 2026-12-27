@@ -402,51 +402,12 @@ class LiveKitManager {
       );
       if (this.connectEpoch !== myEpoch) return false;
 
-      // Langkah 3: Uji fetch cepat (5s), putuskan room lama jika ada, lalu new Room + room.connect({ autoSubscribe: true })
+      // Langkah 3: Putuskan room lama, uji WebSocket langsung, lalu room.connect({ autoSubscribe: true }) tanpa wrapper timeout
       currentStep = 'Langkah 3 (Menghubungkan ke server suara)';
       let lastStageCode: '3A' | '3B' | '3C' = '3A';
-      let lastStageLabel = 'Uji koneksi & buka WebSocket ke LiveKit';
+      let lastStageLabel = 'Uji WebSocket & buka koneksi ke LiveKit';
       let lastLiveKitErrorMsg = '';
       let lastDisconnectReason: string = '';
-      let timedOut = false;
-
-      // Uji fetch cepat (timeout 5 detik) ke server HTTPS LiveKit sebelum membuka WebSocket
-      const probeHttpsUrl = LIVEKIT_URL.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:');
-      emitStatus(`3A: Uji koneksi server (${probeHttpsUrl})...`);
-      const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      let probeTimedOut = false;
-      const probeTimer = setTimeout(() => {
-        probeTimedOut = true;
-        try {
-          abortCtrl?.abort();
-        } catch {}
-      }, 5000);
-      try {
-        const probeResp = await fetch(probeHttpsUrl, {
-          method: 'GET',
-          cache: 'no-store',
-          signal: abortCtrl?.signal,
-        });
-        if (!probeResp.ok) {
-          throw new Error(`HTTP ${probeResp.status} ${probeResp.statusText}`.trim());
-        }
-      } catch (fetchErr) {
-        if (this.connectEpoch === myEpoch) {
-          this.isConnected = false;
-          this.isConnecting = false;
-          const rawFetchErr = extractLiveKitRawError(fetchErr);
-          const fetchFailMsg = probeTimedOut
-            ? `Gagal di tahap 3A (Uji fetch timeout 5 detik ke ${probeHttpsUrl}): ${rawFetchErr}`
-            : `Gagal di tahap 3A (Uji fetch gagal ke ${probeHttpsUrl}): ${rawFetchErr}`;
-          console.error('LiveKit HTTP probe failed:', fetchFailMsg, fetchErr);
-          emitStatus(fetchFailMsg);
-          this.callbacks.onError?.(fetchFailMsg);
-        }
-        return false;
-      } finally {
-        clearTimeout(probeTimer);
-      }
-      if (this.connectEpoch !== myEpoch) return false;
 
       // Pastikan room lama benar-benar diputus sebelum membuat new Room() baru
       const currentRoom = this.room;
@@ -457,19 +418,90 @@ class LiveKitManager {
       } catch {}
       if (this.connectEpoch !== myEpoch) return false;
 
+      // Uji WebSocket langsung ke LiveKit sebelum room.connect()
+      emitStatus('3A-WS: Membuka WebSocket test ke LiveKit...');
+      const wsProbeResult = await new Promise<{ ok: boolean; detail: string }>((resolve) => {
+        let settled = false;
+        let sawError = false;
+        let testWs: WebSocket | null = null;
+        let guardTimer: ReturnType<typeof setTimeout> | null = null;
+        let errorFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const finish = (ok: boolean, detail: string) => {
+          if (settled) return;
+          settled = true;
+          if (guardTimer) {
+            clearTimeout(guardTimer);
+            guardTimer = null;
+          }
+          if (errorFallbackTimer) {
+            clearTimeout(errorFallbackTimer);
+            errorFallbackTimer = null;
+          }
+          resolve({ ok, detail });
+        };
+
+        try {
+          const wsTestUrl = `${LIVEKIT_URL}/rtc?access_token=${token}&auto_subscribe=1&sdk=js`;
+          testWs = new WebSocket(wsTestUrl);
+
+          guardTimer = setTimeout(() => {
+            const state = testWs ? testWs.readyState : -1;
+            try {
+              testWs?.close();
+            } catch {}
+            finish(false, `WS HANG (readyState=${state}, tidak ada event open/close/error dari WebView)`);
+          }, 12000);
+
+          testWs.onopen = () => {
+            emitStatus('WS OPEN OK');
+            try {
+              testWs?.close(1000, 'WS probe ok');
+            } catch {}
+            finish(true, 'WS OPEN OK');
+          };
+
+          testWs.onerror = (ev) => {
+            sawError = true;
+            const typeInfo = ev?.type || 'error';
+            emitStatus(`WS ERROR (${typeInfo}), menunggu kode close...`);
+            // Give onclose a brief moment to deliver close code & reason
+            errorFallbackTimer = setTimeout(() => {
+              finish(false, `WS ERROR (type=${typeInfo}, readyState=${testWs?.readyState ?? -1})`);
+            }, 400);
+          };
+
+          testWs.onclose = (ev) => {
+            if (!settled) {
+              const reasonText = ev.reason ? `, reason=${ev.reason}` : '';
+              const prefix = sawError ? 'WS ERR+CLOSE' : 'WS CLOSE';
+              finish(false, `${prefix} (code=${ev.code}, clean=${ev.wasClean}${reasonText})`);
+            }
+          };
+        } catch (wsConstructErr) {
+          finish(false, `WS EXCEPTION: ${extractLiveKitRawError(wsConstructErr)}`);
+        }
+      });
+
+      if (this.connectEpoch !== myEpoch) return false;
+
+      if (!wsProbeResult.ok) {
+        this.isConnected = false;
+        this.isConnecting = false;
+        const wsFailMsg = `Gagal di tahap 3A (${wsProbeResult.detail})`;
+        console.error('LiveKit direct WebSocket test failed:', wsFailMsg);
+        emitStatus(wsFailMsg);
+        this.callbacks.onError?.(wsFailMsg);
+        return false;
+      }
+
+      emitStatus('WS OPEN OK · 3A: Buka WebSocket ke LiveKit...');
+
       const room = new Room({
         adaptiveStream: true,
         dynacast: true,
       });
       this.room = room;
-
-      let connectTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
-      const clearConnectTimeout = () => {
-        if (connectTimeoutHandle !== null) {
-          clearTimeout(connectTimeoutHandle);
-          connectTimeoutHandle = null;
-        }
-      };
 
       room.on(RoomEvent.SignalConnected, () => {
         if (this.connectEpoch !== myEpoch) return;
@@ -480,7 +512,6 @@ class LiveKitManager {
 
       room.on(RoomEvent.Connected, () => {
         if (this.connectEpoch !== myEpoch) return;
-        clearConnectTimeout();
         lastStageCode = '3C';
         lastStageLabel = 'TERHUBUNG';
         this.isConnected = true;
@@ -547,7 +578,6 @@ class LiveKitManager {
 
       room.on(RoomEvent.Disconnected, (reason?: DisconnectReason) => {
         if (this.connectEpoch !== myEpoch) return;
-        clearConnectTimeout();
         this.isConnected = false;
         this.isConnecting = false;
         const reasonName =
@@ -555,14 +585,12 @@ class LiveKitManager {
             ? DisconnectReason[reason] || `Kode ${String(reason)}`
             : 'UNKNOWN';
         lastDisconnectReason = reasonName;
-        if (!timedOut) {
-          const disconnectMsg = `Terputus di tahap ${lastStageCode} (${lastStageLabel}) - Alasan: ${reasonName}${
-            lastLiveKitErrorMsg ? ` | ${lastLiveKitErrorMsg}` : ''
-          }`;
-          emitStatus(disconnectMsg);
-          if (reason !== DisconnectReason.CLIENT_INITIATED) {
-            this.callbacks.onError?.(disconnectMsg);
-          }
+        const disconnectMsg = `Terputus di tahap ${lastStageCode} (${lastStageLabel}) - Alasan: ${reasonName}${
+          lastLiveKitErrorMsg ? ` | ${lastLiveKitErrorMsg}` : ''
+        }`;
+        emitStatus(disconnectMsg);
+        if (reason !== DisconnectReason.CLIENT_INITIATED) {
+          this.callbacks.onError?.(disconnectMsg);
         }
         this.clearAllAudioElements();
         this.remoteStreams.clear();
@@ -579,30 +607,10 @@ class LiveKitManager {
         lastStageLabel = 'Buka WebSocket ke LiveKit';
         emitStatus('3A: Buka WebSocket ke LiveKit...');
 
-        connectTimeoutHandle = setTimeout(() => {
-          connectTimeoutHandle = null;
-          if (this.connectEpoch !== myEpoch || this.isConnected) return;
-          timedOut = true;
-          this.isConnected = false;
-          this.isConnecting = false;
-          const details: string[] = [];
-          if (lastLiveKitErrorMsg) details.push(lastLiveKitErrorMsg);
-          if (lastDisconnectReason) details.push(`Disconnect: ${lastDisconnectReason}`);
-          const detailSuffix = details.length > 0 ? ` | ${details.join(' | ')}` : '';
-          const timeoutMsg = `Timeout di tahap ${lastStageCode} (${lastStageLabel}) setelah 30 detik${detailSuffix}`;
-          console.error('LiveKit connect watchdog timeout:', timeoutMsg);
-          emitStatus(timeoutMsg);
-          this.callbacks.onError?.(timeoutMsg);
-          try {
-            void room.disconnect().catch(() => {});
-          } catch {}
-        }, 30000);
-
         await room.connect(LIVEKIT_URL, token, {
           autoSubscribe: true,
         });
       } catch (connectErr) {
-        clearConnectTimeout();
         if (this.connectEpoch === myEpoch) {
           this.isConnected = false;
           this.isConnecting = false;
@@ -610,24 +618,14 @@ class LiveKitManager {
           if (rawErr) {
             lastLiveKitErrorMsg = rawErr;
           }
-          if (timedOut) {
-            const extraErr =
-              rawErr && !rawErr.toLowerCase().includes('client initiated')
-                ? ` | Error asli: ${rawErr}`
-                : '';
-            const timeoutMsg = `Timeout di tahap ${lastStageCode} (${lastStageLabel}) setelah 30 detik${extraErr}`;
-            emitStatus(timeoutMsg);
-            this.callbacks.onError?.(timeoutMsg);
-          } else {
-            const reasonSuffix =
-              lastDisconnectReason && !rawErr.includes(lastDisconnectReason)
-                ? ` (Disconnect: ${lastDisconnectReason})`
-                : '';
-            const formatted = `Gagal di tahap ${lastStageCode} (${lastStageLabel}): ${rawErr}${reasonSuffix}`;
-            console.error('LiveKit room.connect failed:', formatted, connectErr);
-            emitStatus(formatted);
-            this.callbacks.onError?.(formatted);
-          }
+          const reasonSuffix =
+            lastDisconnectReason && !rawErr.includes(lastDisconnectReason)
+              ? ` (Disconnect: ${lastDisconnectReason})`
+              : '';
+          const formatted = `Gagal di tahap ${lastStageCode} (${lastStageLabel}): ${rawErr}${reasonSuffix}`;
+          console.error('LiveKit room.connect failed:', formatted, connectErr);
+          emitStatus(formatted);
+          this.callbacks.onError?.(formatted);
         }
         try {
           room.removeAllListeners();
@@ -638,8 +636,6 @@ class LiveKitManager {
           this.currentRoomName = '';
         }
         return false;
-      } finally {
-        clearConnectTimeout();
       }
 
       if (this.connectEpoch !== myEpoch) {

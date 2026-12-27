@@ -1,0 +1,22 @@
+{
+  "appId": "id.mil.tniau.whatsappau",
+  "appName": "WhatsappAU",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true,
+    "allowNavigation": [
+      "*.livekit.cloud",
+      "*.supabase.co"
+    ]
+  },
+  "android": {
+    "allowMixedContent": true
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 0,
+      "launchAutoHide": true
+    }
+  }
+}
