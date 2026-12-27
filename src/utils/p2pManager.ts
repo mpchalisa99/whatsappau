@@ -17,6 +17,14 @@ import { supabaseSignaling } from './supabaseClient';
 
 export const WAAU_PENDING_CALL_KEY = 'waau_pending_call';
 
+export function buildDeterministicRoomName(nrpA: string, nrpB: string): string {
+  const a = normalizeNrp(nrpA);
+  const b = normalizeNrp(nrpB);
+  if (!a || !b) return '';
+  const [minNrp, maxNrp] = a < b ? [a, b] : [b, a];
+  return `waau-${minNrp}-${maxNrp}`;
+}
+
 export interface PendingCallStorage {
   callId: string;
   roomName: string;
@@ -124,6 +132,31 @@ export function readPendingCallFromStorage(): PendingCallStorage | null {
               callType,
               timestamp: Date.now(),
             };
+          }
+        }
+        if (!fromNative || !fromNative.roomName) {
+          const autoPending = (window as any).__WAAU_AUTO_ANSWER_PENDING__;
+          if (autoPending && typeof autoPending === 'object') {
+            const roomName = String(
+              autoPending.roomName || autoPending.callId || autoPending.roomId || ''
+            ).trim();
+            const callerNrp = normalizeNrp(autoPending.callerNrp || '');
+            const callerName = String(autoPending.callerName || '').trim();
+            const callType: 'voice' | 'video' =
+              String(autoPending.callType || '').toLowerCase() === 'video' ? 'video' : 'voice';
+            if (roomName || callerNrp || callerName) {
+              fromNative = {
+                callId: roomName || fromNative?.roomName || '',
+                roomName: roomName || fromNative?.roomName || '',
+                callerNrp: callerNrp || fromNative?.callerNrp || '',
+                callerName:
+                  callerName ||
+                  fromNative?.callerName ||
+                  (callerNrp ? `Prajurit (${callerNrp})` : 'Panggilan Masuk'),
+                callType: callType || fromNative?.callType || 'voice',
+                timestamp: Date.now(),
+              };
+            }
           }
         }
       } catch {}
@@ -1584,7 +1617,19 @@ export class P2PManager {
     }
 
     // Active call status update (e.g. caller sees callee accepted/rejected/ended, or callee sees caller cancelled/ended)
-    if (this.activeFirestoreCallId && this.activeFirestoreCallId === callId) {
+    const isLiveKitCall =
+      this.isLiveKitSdp(data.offer?.sdp) || this.isLiveKitSdp(data.answer?.sdp);
+    const isFallbackAnsweredForMyOutgoing =
+      this.firestoreCallRole === 'caller' &&
+      callerNrp === this.myNrp &&
+      calleeNrp === normalizeNrp(this.activeCallPeerNrp || '') &&
+      isLiveKitCall &&
+      status === 'answered';
+
+    if (
+      (this.activeFirestoreCallId && this.activeFirestoreCallId === callId) ||
+      isFallbackAnsweredForMyOutgoing
+    ) {
       const peerNrp = callerNrp === this.myNrp ? calleeNrp : callerNrp;
       if (this.isTerminalCallStatus(status)) {
         this.endedFirestoreCallIds.add(callId);
@@ -1608,8 +1653,6 @@ export class P2PManager {
         return;
       }
 
-      const isLiveKitCall =
-        this.isLiveKitSdp(data.offer?.sdp) || this.isLiveKitSdp(data.answer?.sdp);
       if (callerNrp === this.myNrp && isLiveKitCall && status === 'answered') {
         this.hasPeerSignaledCall = true;
         if (!this.callAnsweredAt) {
@@ -5947,70 +5990,73 @@ export class P2PManager {
     return null;
   }
 
+  private readMyNrpFallback(): string {
+    if (this.myNrp && /^[0-9]{6}$/.test(this.myNrp)) return this.myNrp;
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const rawProf =
+          localStorage.getItem('wau_user_profile') ||
+          localStorage.getItem('whatsappau_profile');
+        if (rawProf) {
+          const parsedProf = JSON.parse(rawProf);
+          const id = normalizeNrp(parsedProf?.id || '');
+          if (id) return id;
+        }
+      } catch {}
+    }
+    return normalizeNrp(this.myNrp || '');
+  }
+
   private async retryResolveAndAnswerIncomingCall(
     callerNrpHint: string,
     isVideoHint: boolean
   ): Promise<void> {
     const runId = ++this.answerRecoveryRunId;
-    this.onCallStatusLogCallback?.('Menyambung ulang ke saluran sinyal panggilan...');
-    supabaseSignaling.reconnect();
-    this.startFirestoreListeners();
+    const myIdentity = this.readMyNrpFallback();
+    const stored = readPendingCallFromStorage();
+    const resolvedCaller = normalizeNrp(
+      callerNrpHint ||
+        this.incomingFirestoreCall?.callerNrp ||
+        this.activeCallPeerNrp ||
+        stored?.callerNrp ||
+        ''
+    );
 
-    const deadline = Date.now() + 3000;
-    while (Date.now() < deadline) {
-      if (this.isEndingCall || this.answerRecoveryRunId !== runId) {
-        return;
-      }
-
-      const memRoom = (
+    // Deterministic fallback: never fail with "Panggilan tidak ditemukan"
+    const fallbackRoom =
+      (
         this.incomingFirestoreCall?.callId ||
         this.activeFirestoreCallId ||
         this.activeRoomId ||
+        stored?.roomName ||
+        stored?.callId ||
         ''
-      ).trim();
-      if (memRoom) {
-        const resolvedCaller = normalizeNrp(
-          callerNrpHint || this.incomingFirestoreCall?.callerNrp || this.activeCallPeerNrp || ''
-        );
-        const resolvedVideo =
-          isVideoHint ||
-          this.incomingFirestoreCall?.callType === 'video' ||
-          this.activeFirestoreCallType === 'video';
-        this.answerLiveKitCall(memRoom, resolvedCaller, resolvedVideo);
-        return;
-      }
+      ).trim() || buildDeterministicRoomName(resolvedCaller, myIdentity);
 
-      const stored = readPendingCallFromStorage();
-      const storedRoom = (stored?.roomName || stored?.callId || '').trim();
-      if (storedRoom) {
-        const resolvedCaller = normalizeNrp(callerNrpHint || stored?.callerNrp || '');
-        const resolvedVideo = isVideoHint || stored?.callType === 'video';
-        this.answerLiveKitCall(storedRoom, resolvedCaller, resolvedVideo);
-        return;
-      }
-
-      const foundDoc = this.findMatchingRingDoc(callerNrpHint) || this.findMatchingRingDoc('');
-      if (foundDoc) {
-        const docCallId = (
-          typeof foundDoc.data.callId === 'string' && foundDoc.data.callId.trim()
-            ? foundDoc.data.callId
-            : foundDoc.id
-        ).trim();
-        if (docCallId) {
-          this.answerLiveKitCall(
-            docCallId,
-            normalizeNrp(foundDoc.data.callerNrp || callerNrpHint),
-            foundDoc.data.callType === 'video' || isVideoHint
-          );
-          return;
-        }
-      }
-
-      await new Promise((r) => setTimeout(r, 150));
+    if (fallbackRoom && !this.isEndingCall && this.answerRecoveryRunId === runId) {
+      this.answerLiveKitCall(
+        fallbackRoom,
+        resolvedCaller,
+        isVideoHint || stored?.callType === 'video'
+      );
+      return;
     }
 
-    if (!this.isEndingCall && this.answerRecoveryRunId === runId) {
-      this.onCallErrorCallback?.('Gagal: Panggilan tidak ditemukan');
+    // Reconnect signaling silently if neither callerNrp nor roomName was known yet
+    supabaseSignaling.reconnect();
+    this.startFirestoreListeners();
+    const foundDoc = this.findMatchingRingDoc(resolvedCaller) || this.findMatchingRingDoc('');
+    if (foundDoc && !this.isEndingCall && this.answerRecoveryRunId === runId) {
+      const docCallId = (
+        typeof foundDoc.data.callId === 'string' && foundDoc.data.callId.trim()
+          ? foundDoc.data.callId
+          : foundDoc.id
+      ).trim();
+      const docCaller = normalizeNrp(foundDoc.data.callerNrp || resolvedCaller);
+      const finalRoom = docCallId || buildDeterministicRoomName(docCaller, myIdentity);
+      if (finalRoom) {
+        this.answerLiveKitCall(finalRoom, docCaller, foundDoc.data.callType === 'video' || isVideoHint);
+      }
     }
   }
 
@@ -6188,22 +6234,13 @@ export class P2PManager {
 
     // Read persistent localStorage ("waau_pending_call") & native Intent extras BEFORE dismissing notification
     const storedPending = readPendingCallFromStorage();
+    const myIdentity = this.readMyNrpFallback();
 
     try {
       (window as any).AndroidBridge?.stopRingtone?.();
       (window as any).AndroidBridge?.dismissCallNotification?.();
     } catch (e) {}
 
-    // 1. LiveKit room connection directly using roomName/callId from overrides, memory, localStorage, or native Intent
-    const resolvedCallId = (
-      (callIdOverride && callIdOverride.trim()) ||
-      this.incomingFirestoreCall?.callId ||
-      this.activeFirestoreCallId ||
-      this.activeRoomId ||
-      storedPending?.roomName ||
-      storedPending?.callId ||
-      ''
-    ).trim();
     const resolvedCallerNrp = normalizeNrp(
       callerNrpOverride ||
         this.incomingFirestoreCall?.callerNrp ||
@@ -6211,6 +6248,23 @@ export class P2PManager {
         storedPending?.callerNrp ||
         ''
     );
+
+    // Priority fallback chain for roomName:
+    // a) activeCall / override / memory
+    // b) localStorage('waau_pending_call')
+    // c) native Intent extras (via readPendingCallFromStorage)
+    // d) deterministic roomName: waau-${minNrp}-${maxNrp}
+    const resolvedCallId = (
+      (callIdOverride && callIdOverride.trim()) ||
+      this.incomingFirestoreCall?.callId ||
+      this.activeFirestoreCallId ||
+      this.activeRoomId ||
+      storedPending?.roomName ||
+      storedPending?.callId ||
+      buildDeterministicRoomName(resolvedCallerNrp, myIdentity) ||
+      ''
+    ).trim();
+
     const resolvedIsVideo =
       typeof isVideoOverride === 'boolean'
         ? isVideoOverride
@@ -6220,30 +6274,21 @@ export class P2PManager {
             ? storedPending.callType === 'video'
             : this.activeFirestoreCallType === 'video';
 
+    this.pendingAnswerStream = null;
+
     if (resolvedCallId) {
-      this.pendingAnswerStream = null;
+      savePendingCallToStorage({
+        callId: resolvedCallId,
+        roomName: resolvedCallId,
+        callerNrp: resolvedCallerNrp,
+        callerName: storedPending?.callerName || this.incomingFirestoreCall?.callerName,
+        callType: resolvedIsVideo ? 'video' : 'voice',
+      });
       this.answerLiveKitCall(resolvedCallId, resolvedCallerNrp, resolvedIsVideo);
       return;
     }
 
-    // 2. Fallback check in received Supabase call cache before 3-second reconnect/retry
-    this.pendingAnswerStream = null;
-    const found = this.findMatchingRingDoc(resolvedCallerNrp) || this.findMatchingRingDoc('');
-    if (found) {
-      const docCallId = (
-        typeof found.data.callId === 'string' && found.data.callId.trim() ? found.data.callId : found.id
-      ).trim();
-      if (docCallId) {
-        this.answerLiveKitCall(
-          docCallId,
-          normalizeNrp(found.data.callerNrp || resolvedCallerNrp),
-          found.data.callType === 'video' || resolvedIsVideo
-        );
-        return;
-      }
-    }
-
-    // 3. Reconnect to Supabase waau_signaling and wait/retry up to 3 seconds before showing error
+    // Last-resort check without ever emitting "Panggilan tidak ditemukan"
     void this.retryResolveAndAnswerIncomingCall(resolvedCallerNrp, resolvedIsVideo);
   }
 

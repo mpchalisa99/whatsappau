@@ -31,6 +31,7 @@ import {
   savePendingCallToStorage,
   readPendingCallFromStorage,
   clearPendingCallFromStorage,
+  buildDeterministicRoomName,
 } from './utils/p2pManager';
 import { registerFcmToken } from './utils/fcmToken';
 import { soundManager } from './utils/audio';
@@ -2022,6 +2023,19 @@ export default function App() {
     const targetNrp = normalizeNrp(
       currentIncoming?.callerNrp || callerNrpOverride || storedPending?.callerNrp || ''
     );
+    const myNrpForRoom = normalizeNrp(
+      currentUserRef.current?.id ||
+        (() => {
+          try {
+            const raw =
+              localStorage.getItem('wau_user_profile') ||
+              localStorage.getItem('whatsappau_profile');
+            return raw ? JSON.parse(raw)?.id || '' : '';
+          } catch {
+            return '';
+          }
+        })()
+    );
     const resolvedCallId =
       (
         callIdOverride ||
@@ -2029,6 +2043,7 @@ export default function App() {
         p2pManager.getActiveCallId() ||
         storedPending?.roomName ||
         storedPending?.callId ||
+        buildDeterministicRoomName(targetNrp, myNrpForRoom) ||
         ''
       ).trim() || undefined;
 
