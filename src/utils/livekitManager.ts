@@ -8,6 +8,7 @@ import {
   LocalTrackPublication,
   LocalVideoTrack,
   Participant,
+  DisconnectReason,
 } from 'livekit-client';
 import { normalizeNrp } from './crypto';
 
@@ -407,28 +408,25 @@ class LiveKitManager {
       );
       if (this.connectEpoch !== myEpoch) return false;
 
-      // Langkah 3: Hubungkan room.connect(LIVEKIT_URL, token, { autoSubscribe: true }) dengan timeout 20 detik
+      // Langkah 3: Hubungkan room.connect(LIVEKIT_URL, token, { autoSubscribe: true, rtcConfig: { iceTransportPolicy: 'all' } }) dengan timeout 30 detik
       currentStep = 'Langkah 3 (Menghubungkan ke server suara)';
-      emitStatus('Langkah 3/4: Menghubungkan ke server suara...');
 
       const room = new Room({
         adaptiveStream: true,
         dynacast: true,
-        audioCaptureDefaults: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        videoCaptureDefaults: {
-          facingMode: 'user',
-        },
       });
       this.room = room;
+
+      room.on(RoomEvent.SignalConnected, () => {
+        if (this.connectEpoch !== myEpoch) return;
+        emitStatus('3B: Signal OK, negosiasi suara...');
+      });
 
       room.on(RoomEvent.Connected, () => {
         if (this.connectEpoch !== myEpoch) return;
         this.isConnected = true;
         this.isConnecting = false;
+        emitStatus('3C: TERHUBUNG!');
         this.callbacks.onConnected?.(cleanRoom);
         try {
           room.startAudio().catch(() => {});
@@ -480,10 +478,19 @@ class LiveKitManager {
         this.callbacks.onParticipantLeft?.(peerKey);
       });
 
-      room.on(RoomEvent.Disconnected, () => {
+      room.on(RoomEvent.Disconnected, (reason?: DisconnectReason) => {
         if (this.connectEpoch !== myEpoch) return;
         this.isConnected = false;
         this.isConnecting = false;
+        const reasonName =
+          reason !== undefined
+            ? DisconnectReason[reason] || `Kode ${String(reason)}`
+            : 'UNKNOWN';
+        const disconnectMsg = `Terputus dari server suara (Alasan: ${reasonName})`;
+        emitStatus(disconnectMsg);
+        if (reason !== DisconnectReason.CLIENT_INITIATED) {
+          this.callbacks.onError?.(disconnectMsg);
+        }
         this.clearAllAudioElements();
         this.remoteStreams.clear();
         this.localStream = null;
@@ -496,23 +503,21 @@ class LiveKitManager {
 
       let connectTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
       try {
+        emitStatus('3A: Memulai connect WebSocket...');
         const timeoutPromise = new Promise<never>((_, reject) => {
           connectTimeoutHandle = setTimeout(() => {
             reject(
               new Error(
-                `Timeout 20 detik saat menghubungkan ke ${LIVEKIT_URL} (ICE/TURN/WebSocket tidak selesai dalam 20 detik)`
+                `Timeout 30 detik saat menghubungkan ke ${LIVEKIT_URL} (ICE/TURN/WebSocket tidak selesai dalam 30 detik)`
               )
             );
-          }, 20000);
+          }, 30000);
         });
         await Promise.race([
           room.connect(LIVEKIT_URL, token, {
             autoSubscribe: true,
-            maxRetries: 2,
-            peerConnectionTimeout: 20000,
-            websocketTimeout: 20000,
             rtcConfig: {
-              iceTransportPolicy: 'relay',
+              iceTransportPolicy: 'all',
             },
           }),
           timeoutPromise,
@@ -553,6 +558,7 @@ class LiveKitManager {
       if (!this.isConnected && room.state === 'connected') {
         this.isConnected = true;
         this.isConnecting = false;
+        emitStatus('3C: TERHUBUNG!');
         this.callbacks.onConnected?.(cleanRoom);
         try {
           room.startAudio().catch(() => {});
