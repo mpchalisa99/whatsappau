@@ -727,12 +727,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                   </span>
                 ) : (
                   <div className="flex flex-col items-center gap-1 max-w-[88vw]">
-                    <span className="text-xs text-gray-400 animate-pulse">Menyambung video...</span>
-                    {callDiagLog && (
-                      <span className="text-[10px] font-mono text-gray-300/85 text-center whitespace-normal break-words leading-tight px-2">
-                        {callDiagLog}
-                      </span>
-                    )}
+                    <span className="text-xs text-gray-400 animate-pulse">Menyambungkan video terenkripsi...</span>
                   </div>
                 )}
               </div>
@@ -777,14 +772,9 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             )}
             {!callError && callStatus === 'connecting' && !effectiveConnected && (
               <div className="mt-3 flex flex-col items-center gap-1 max-w-[92vw]">
-                <span className="text-xs font-semibold text-amber-300 bg-amber-500/10 px-3.5 py-1 rounded-full border border-amber-400/20">
-                  Menyambungkan Jalur Suara...
+                <span className="text-xs font-semibold text-amber-300 bg-amber-500/10 px-3.5 py-1 rounded-full border border-amber-400/20 animate-pulse">
+                  Menyambungkan Jalur Suara Terenkripsi...
                 </span>
-                {callDiagLog && (
-                  <span className="text-[10px] font-mono text-gray-300/85 text-center leading-tight px-2 whitespace-normal break-words">
-                    {callDiagLog}
-                  </span>
-                )}
               </div>
             )}
             {effectiveConnected && (

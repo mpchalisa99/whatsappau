@@ -13,8 +13,6 @@ import {
   X,
   Moon,
 } from 'lucide-react';
-import { supabaseSignaling } from '../utils/supabaseClient';
-
 interface HeaderProps {
   darkMode: boolean;
   connectionStatus: 'connected' | 'connecting' | 'disconnected';
@@ -48,20 +46,8 @@ export const Header: React.FC<HeaderProps> = ({
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [sbOk, setSbOk] = useState(() => supabaseSignaling.getIsSubscribed());
-  const [sbDetail, setSbDetail] = useState(() => supabaseSignaling.getLastChannelState());
   const menuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    const unsub = supabaseSignaling.subscribeStatus((isOk, rawStatus) => {
-      setSbOk(isOk);
-      setSbDetail(rawStatus);
-    });
-    return () => {
-      unsub();
-    };
-  }, []);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -132,55 +118,32 @@ export const Header: React.FC<HeaderProps> = ({
         darkMode ? 'bg-[#111B21] text-[#E9EDEF]' : 'bg-[#FFFFFF] text-[#111B21]'
       }`}
     >
-      <div className="flex items-center gap-2 min-w-0">
-        <h1 className="text-xl font-bold tracking-tight text-[#00A884] truncate">
+      <div className="flex items-center gap-2.5 shrink-0 select-none">
+        <h1 className="text-xl font-bold tracking-tight text-[#00A884] whitespace-nowrap">
           WhatsappAU
         </h1>
         <span
-          className={`w-2.5 h-2.5 rounded-full shrink-0 ${getStatusColor()} shadow`}
-          title={`Status P2P: ${connectionStatus}`}
+          className={`w-2.5 h-2.5 rounded-full shrink-0 ${getStatusColor()} shadow-sm`}
+          title={
+            connectionStatus === 'connected'
+              ? 'Terhubung (Online)'
+              : connectionStatus === 'connecting'
+              ? 'Menyambungkan...'
+              : 'Terputus'
+          }
         />
-        <span
-          className={`text-[10px] font-mono font-bold tracking-tight shrink-0 px-1.5 py-0.5 rounded border ${
-            sbOk
-              ? darkMode
-                ? 'text-[#25D366] bg-[#00A884]/15 border-[#00A884]/35'
-                : 'text-emerald-700 bg-emerald-50 border-emerald-300'
-              : darkMode
-              ? 'text-red-400 bg-red-500/15 border-red-400/35'
-              : 'text-red-600 bg-red-50 border-red-300'
-          }`}
-          title={`Supabase channel waau_signaling: ${sbDetail}`}
-        >
-          {sbOk ? 'SB: OK' : 'SB: ERR'}
-        </span>
-        <button
-          type="button"
-          onClick={onToggleAutoDimStandby}
-          className={`text-[10px] font-mono font-bold tracking-tight shrink-0 px-1.5 py-0.5 rounded border transition-colors ${
-            autoDimStandbyEnabled
-              ? darkMode
-                ? 'text-[#00A884] bg-[#00A884]/15 border-[#00A884]/35 hover:bg-[#00A884]/25'
-                : 'text-emerald-700 bg-emerald-50 border-emerald-300 hover:bg-emerald-100'
-              : darkMode
-              ? 'text-gray-400 bg-gray-500/15 border-gray-500/35 hover:bg-gray-500/25'
-              : 'text-gray-500 bg-gray-100 border-gray-300 hover:bg-gray-200'
-          }`}
-          title="Standby Always-On (5 mnt): Klik untuk beralih ON/OFF"
-        >
-          {autoDimStandbyEnabled ? 'AO: ON' : 'AO: OFF'}
-        </button>
-        <button
-          type="button"
-          onClick={onResetConnection}
-          className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-400 hover:text-[#00A884] shrink-0"
-          title="Sinkronisasi / Reset Koneksi P2P"
-        >
-          <RotateCw className={`w-4 h-4 ${connectionStatus === 'connecting' ? 'animate-spin text-amber-400' : ''}`} />
-        </button>
       </div>
 
       <div className="flex items-center gap-0.5 relative shrink-0">
+        <button
+          type="button"
+          onClick={onResetConnection}
+          className="w-10 h-10 rounded-full flex items-center justify-center hover:bg-gray-200 dark:hover:bg-gray-800 transition-colors text-gray-600 dark:text-gray-300 hover:text-[#00A884] shrink-0"
+          title="Sinkronisasi / Perbarui Koneksi"
+        >
+          <RotateCw className={`w-5 h-5 ${connectionStatus === 'connecting' ? 'animate-spin text-amber-400' : ''}`} />
+        </button>
+
         <button
           type="button"
           onClick={onOpenStatus}
@@ -271,7 +234,7 @@ export const Header: React.FC<HeaderProps> = ({
               >
                 <div className="flex items-center gap-3">
                   <Moon className={`w-4 h-4 ${autoDimStandbyEnabled ? 'text-[#00A884]' : 'text-gray-400'}`} />
-                  <span>Standby Always-On (5 mnt)</span>
+                  <span>Standby Always-On (2 mnt)</span>
                 </div>
                 <span
                   className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${

@@ -507,9 +507,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex items-center gap-3.5 pr-3">
                     <Moon className="w-5 h-5 text-[#00A884] flex-shrink-0" />
                     <div>
-                      <h4 className="text-sm font-semibold">Standby Always-On (5 mnt)</h4>
+                      <h4 className="text-sm font-semibold">Standby Always-On (2 mnt)</h4>
                       <p className="text-xs text-gray-400">
-                        Layar redup otomatis setelah 5 menit diam agar aplikasi selalu aktif menerima panggilan &amp; chat
+                        Layar redup otomatis setelah 2 menit diam agar aplikasi selalu aktif menerima panggilan &amp; chat
                       </p>
                     </div>
                   </div>

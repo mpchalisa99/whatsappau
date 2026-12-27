@@ -456,12 +456,12 @@ export default function App() {
     };
   }, [shouldKeepScreenAwake]);
 
-  // Track user activity and 5-minute idle detection for:
-  // 1) Mode Standby Layar Redup (Always-On Auto-Dim 5 Menit)
+  // Track user activity and idle detection for:
+  // 1) Mode Standby Layar Redup (Always-On Auto-Dim 2 Menit)
   // 2) Optional 5-Minute Idle Privacy Lock
   useEffect(() => {
     const IDLE_LOCK_MS = 5 * 60 * 1000; // 300,000 ms
-    const STANDBY_TIMEOUT_MS = 5 * 60 * 1000; // 300,000 ms
+    const STANDBY_TIMEOUT_MS = 2 * 60 * 1000; // 120,000 ms (2 menit)
     const LAST_ACTIVITY_KEY = 'wau_last_activity_time';
 
     const readLastActivity = () => {
