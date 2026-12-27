@@ -244,37 +244,7 @@ jobs:
                   return false;
                 }
 
-                if (typeof window.RTCPeerConnection === "function") {
-                  const OrigRTC = window.RTCPeerConnection;
-                  window.RTCPeerConnection = function(config, constraints) {
-                    const nextConfig = Object.assign({}, config || {});
-                    nextConfig.iceCandidatePoolSize = 10;
-                    nextConfig.iceTransportPolicy = "all";
-                    nextConfig.bundlePolicy = "max-bundle";
-                    nextConfig.rtcpMuxPolicy = "require";
-                    if (!Array.isArray(nextConfig.iceServers) || nextConfig.iceServers.length === 0) {
-                      nextConfig.iceServers = FAST_ICE_SERVERS;
-                    }
-                    const pc = new OrigRTC(nextConfig, constraints);
-                    try {
-                      pc.addEventListener("iceconnectionstatechange", function() {
-                        if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
-                          if (typeof markHudConnected === "function") markHudConnected();
-                        }
-                      });
-                      pc.addEventListener("track", function(ev) {
-                        if (ev && ev.track && ev.track.kind === "audio") {
-                          if (typeof markHudConnected === "function") markHudConnected();
-                        }
-                      });
-                    } catch (e) {}
-                    return pc;
-                  };
-                  window.RTCPeerConnection.prototype = OrigRTC.prototype;
-                  Object.keys(OrigRTC).forEach(k => {
-                    try { window.RTCPeerConnection[k] = OrigRTC[k]; } catch (e) {}
-                  });
-                }
+                // Native window.RTCPeerConnection left unmodified so LiveKit SDK manages ICE & setConfiguration cleanly.
 
                 function wrapPeerConstructor(OrigPeer) {
                   if (typeof OrigPeer !== "function" || OrigPeer.__waauWrapped) return OrigPeer;
