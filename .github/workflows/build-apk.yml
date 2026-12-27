@@ -2397,7 +2397,8 @@ jobs:
                       if (callerNrp == null) callerNrp = data.get("nrp");
                       String callType = data.get("callType");
                       String callId = data.get("callId");
-                      if (callId == null) callId = data.get("roomId");
+                      if (callId == null || callId.isEmpty()) callId = data.get("roomName");
+                      if (callId == null || callId.isEmpty()) callId = data.get("roomId");
                       if (callId == null) callId = "";
                       String messagePreview = data.get("message");
                       if (messagePreview == null) messagePreview = data.get("body");
@@ -2733,7 +2734,7 @@ jobs:
                       String safeType = sanitizeJsonText(callType);
                       String safeId = sanitizeJsonText(callId);
                       String safeAction = sanitizeJsonText(autoAction);
-                      String json = "{\"callerName\":\"" + safeName + "\",\"callerNrp\":\"" + safeNrp + "\",\"callType\":\"" + safeType + "\",\"callId\":\"" + safeId + "\",\"callAction\":\"" + safeAction + "\",\"action\":\"" + safeAction + "\",\"autoAction\":\"" + safeAction + "\"}";
+                      String json = "{\"callerName\":\"" + safeName + "\",\"callerNrp\":\"" + safeNrp + "\",\"callType\":\"" + safeType + "\",\"callId\":\"" + safeId + "\",\"roomName\":\"" + safeId + "\",\"callAction\":\"" + safeAction + "\",\"action\":\"" + safeAction + "\",\"autoAction\":\"" + safeAction + "\"}";
                       long now = System.currentTimeMillis();
                       if (ctx != null) {
                           ctx.getSharedPreferences("WhatsappAUPrefs", Context.MODE_PRIVATE)
@@ -2779,7 +2780,7 @@ jobs:
                           }
                           if (inst.bridge != null && inst.bridge.getWebView() != null) {
                               String decisionJs = "accept".equals(decisionAction) ? "answer" : "reject";
-                              String js = "window.dispatchEvent(new CustomEvent('waau-native-call-decision',{detail:{decision:'" + decisionJs + "',callAction:'" + inst.safeJs(decisionAction) + "',action:'" + inst.safeJs(decisionAction) + "',callerName:'" + inst.safeJs(callerName) + "',callerNrp:'" + inst.safeJs(callerNrp) + "',callType:'" + inst.safeJs(callType) + "',callId:'" + inst.safeJs(callId) + "'}}));";
+                              String js = "window.dispatchEvent(new CustomEvent('waau-native-call-decision',{detail:{decision:'" + decisionJs + "',callAction:'" + inst.safeJs(decisionAction) + "',action:'" + inst.safeJs(decisionAction) + "',callerName:'" + inst.safeJs(callerName) + "',callerNrp:'" + inst.safeJs(callerNrp) + "',callType:'" + inst.safeJs(callType) + "',callId:'" + inst.safeJs(callId) + "',roomName:'" + inst.safeJs(callId) + "'}}));";
                               inst.bridge.getWebView().evaluateJavascript(js, null);
                           }
                       } catch (Exception ignored) {}
@@ -2796,7 +2797,7 @@ jobs:
                               String safeNrp = inst.safeText(callerNrp);
                               String safeType = inst.safeText(callType);
                               String safeId = inst.safeText(callId);
-                              String js = "window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:{callerName:'" + inst.safeJs(safeName) + "',callerNrp:'" + inst.safeJs(safeNrp) + "',callType:'" + inst.safeJs(safeType) + "',callId:'" + inst.safeJs(safeId) + "'}}));";
+                              String js = "window.dispatchEvent(new CustomEvent('native-incoming-call',{detail:{callerName:'" + inst.safeJs(safeName) + "',callerNrp:'" + inst.safeJs(safeNrp) + "',callType:'" + inst.safeJs(safeType) + "',callId:'" + inst.safeJs(safeId) + "',roomName:'" + inst.safeJs(safeId) + "'}}));";
                               inst.bridge.getWebView().evaluateJavascript(js, null);
                           }
                       } catch (Exception ignored) {}
@@ -3201,6 +3202,8 @@ jobs:
                           String callerNrp = safeText(intent.getStringExtra("callerNrp"));
                           String callType = safeText(intent.getStringExtra("callType"));
                           String callId = safeText(intent.getStringExtra("callId"));
+                          if (callId.isEmpty()) callId = safeText(intent.getStringExtra("roomName"));
+                          if (callId.isEmpty()) callId = safeText(intent.getStringExtra("roomId"));
                           String callAction = safeText(intent.getStringExtra("callAction"));
                           String autoAction = safeText(intent.getStringExtra("auto_action"));
                           if (autoAction.isEmpty()) autoAction = callAction;
@@ -3212,12 +3215,12 @@ jobs:
                               IncomingCallActivity.activeInstance.finish();
                           }
 
-                          pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\",\"callId\":\"" + callId + "\",\"callAction\":\"" + callAction + "\",\"action\":\"" + autoAction + "\",\"autoAction\":\"" + autoAction + "\"}";
+                          pendingCallJson = "{\"callerName\":\"" + callerName + "\",\"callerNrp\":\"" + callerNrp + "\",\"callType\":\"" + callType + "\",\"callId\":\"" + callId + "\",\"roomName\":\"" + callId + "\",\"callAction\":\"" + callAction + "\",\"action\":\"" + autoAction + "\",\"autoAction\":\"" + autoAction + "\"}";
                           pendingCallTimestamp = System.currentTimeMillis();
 
                           if ("accept".equals(autoAction) || "reject".equals(autoAction)) {
                               final String decisionJs = "accept".equals(autoAction) ? "answer" : "reject";
-                              final String js = "window.dispatchEvent(new CustomEvent('waau-native-call-decision',{detail:{decision:'" + decisionJs + "',callAction:'" + safeJs(callAction) + "',action:'" + safeJs(autoAction) + "',callerName:'" + safeJs(callerName) + "',callerNrp:'" + safeJs(callerNrp) + "',callType:'" + safeJs(callType) + "',callId:'" + safeJs(callId) + "'}}));";
+                              final String js = "window.dispatchEvent(new CustomEvent('waau-native-call-decision',{detail:{decision:'" + decisionJs + "',callAction:'" + safeJs(callAction) + "',action:'" + safeJs(autoAction) + "',callerName:'" + safeJs(callerName) + "',callerNrp:'" + safeJs(callerNrp) + "',callType:'" + safeJs(callType) + "',callId:'" + safeJs(callId) + "',roomName:'" + safeJs(callId) + "'}}));";
                               if (this.bridge != null && this.bridge.getWebView() != null) {
                                   this.bridge.getWebView().post(() -> {
                                       try {

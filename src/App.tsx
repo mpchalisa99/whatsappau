@@ -24,7 +24,13 @@ import {
   CallParticipant,
 } from './types';
 import { Lock } from 'lucide-react';
-import { p2pManager, normalizeNrp } from './utils/p2pManager';
+import {
+  p2pManager,
+  normalizeNrp,
+  savePendingCallToStorage,
+  readPendingCallFromStorage,
+  clearPendingCallFromStorage,
+} from './utils/p2pManager';
 import { registerFcmToken } from './utils/fcmToken';
 import { soundManager } from './utils/audio';
 import { getCachedMasterNrpProfiles } from './utils/masterNrpCache';
@@ -709,7 +715,25 @@ export default function App() {
     setShowSplash(false);
 
     const token = ++readyGateTokenRef.current;
-    const resolvedCallId = callId || p2pManager.getActiveCallId() || undefined;
+    const storedPending = readPendingCallFromStorage();
+    const resolvedCallId =
+      callId ||
+      p2pManager.getActiveCallId() ||
+      (storedPending &&
+      (!cleanCaller ||
+        !storedPending.callerNrp ||
+        normalizeNrp(storedPending.callerNrp) === cleanCaller)
+        ? storedPending.roomName || storedPending.callId
+        : '') ||
+      undefined;
+
+    savePendingCallToStorage({
+      callId: resolvedCallId,
+      roomName: resolvedCallId,
+      callerNrp: cleanCaller || callerNrp,
+      callerName,
+      callType: isVideo ? 'video' : 'audio',
+    });
 
     setIncomingCall((prev) => {
       if (prev && normalizeNrp(prev.callerNrp) === cleanCaller) {
@@ -740,7 +764,14 @@ export default function App() {
 
     try {
       const bridge = (window as any).AndroidBridge;
-      if (bridge && typeof bridge.onCallSystemReady === 'function') {
+      if (resolvedCallId && bridge && typeof bridge.onCallSystemReadyWithId === 'function') {
+        bridge.onCallSystemReadyWithId(
+          callerName || 'Panggilan Masuk',
+          callerNrp || '',
+          isVideo ? 'video' : 'audio',
+          resolvedCallId
+        );
+      } else if (bridge && typeof bridge.onCallSystemReady === 'function') {
         bridge.onCallSystemReady(
           callerName || 'Panggilan Masuk',
           callerNrp || '',
@@ -1066,12 +1097,27 @@ export default function App() {
         const resolvedName = contact?.name || callerName || `Prajurit (${callerNrp})`;
         const resolvedRank = contact?.rank || 'Prajurit AU';
         const resolvedAvatar = contact?.avatar || avatarCache[callerNrp] || '';
+        const stored = readPendingCallFromStorage();
+        const existingCallId = stored?.roomName || stored?.callId || p2pManager.getActiveCallId() || undefined;
+
+        savePendingCallToStorage({
+          callId: existingCallId,
+          roomName: existingCallId,
+          callerNrp,
+          callerName: resolvedName,
+          callType: isVideo ? 'video' : 'audio',
+        });
 
         try {
-          (window as any).AndroidBridge?.onIncomingCall?.(resolvedName, callerNrp);
+          const bridge = (window as any).AndroidBridge;
+          if (existingCallId && typeof bridge?.onIncomingCallNativeWithId === 'function') {
+            bridge.onIncomingCallNativeWithId(resolvedName, callerNrp, isVideo ? 'video' : 'audio', existingCallId);
+          } else {
+            bridge?.onIncomingCall?.(resolvedName, callerNrp);
+          }
         } catch (err) {}
 
-        beginIncomingCallFlow(callerNrp, resolvedName, resolvedRank, resolvedAvatar, isVideo);
+        beginIncomingCallFlow(callerNrp, resolvedName, resolvedRank, resolvedAvatar, isVideo, existingCallId);
       },
       onCallSignal: (peerNrp, action) => {
         const cleanPeer = normalizeNrp(peerNrp);
@@ -1093,6 +1139,7 @@ export default function App() {
         } else if (action === 'HANGUP') {
           readyGateTokenRef.current++;
           soundManager.stopAllRingtones();
+          clearPendingCallFromStorage();
           try {
             (window as any).AndroidBridge?.stopRingtone?.();
             (window as any).AndroidBridge?.dismissCallNotification?.();
@@ -1808,25 +1855,49 @@ export default function App() {
     callIdOverride?: string
   ) => {
     const currentIncoming = incomingCallRef.current;
-    const targetNrp = normalizeNrp(currentIncoming?.callerNrp || callerNrpOverride || '');
-    if (!targetNrp && !callIdOverride) return;
+    const storedPending = readPendingCallFromStorage();
+    const targetNrp = normalizeNrp(
+      currentIncoming?.callerNrp || callerNrpOverride || storedPending?.callerNrp || ''
+    );
+    const resolvedCallId =
+      (
+        callIdOverride ||
+        currentIncoming?.callId ||
+        p2pManager.getActiveCallId() ||
+        storedPending?.roomName ||
+        storedPending?.callId ||
+        ''
+      ).trim() || undefined;
+
     if (acceptInFlightRef.current) return;
     acceptInFlightRef.current = true;
     p2pManager.unlockAudioPlaybackNow();
 
-    const matchedContact = contactsRef.current.find((c) => normalizeNrp(c.id) === targetNrp);
+    const matchedContact = targetNrp
+      ? contactsRef.current.find((c) => normalizeNrp(c.id) === targetNrp)
+      : undefined;
     const resolvedName =
       currentIncoming?.callerName ||
       callerNameOverride ||
+      storedPending?.callerName ||
       matchedContact?.name ||
-      `Prajurit (${targetNrp})`;
+      (targetNrp ? `Prajurit (${targetNrp})` : 'Panggilan Masuk');
     const resolvedRank = currentIncoming?.callerRank || matchedContact?.rank || 'Prajurit AU';
     const resolvedAvatar = currentIncoming?.callerAvatar || matchedContact?.avatar || '';
     const isVideoCall =
       currentIncoming !== null
         ? currentIncoming.isVideo
-        : callTypeOverride === 'video';
-    const resolvedCallId = callIdOverride || currentIncoming?.callId || p2pManager.getActiveCallId() || undefined;
+        : callTypeOverride
+          ? callTypeOverride === 'video'
+          : storedPending?.callType === 'video';
+
+    savePendingCallToStorage({
+      callId: resolvedCallId,
+      roomName: resolvedCallId,
+      callerNrp: targetNrp,
+      callerName: resolvedName,
+      callType: isVideoCall ? 'video' : 'audio',
+    });
 
     // Lock out any duplicate IncomingCallModal from Firestore/FCM while connecting
     nativeDecisionLockRef.current = {
@@ -1858,7 +1929,9 @@ export default function App() {
       direction: 'incoming' as const,
       callStatus: 'connecting' as const,
       callError: null,
-      callDiagLog: 'Langkah 1/4: Meminta izin mic...',
+      callDiagLog: resolvedCallId
+        ? 'Langkah 1/4: Meminta izin mic...'
+        : 'Menyambung ulang ke saluran sinyal panggilan...',
       localStream: null,
       remoteStream: null,
     };
@@ -1891,7 +1964,11 @@ export default function App() {
   // Real Reject Incoming Call (marks caller rejected in both JS & Android native so retries never re-open UI)
   const handleRejectIncomingCall = (callerNrpOverride?: string) => {
     const currentIncoming = incomingCallRef.current;
-    const targetNrp = normalizeNrp(currentIncoming?.callerNrp || callerNrpOverride || '');
+    const storedPending = readPendingCallFromStorage();
+    const targetNrp = normalizeNrp(
+      currentIncoming?.callerNrp || callerNrpOverride || storedPending?.callerNrp || ''
+    );
+    clearPendingCallFromStorage();
     if (!currentIncoming && !targetNrp) return;
 
     readyGateTokenRef.current++;
@@ -1936,6 +2013,7 @@ export default function App() {
   // Real End Active Call (Two-Way Hangup)
   const handleEndActiveCall = () => {
     const curActive = activeCallRef.current;
+    clearPendingCallFromStorage();
     if (!curActive) return;
     soundManager.stopAllRingtones();
     try {
@@ -2023,15 +2101,24 @@ export default function App() {
     const handleUnifiedDecisionEvent = (ev: Event) => {
       const detail = (ev as CustomEvent)?.detail;
       if (!detail) return;
+      const resolvedId = String(detail.callId || detail.roomName || detail.roomId || '').trim() || undefined;
       const rawAction = String(
         detail.callAction || detail.action || detail.decision || detail.autoAction || ''
       )
         .toLowerCase()
         .trim();
       if (rawAction === 'reject') {
-        applyNativeDecision('reject', detail.callerNrp, detail.callerName, detail.callType, detail.callId);
+        clearPendingCallFromStorage();
+        applyNativeDecision('reject', detail.callerNrp, detail.callerName, detail.callType, resolvedId);
       } else if (rawAction === 'answer' || rawAction === 'accept') {
-        applyNativeDecision('accept', detail.callerNrp, detail.callerName, detail.callType, detail.callId);
+        savePendingCallToStorage({
+          callId: resolvedId,
+          roomName: resolvedId,
+          callerNrp: detail.callerNrp,
+          callerName: detail.callerName,
+          callType: detail.callType,
+        });
+        applyNativeDecision('accept', detail.callerNrp, detail.callerName, detail.callType, resolvedId);
       }
     };
 
@@ -2044,20 +2131,39 @@ export default function App() {
         } catch {}
       }
       if (!detail) return;
+      const incomingId = String(detail.callId || detail.roomName || detail.roomId || '').trim() || undefined;
       const rawAction = String(detail.callAction || detail.action || detail.autoAction || '')
         .toLowerCase()
         .trim();
-      if (rawAction === 'accept' || rawAction === 'reject') {
-        applyNativeDecision(rawAction, detail.callerNrp, detail.callerName, detail.callType, detail.callId);
-      } else if (detail.callerNrp || detail.callerName || detail.callId) {
+      if (rawAction === 'reject') {
+        clearPendingCallFromStorage();
+        applyNativeDecision('reject', detail.callerNrp, detail.callerName, detail.callType, incomingId);
+      } else if (rawAction === 'accept') {
+        savePendingCallToStorage({
+          callId: incomingId,
+          roomName: incomingId,
+          callerNrp: detail.callerNrp,
+          callerName: detail.callerName,
+          callType: detail.callType,
+        });
+        applyNativeDecision('accept', detail.callerNrp, detail.callerName, detail.callType, incomingId);
+      } else if (detail.callerNrp || detail.callerName || incomingId) {
         const incomingNrp = String(detail.callerNrp || '').trim();
-        const incomingId = detail.callId ? String(detail.callId).trim() : undefined;
         const matched = incomingNrp
           ? contactsRef.current.find((c) => normalizeNrp(c.id) === normalizeNrp(incomingNrp))
           : undefined;
+        const resolvedName =
+          matched?.name || String(detail.callerName || '').trim() || `Prajurit (${incomingNrp || 'TNI AU'})`;
+        savePendingCallToStorage({
+          callId: incomingId,
+          roomName: incomingId,
+          callerNrp: incomingNrp,
+          callerName: resolvedName,
+          callType: String(detail.callType || '').toLowerCase() === 'video' ? 'video' : 'audio',
+        });
         beginIncomingRef.current(
           incomingNrp,
-          matched?.name || String(detail.callerName || '').trim() || `Prajurit (${incomingNrp || 'TNI AU'})`,
+          resolvedName,
           matched?.rank || 'Prajurit AU',
           matched?.avatar || '',
           String(detail.callType || '').toLowerCase() === 'video',
@@ -2076,30 +2182,56 @@ export default function App() {
       const rawPending = bridge?.consumePendingCall?.();
       if (rawPending && typeof rawPending === 'string' && rawPending.length > 2) {
         const pending = JSON.parse(rawPending);
+        const pendingId = String(pending?.callId || pending?.roomName || pending?.roomId || '').trim() || undefined;
         const pendingAction = String(
           pending?.callAction || pending?.action || pending?.autoAction || ''
         )
           .toLowerCase()
           .trim();
-        if (pendingAction === 'accept' || pendingAction === 'reject') {
+        if (pendingAction === 'reject') {
           bridge?.clearPendingCall?.();
+          clearPendingCallFromStorage();
           applyNativeDecision(
-            pendingAction,
+            'reject',
             pending.callerNrp,
             pending.callerName,
             pending.callType,
-            pending.callId
+            pendingId
           );
-        } else if (pending?.callerNrp || pending?.callerName || pending?.callId) {
+        } else if (pendingAction === 'accept') {
+          savePendingCallToStorage({
+            callId: pendingId,
+            roomName: pendingId,
+            callerNrp: pending.callerNrp,
+            callerName: pending.callerName,
+            callType: pending.callType,
+          });
+          bridge?.clearPendingCall?.();
+          applyNativeDecision(
+            'accept',
+            pending.callerNrp,
+            pending.callerName,
+            pending.callType,
+            pendingId
+          );
+        } else if (pending?.callerNrp || pending?.callerName || pendingId) {
           setShowSplash(false);
           const pendingNrp = String(pending.callerNrp || '').trim();
-          const pendingId = pending.callId ? String(pending.callId).trim() : undefined;
           const matched = pendingNrp
             ? contactsRef.current.find((c) => normalizeNrp(c.id) === normalizeNrp(pendingNrp))
             : undefined;
+          const resolvedName =
+            matched?.name || String(pending.callerName || '').trim() || `Prajurit (${pendingNrp || 'TNI AU'})`;
+          savePendingCallToStorage({
+            callId: pendingId,
+            roomName: pendingId,
+            callerNrp: pendingNrp,
+            callerName: resolvedName,
+            callType: String(pending.callType || '').toLowerCase() === 'video' ? 'video' : 'audio',
+          });
           beginIncomingRef.current(
             pendingNrp,
-            matched?.name || String(pending.callerName || '').trim() || `Prajurit (${pendingNrp || 'TNI AU'})`,
+            resolvedName,
             matched?.rank || 'Prajurit AU',
             matched?.avatar || '',
             String(pending.callType || '').toLowerCase() === 'video',
