@@ -122,6 +122,7 @@ export default function App() {
     lastUserInteractionRef.current = Date.now();
     if (isStandbyActiveRef.current) {
       setIsStandbyActive(false);
+      void p2pManager.syncPendingMessages(true);
     }
   }, []);
   const exitStandbyRef = useRef(exitStandby);
@@ -516,6 +517,7 @@ export default function App() {
       lastUserInteractionRef.current = Date.now();
       if (isStandbyActiveRef.current) {
         setIsStandbyActive(false);
+        void p2pManager.syncPendingMessages(true);
       }
       if (!isIdleLocked) {
         touchActivity(false);
@@ -2671,7 +2673,10 @@ export default function App() {
               onToggleAutoDimStandby={handleToggleAutoDimStandby}
               searchQuery={searchQuery}
               onSearchChange={setSearchQuery}
-              onResetConnection={() => p2pManager.resetConnection()}
+              onResetConnection={() => {
+                void p2pManager.resetConnection();
+                void p2pManager.syncPendingMessages(true);
+              }}
               onOpenNewGroup={() => {
                 setNewChatInitialMode('group');
                 setShowNewChat(true);

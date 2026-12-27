@@ -271,7 +271,7 @@ class SupabaseSignalingClient {
     }
   }
 
-  public async savePendingMessage(row: {
+  public async insertPendingMessage(row: {
     id: string;
     msg_id: string;
     packet_type: string;
@@ -288,30 +288,46 @@ class SupabaseSignalingClient {
         return { ok: false, error: 'Parameter pesan Supabase tidak valid.' };
       }
 
-      const { error } = await supabase.from('messages').upsert(
-        {
-          id: cleanId,
-          msg_id: String(row.msg_id || cleanId).slice(0, 140),
-          packet_type: String(row.packet_type || 'WAU_CHAT').slice(0, 32),
-          from_nrp: cleanFrom,
-          to_nrp: cleanTo,
-          payload: row.payload,
-          created_at:
-            typeof row.created_at === 'number' && Number.isFinite(row.created_at)
-              ? Math.trunc(row.created_at)
-              : Date.now(),
-        },
-        { onConflict: 'id' }
-      );
+      const record = {
+        id: cleanId,
+        msg_id: String(row.msg_id || cleanId).slice(0, 140),
+        packet_type: String(row.packet_type || 'WAU_CHAT').slice(0, 32),
+        from_nrp: cleanFrom,
+        to_nrp: cleanTo,
+        payload: row.payload,
+        created_at:
+          typeof row.created_at === 'number' && Number.isFinite(row.created_at)
+            ? Math.trunc(row.created_at)
+            : Date.now(),
+      };
+
+      const { error } = await supabase.from('messages').insert(record);
 
       if (error) {
+        if (error.code === '23505') {
+          return { ok: true };
+        }
+        console.warn('Supabase messages INSERT error:', error.message);
         return { ok: false, error: error.message || 'Gagal menyimpan pesan ke tabel messages.' };
       }
       return { ok: true };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      console.warn('Supabase messages INSERT exception:', msg);
       return { ok: false, error: msg };
     }
+  }
+
+  public async savePendingMessage(row: {
+    id: string;
+    msg_id: string;
+    packet_type: string;
+    from_nrp: string;
+    to_nrp: string;
+    payload: Record<string, any>;
+    created_at: number;
+  }): Promise<{ ok: boolean; error?: string }> {
+    return this.insertPendingMessage(row);
   }
 
   public async fetchPendingMessages(toNrp: string): Promise<
@@ -331,12 +347,15 @@ class SupabaseSignalingClient {
 
       const { data, error } = await supabase
         .from('messages')
-        .select('id, msg_id, packet_type, from_nrp, to_nrp, payload, created_at')
+        .select('*')
         .eq('to_nrp', cleanTo)
-        .order('created_at', { ascending: true })
-        .limit(500);
+        .order('created_at', { ascending: true });
 
-      if (error || !Array.isArray(data)) {
+      if (error) {
+        console.warn('Supabase messages SELECT error:', error.message);
+        return [];
+      }
+      if (!Array.isArray(data)) {
         return [];
       }
       return data as Array<{
@@ -348,7 +367,8 @@ class SupabaseSignalingClient {
         payload: Record<string, any>;
         created_at: number;
       }>;
-    } catch {
+    } catch (err) {
+      console.warn('Supabase messages SELECT exception:', err);
       return [];
     }
   }
@@ -357,7 +377,10 @@ class SupabaseSignalingClient {
     try {
       const cleanId = String(id || '').trim();
       if (!cleanId) return;
-      await supabase.from('messages').delete().eq('id', cleanId);
+      const { error } = await supabase.from('messages').delete().eq('id', cleanId);
+      if (error) {
+        console.warn('Supabase messages DELETE error:', error.message);
+      }
     } catch {}
   }
 

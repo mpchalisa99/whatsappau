@@ -483,6 +483,10 @@ export class P2PManager {
         if (this.myNrp) {
           void this.refreshFirestoreNetworkAndListeners(true);
           void this.syncMyProfileToFirestore(true);
+          void this.syncPendingMessages(true);
+          setTimeout(() => {
+            if (this.myNrp) void this.syncPendingMessages(true);
+          }, 1500);
         }
       });
 
@@ -514,6 +518,7 @@ export class P2PManager {
           if (this.myNrp) {
             void this.refreshFirestoreNetworkAndListeners(true);
             void this.syncMyProfileToFirestore(true);
+            void this.syncPendingMessages(true);
           }
         }
       });
@@ -545,6 +550,7 @@ export class P2PManager {
         if (this.myNrp) {
           void this.refreshFirestoreNetworkAndListeners(true);
           void this.syncMyProfileToFirestore(true);
+          void this.syncPendingMessages(true);
         }
       };
 
@@ -1651,7 +1657,7 @@ export class P2PManager {
         this.startFirestoreListeners();
       }
       this.flushOutboxQueue();
-      void this.pullPendingMessagesFromSupabase(true);
+      void this.syncPendingMessages(true);
     } catch (e) {
       console.info('Supabase refresh warning:', e);
     } finally {
@@ -1690,7 +1696,7 @@ export class P2PManager {
         this.onConnectionStatusCallback?.(status);
         if (status === 'connected') {
           this.flushOutboxQueue();
-          void this.pullPendingMessagesFromSupabase(true);
+          void this.syncPendingMessages(true);
         }
       },
       onCallSignal: (payload) => {
@@ -1748,29 +1754,32 @@ export class P2PManager {
     });
 
     // Tarik pesan yang tertunda di tabel `messages` Supabase saat aplikasi dibuka
-    void this.pullPendingMessagesFromSupabase(true);
+    void this.syncPendingMessages(true);
+    setTimeout(() => {
+      if (this.myNrp) void this.syncPendingMessages(true);
+    }, 1800);
 
-    // Sinkronisasi cadangan periodik saat aplikasi terbuka & online
+    // Interval berkala ringan setiap 15 detik selama aplikasi terbuka sebagai pengaman sinyal terlewat
     if (!this.supabaseSyncInterval) {
       this.supabaseSyncInterval = setInterval(() => {
-        if (
-          this.myNrp &&
-          (typeof navigator === 'undefined' || navigator.onLine !== false) &&
-          (typeof document === 'undefined' || document.visibilityState === 'visible')
-        ) {
-          void this.pullPendingMessagesFromSupabase(false);
+        if (this.myNrp && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+          void this.syncPendingMessages(false);
         }
-      }, 12000);
+      }, 15000);
     }
   }
 
   public async pullPendingMessagesFromSupabase(force: boolean = false): Promise<void> {
+    return this.syncPendingMessages(force);
+  }
+
+  public async syncPendingMessages(force: boolean = false): Promise<void> {
     if (!this.myNrp || !/^[0-9]{6}$/.test(this.myNrp)) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     if (this.isPullingSupabaseMessages) return;
 
     const now = Date.now();
-    if (!force && now - this.lastSupabasePullAt < 1500) return;
+    if (!force && now - this.lastSupabasePullAt < 1200) return;
 
     this.isPullingSupabaseMessages = true;
     this.lastSupabasePullAt = now;
@@ -1801,32 +1810,42 @@ export class P2PManager {
       }
 
       if (immediateDeleteIds.length > 0) {
-        void supabaseSignaling.deletePendingMessages(immediateDeleteIds);
+        await supabaseSignaling.deletePendingMessages(immediateDeleteIds);
       }
 
       const duplicateIds: string[] = [];
       for (const row of messageRows) {
-        const payload = row.payload && typeof row.payload === 'object' ? row.payload : null;
-        if (!payload) {
+        const rawPayload = row.payload && typeof row.payload === 'object' ? row.payload : null;
+        if (!rawPayload) {
           duplicateIds.push(row.id);
           continue;
         }
+        const mergedPayload: Record<string, any> = {
+          ...rawPayload,
+          docId: row.id,
+          msgId: rawPayload.msgId || row.msg_id,
+          packetType: rawPayload.packetType || row.packet_type || 'WAU_CHAT',
+          fromNrp: rawPayload.fromNrp || row.from_nrp,
+          toNrp: rawPayload.toNrp || row.to_nrp,
+          createdAt: rawPayload.createdAt || row.created_at,
+        };
+
         const alreadyHandledDoc = this.processedFirestoreDocIds.has(row.id);
         const alreadyHandledMsg =
-          payload.packetType === 'WAU_CHAT' &&
-          typeof payload.msgId === 'string' &&
-          this.processedMsgIds.has(payload.msgId);
+          mergedPayload.packetType === 'WAU_CHAT' &&
+          typeof mergedPayload.msgId === 'string' &&
+          this.processedMsgIds.has(mergedPayload.msgId);
 
         if (alreadyHandledDoc || alreadyHandledMsg) {
           duplicateIds.push(row.id);
           continue;
         }
 
-        await this.processFirestoreMessageDoc(row.id, { ...payload, docId: row.id }, true);
+        await this.processFirestoreMessageDoc(row.id, mergedPayload, true);
       }
 
       if (duplicateIds.length > 0) {
-        void supabaseSignaling.deletePendingMessages(duplicateIds);
+        await supabaseSignaling.deletePendingMessages(duplicateIds);
       }
     } catch (err) {
       console.info('Gagal menarik pesan tertunda dari Supabase:', err);
@@ -1850,7 +1869,7 @@ export class P2PManager {
       return;
     }
 
-    // Tunda hapus sebentar untuk jalur broadcast langsung agar upsert pengirim selesai lebih dulu
+    // Tunda hapus sebentar untuk jalur broadcast langsung agar insert pengirim selesai lebih dulu
     const timer = setTimeout(() => {
       this.pendingBroadcastDeleteTimers.delete(cleanId);
       void supabaseSignaling.deletePendingMessage(cleanId);
@@ -1865,7 +1884,7 @@ export class P2PManager {
   ): Promise<void> {
     if (!data || this.processedFirestoreDocIds.has(docId)) {
       if (fromSupabaseTable && docId) {
-        void this.deleteFirestoreMessageDoc(docId, true);
+        await this.deleteFirestoreMessageDoc(docId, true);
       }
       return;
     }
@@ -1898,18 +1917,16 @@ export class P2PManager {
         this.onPeerPresenceCallback?.(peerNrp, true);
         this.onTypingStatusCallback?.(peerNrp, false, 'typing');
 
-        // Send delivery ACK back to sender via PeerJS + Firestore
-        if (data.msgId) {
-          this.sendChatAck(peerNrp, data.msgId);
-          void this.writeFirestoreMessagePacket(peerNrp, {
-            msgId: `ack_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            packetType: 'WAU_ACK',
-            replyMsgId: data.msgId,
-          });
-        }
-
         const effectiveMsgId = data.msgId || docId || 'm-' + Date.now();
         if (this.processedMsgIds.has(effectiveMsgId)) {
+          if (data.msgId) {
+            this.sendChatAck(peerNrp, data.msgId);
+            await this.writeFirestoreMessagePacket(peerNrp, {
+              msgId: `ack_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              packetType: 'WAU_ACK',
+              replyMsgId: data.msgId,
+            });
+          }
           return;
         }
         this.processedMsgIds.add(effectiveMsgId);
@@ -1962,6 +1979,16 @@ export class P2PManager {
         });
 
         this.onMessageCallback?.(peerNrp, msg);
+
+        // Kirim balik sinyal ACK (Centang 2) ke pengirim setelah pesan berhasil masuk ke aplikasi & localStorage
+        if (data.msgId) {
+          this.sendChatAck(peerNrp, data.msgId);
+          await this.writeFirestoreMessagePacket(peerNrp, {
+            msgId: `ack_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            packetType: 'WAU_ACK',
+            replyMsgId: data.msgId,
+          });
+        }
 
         if (hasChunkedFile && data.fileId && data.totalChunks) {
           void this.reassembleChunkedFileFromFirestore(
@@ -2067,8 +2094,8 @@ export class P2PManager {
         });
       }
     } finally {
-      // Hapus pesan sementara dari tabel `messages` Supabase setelah berhasil diproses
-      void this.deleteFirestoreMessageDoc(docId, fromSupabaseTable);
+      // Hapus pesan sementara dari tabel `messages` Supabase setelah berhasil diproses & ACK dikirim
+      await this.deleteFirestoreMessageDoc(docId, fromSupabaseTable);
     }
   }
 
@@ -2219,18 +2246,20 @@ export class P2PManager {
     }
 
     try {
-      const [dbRes, broadcastRes] = await Promise.all([
-        supabaseSignaling.savePendingMessage({
-          id: safeId,
-          msg_id: String(docData.msgId || safeId),
-          packet_type: opts.packetType,
-          from_nrp: this.myNrp,
-          to_nrp: cleanTarget,
-          payload: docData,
-          created_at: docData.createdAt,
-        }),
-        supabaseSignaling.broadcast('chat_message', docData, 8000),
-      ]);
+      // 1. Selalu lakukan INSERT ke tabel `messages` Supabase terlebih dahulu (baik lawan online maupun offline)
+      const dbRes = await supabaseSignaling.insertPendingMessage({
+        id: safeId,
+        msg_id: String(docData.msgId || safeId),
+        packet_type: opts.packetType,
+        from_nrp: this.myNrp,
+        to_nrp: cleanTarget,
+        payload: docData,
+        created_at: docData.createdAt,
+      });
+
+      // 2. Kemudian kirim sinyal realtime Broadcast via waau_signaling untuk pengiriman instan jika lawan sedang online
+      const broadcastRes = await supabaseSignaling.broadcast('chat_message', docData, 8000);
+
       if (dbRes.ok || broadcastRes.ok) {
         return { ok: true };
       }
@@ -4718,8 +4747,10 @@ export class P2PManager {
       this.peerRef.current = null;
     }
 
+    supabaseSignaling.reconnect();
     this.startFirestoreListeners();
     void this.syncMyProfileToFirestore(true);
+    void this.syncPendingMessages(true);
 
     await new Promise((r) => setTimeout(r, 500));
     this.connectPeer();
@@ -5410,18 +5441,16 @@ export class P2PManager {
           data: encryptedChunk.ciphertext,
           createdAt: Date.now(),
         };
-        const [dbChunkRes, res] = await Promise.all([
-          supabaseSignaling.savePendingMessage({
-            id: `${fileId}_c_${chunkIndex}`.slice(0, 140),
-            msg_id: msgId,
-            packet_type: 'FILE_CHUNK',
-            from_nrp: this.myNrp,
-            to_nrp: cleanNrp,
-            payload: chunkPayload,
-            created_at: chunkPayload.createdAt,
-          }),
-          supabaseSignaling.broadcast('file_chunk', chunkPayload, 8000),
-        ]);
+        const dbChunkRes = await supabaseSignaling.insertPendingMessage({
+          id: `${fileId}_c_${chunkIndex}`.slice(0, 140),
+          msg_id: msgId,
+          packet_type: 'FILE_CHUNK',
+          from_nrp: this.myNrp,
+          to_nrp: cleanNrp,
+          payload: chunkPayload,
+          created_at: chunkPayload.createdAt,
+        });
+        const res = await supabaseSignaling.broadcast('file_chunk', chunkPayload, 8000);
         if (!dbChunkRes.ok && !res.ok) {
           throw new Error(
             dbChunkRes.error || res.error || 'Gagal mengirim potongan lampiran melalui Supabase.'
