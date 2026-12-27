@@ -19,10 +19,10 @@ import { normalizeNrp } from './crypto';
  * dapat langsung berjalan tanpa server tambahan.
  */
 export const LIVEKIT_URL =
-  import.meta.env.VITE_LIVEKIT_URL || 'wss://zoom-diskomlek-1fm77w0s.livekit.cloud';
-const LIVEKIT_API_KEY = import.meta.env.VITE_LIVEKIT_API_KEY || 'APIH6DvwubQHEZJ';
+  import.meta.env.VITE_LIVEKIT_URL || 'wss://whatsappau-sg-7hdv5qku.livekit.cloud';
+const LIVEKIT_API_KEY = import.meta.env.VITE_LIVEKIT_API_KEY || 'APInYAhSKTK34RU';
 const LIVEKIT_API_SECRET =
-  import.meta.env.VITE_LIVEKIT_API_SECRET || 'zQVE8zm7R2AoGwMryMYqs9AbD8fIGxEV4HYYMFT9NGX';
+  import.meta.env.VITE_LIVEKIT_API_SECRET || 'qBPRQhYJP47pPpf8PyhQVd7MxjB11p3OWBE6EFoPhzf';
 
 function base64UrlEncodeBytes(bytes: Uint8Array): string {
   let binary = '';
@@ -502,8 +502,12 @@ class LiveKitManager {
         await Promise.race([
           room.connect(LIVEKIT_URL, token, {
             autoSubscribe: true,
+            maxRetries: 2,
             peerConnectionTimeout: 20000,
             websocketTimeout: 20000,
+            rtcConfig: {
+              iceTransportPolicy: 'relay',
+            },
           }),
           timeoutPromise,
         ]);
