@@ -1,5 +1,6 @@
 import { createClient, RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
 
+// Project ref whatsappau terverifikasi aktif: xyfxrhwqcrmjrbrnpzdm ("rn", bukan "m")
 export const SUPABASE_URL = 'https://xyfxrhwqcrmjrbrnpzdm.supabase.co';
 export const SUPABASE_ANON_KEY = 'sb_publishable_FBZjcO0k-bDviasKAcrcGg_gktqeyT_';
 
@@ -307,13 +308,28 @@ class SupabaseSignalingClient {
         if (error.code === '23505') {
           return { ok: true };
         }
-        console.warn('Supabase messages INSERT error:', error.message);
-        return { ok: false, error: error.message || 'Gagal menyimpan pesan ke tabel messages.' };
+        const errMsg = error.message || 'Gagal menyimpan pesan ke tabel messages.';
+        console.warn('Supabase messages INSERT error:', errMsg);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('waau-supabase-error', {
+              detail: { op: 'INSERT', message: errMsg, code: error.code || '' },
+            })
+          );
+        }
+        return { ok: false, error: errMsg };
       }
       return { ok: true };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.warn('Supabase messages INSERT exception:', msg);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('waau-supabase-error', {
+            detail: { op: 'INSERT', message: msg, code: 'EXCEPTION' },
+          })
+        );
+      }
       return { ok: false, error: msg };
     }
   }

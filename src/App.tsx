@@ -114,6 +114,7 @@ export default function App() {
   const [idlePinInput, setIdlePinInput] = useState('');
   const [idlePinError, setIdlePinError] = useState('');
   const [isStandbyActive, setIsStandbyActive] = useState(false);
+  const [supabaseErrorToast, setSupabaseErrorToast] = useState<string | null>(null);
   const lastUserInteractionRef = useRef<number>(Date.now());
   const isStandbyActiveRef = useRef(false);
   isStandbyActiveRef.current = isStandbyActive;
@@ -140,6 +141,26 @@ export default function App() {
         autoDimStandbyEnabled: next,
       };
     });
+  }, []);
+
+  useEffect(() => {
+    let hideTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleSupabaseError = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ op?: string; message?: string }>)?.detail;
+      const msg = detail?.message?.trim();
+      if (!msg) return;
+      const prefix = detail?.op ? `Supabase ${detail.op}: ` : 'Supabase: ';
+      setSupabaseErrorToast(`${prefix}${msg}`);
+      if (hideTimer) clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => {
+        setSupabaseErrorToast(null);
+      }, 6500);
+    };
+    window.addEventListener('waau-supabase-error', handleSupabaseError);
+    return () => {
+      window.removeEventListener('waau-supabase-error', handleSupabaseError);
+      if (hideTimer) clearTimeout(hideTimer);
+    };
   }, []);
 
   const [showPermissionsSetup, setShowPermissionsSetup] = useState<boolean>(() => {
@@ -2843,6 +2864,16 @@ export default function App() {
           darkMode={darkMode}
           onClose={() => setShowLinkedDevices(false)}
         />
+      )}
+
+      {supabaseErrorToast && (
+        <div
+          role="alert"
+          onClick={() => setSupabaseErrorToast(null)}
+          className="fixed top-4 left-1/2 -translate-x-1/2 z-[120] max-w-[92vw] px-4 py-2.5 rounded-xl bg-red-600/95 text-white text-xs font-medium shadow-2xl border border-red-400/50 cursor-pointer flex items-center gap-2"
+        >
+          <span className="break-words">{supabaseErrorToast}</span>
+        </div>
       )}
     </div>
   );
