@@ -1,9 +1,7 @@
 import { createClient, RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
 
-export const SUPABASE_URL =
-  import.meta.env.VITE_SUPABASE_URL || 'https://xyfxrhwqcrmjrbrnpzdm.supabase.co';
-export const SUPABASE_ANON_KEY =
-  import.meta.env.VITE_SUPABASE_ANON_KEY || 'sb_publishable_FBZjcO0k-bDviasKAcrcGg_gktqeyT_';
+export const SUPABASE_URL = 'https://xyfxrhwqcrmjrbrnpzdm.supabase.co';
+export const SUPABASE_ANON_KEY = 'sb_publishable_FBZjcO0k-bDviasKAcrcGg_gktqeyT_';
 
 export const WAAU_SIGNALING_CHANNEL = 'waau_signaling';
 
@@ -44,9 +42,34 @@ class SupabaseSignalingClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingQueue: Array<{ event: SignalingEventName; payload: Record<string, any> }> = [];
   private activeEpoch = 0;
+  private statusListeners: Set<(isOk: boolean, rawStatus: string) => void> = new Set();
+  private lastChannelState: string = 'INIT';
 
   public getIsSubscribed(): boolean {
     return this.isSubscribed;
+  }
+
+  public getLastChannelState(): string {
+    return this.lastChannelState;
+  }
+
+  public subscribeStatus(listener: (isOk: boolean, rawStatus: string) => void): () => void {
+    this.statusListeners.add(listener);
+    try {
+      listener(this.isSubscribed, this.lastChannelState);
+    } catch {}
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  private emitChannelState(isOk: boolean, rawStatus: string): void {
+    this.lastChannelState = rawStatus;
+    this.statusListeners.forEach((cb) => {
+      try {
+        cb(isOk, rawStatus);
+      } catch {}
+    });
   }
 
   public setHandlers(handlers: SignalingHandlers): void {
@@ -147,16 +170,19 @@ class SupabaseSignalingClient {
 
     this.channel = ch;
 
-    ch.subscribe((status) => {
+    ch.subscribe((status, err) => {
       if (this.activeEpoch !== myEpoch) return;
       if (status === 'SUBSCRIBED') {
         this.isSubscribed = true;
         this.isSubscribing = false;
+        this.emitChannelState(true, 'SUBSCRIBED');
         this.handlers.onStatusChange?.('connected');
         void this.flushPendingQueue();
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
         this.isSubscribed = false;
         this.isSubscribing = false;
+        const errInfo = err ? `${status}: ${err.message || String(err)}` : status;
+        this.emitChannelState(false, errInfo);
         this.handlers.onStatusChange?.('disconnected');
         this.scheduleReconnect(2000);
       }
@@ -221,6 +247,7 @@ class SupabaseSignalingClient {
     this.clearReconnectTimer();
     this.isSubscribed = false;
     this.isSubscribing = false;
+    this.emitChannelState(false, 'RECONNECTING');
     if (this.channel) {
       try {
         void supabase.removeChannel(this.channel);
@@ -235,6 +262,7 @@ class SupabaseSignalingClient {
     this.clearReconnectTimer();
     this.isSubscribed = false;
     this.isSubscribing = false;
+    this.emitChannelState(false, 'DISCONNECTED');
     if (this.channel) {
       try {
         void supabase.removeChannel(this.channel);

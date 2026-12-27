@@ -19,15 +19,9 @@ import { normalizeNrp } from './crypto';
  * Helper Web Crypto API HS256 di bawah ini dibuat khusus agar prototipe APK internal
  * dapat langsung berjalan tanpa server tambahan.
  */
-export const LIVEKIT_URL = (
-  import.meta.env.VITE_LIVEKIT_URL || 'wss://whatsappau-sg-7hdv5qku.livekit.cloud'
-).trim();
-const LIVEKIT_API_KEY = (
-  import.meta.env.VITE_LIVEKIT_API_KEY || 'APInYAhSKTK34RU'
-).trim();
-const LIVEKIT_API_SECRET = (
-  import.meta.env.VITE_LIVEKIT_API_SECRET || 'qBPRQhYjP47pPpf8PyhQVd7MxjBllp3OWBE6EFoPhzf'
-).trim();
+export const LIVEKIT_URL = 'wss://whatsappau-sg-7hdv5qku.livekit.cloud';
+const LIVEKIT_API_KEY = 'APInYAhSKTK34RU';
+const LIVEKIT_API_SECRET = 'qBPRQhYjP47pPpf8PyhQVd7MxjBllp3OWBE6EFoPhzf';
 
 function base64UrlEncodeBytes(bytes: Uint8Array): string {
   let binary = '';
@@ -408,13 +402,60 @@ class LiveKitManager {
       );
       if (this.connectEpoch !== myEpoch) return false;
 
-      // Langkah 3: Hubungkan room.connect(LIVEKIT_URL, token, { autoSubscribe: true, rtcConfig: { iceTransportPolicy: 'all' } }) tanpa Promise.race()
+      // Langkah 3: Uji fetch cepat (5s), putuskan room lama jika ada, lalu new Room + room.connect({ autoSubscribe: true })
       currentStep = 'Langkah 3 (Menghubungkan ke server suara)';
       let lastStageCode: '3A' | '3B' | '3C' = '3A';
-      let lastStageLabel = 'Buka WebSocket ke LiveKit';
+      let lastStageLabel = 'Uji koneksi & buka WebSocket ke LiveKit';
       let lastLiveKitErrorMsg = '';
       let lastDisconnectReason: string = '';
       let timedOut = false;
+
+      // Uji fetch cepat (timeout 5 detik) ke server HTTPS LiveKit sebelum membuka WebSocket
+      const probeHttpsUrl = LIVEKIT_URL.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:');
+      emitStatus(`3A: Uji koneksi server (${probeHttpsUrl})...`);
+      const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      let probeTimedOut = false;
+      const probeTimer = setTimeout(() => {
+        probeTimedOut = true;
+        try {
+          abortCtrl?.abort();
+        } catch {}
+      }, 5000);
+      try {
+        const probeResp = await fetch(probeHttpsUrl, {
+          method: 'GET',
+          cache: 'no-store',
+          signal: abortCtrl?.signal,
+        });
+        if (!probeResp.ok) {
+          throw new Error(`HTTP ${probeResp.status} ${probeResp.statusText}`.trim());
+        }
+      } catch (fetchErr) {
+        if (this.connectEpoch === myEpoch) {
+          this.isConnected = false;
+          this.isConnecting = false;
+          const rawFetchErr = extractLiveKitRawError(fetchErr);
+          const fetchFailMsg = probeTimedOut
+            ? `Gagal di tahap 3A (Uji fetch timeout 5 detik ke ${probeHttpsUrl}): ${rawFetchErr}`
+            : `Gagal di tahap 3A (Uji fetch gagal ke ${probeHttpsUrl}): ${rawFetchErr}`;
+          console.error('LiveKit HTTP probe failed:', fetchFailMsg, fetchErr);
+          emitStatus(fetchFailMsg);
+          this.callbacks.onError?.(fetchFailMsg);
+        }
+        return false;
+      } finally {
+        clearTimeout(probeTimer);
+      }
+      if (this.connectEpoch !== myEpoch) return false;
+
+      // Pastikan room lama benar-benar diputus sebelum membuat new Room() baru
+      const currentRoom = this.room;
+      this.room = null;
+      try {
+        currentRoom?.removeAllListeners();
+        await currentRoom?.disconnect();
+      } catch {}
+      if (this.connectEpoch !== myEpoch) return false;
 
       const room = new Room({
         adaptiveStream: true,
@@ -559,9 +600,6 @@ class LiveKitManager {
 
         await room.connect(LIVEKIT_URL, token, {
           autoSubscribe: true,
-          rtcConfig: {
-            iceTransportPolicy: 'all',
-          },
         });
       } catch (connectErr) {
         clearConnectTimeout();

@@ -12,6 +12,7 @@ import {
   ArrowLeft,
   X,
 } from 'lucide-react';
+import { supabaseSignaling } from '../utils/supabaseClient';
 
 interface HeaderProps {
   darkMode: boolean;
@@ -42,8 +43,20 @@ export const Header: React.FC<HeaderProps> = ({
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [sbOk, setSbOk] = useState(() => supabaseSignaling.getIsSubscribed());
+  const [sbDetail, setSbDetail] = useState(() => supabaseSignaling.getLastChannelState());
   const menuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const unsub = supabaseSignaling.subscribeStatus((isOk, rawStatus) => {
+      setSbOk(isOk);
+      setSbDetail(rawStatus);
+    });
+    return () => {
+      unsub();
+    };
+  }, []);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -122,6 +135,20 @@ export const Header: React.FC<HeaderProps> = ({
           className={`w-2.5 h-2.5 rounded-full shrink-0 ${getStatusColor()} shadow`}
           title={`Status P2P: ${connectionStatus}`}
         />
+        <span
+          className={`text-[10px] font-mono font-bold tracking-tight shrink-0 px-1.5 py-0.5 rounded border ${
+            sbOk
+              ? darkMode
+                ? 'text-[#25D366] bg-[#00A884]/15 border-[#00A884]/35'
+                : 'text-emerald-700 bg-emerald-50 border-emerald-300'
+              : darkMode
+              ? 'text-red-400 bg-red-500/15 border-red-400/35'
+              : 'text-red-600 bg-red-50 border-red-300'
+          }`}
+          title={`Supabase channel waau_signaling: ${sbDetail}`}
+        >
+          {sbOk ? 'SB: OK' : 'SB: ERR'}
+        </span>
         <button
           type="button"
           onClick={onResetConnection}
