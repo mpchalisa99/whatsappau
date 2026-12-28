@@ -496,6 +496,44 @@ class SupabaseSignalingClient {
       return null;
     }
   }
+
+  public async invokeSendFcm(payload: {
+    to_nrp: string;
+    type: 'CALL' | 'CHAT';
+    title?: string;
+    body?: string;
+    data?: Record<string, any>;
+  }): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const cleanTo = String(payload.to_nrp || '').replace(/\D/g, '').slice(0, 6);
+      if (cleanTo.length !== 6) {
+        return { ok: false, error: 'to_nrp tidak valid.' };
+      }
+
+      const { data, error } = await supabase.functions.invoke('send-fcm', {
+        body: {
+          to_nrp: cleanTo,
+          type: payload.type,
+          title: payload.title || '',
+          body: payload.body || '',
+          data: payload.data || {},
+        },
+      });
+
+      if (error) {
+        console.info('send-fcm invoke skipped:', error.message);
+        return { ok: false, error: error.message };
+      }
+      if (data && typeof data === 'object' && (data as any).ok === false) {
+        return { ok: false, error: String((data as any).error || (data as any).reason || '') };
+      }
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.info('send-fcm invoke exception:', msg);
+      return { ok: false, error: msg };
+    }
+  }
 }
 
 export const supabaseSignaling = new SupabaseSignalingClient();

@@ -1365,6 +1365,28 @@ export class P2PManager {
     const cleanTarget = normalizeNrp(targetNrp);
     if (!cleanTarget || !this.myNrp) return;
 
+    const resolvedCallId = callId || this.activeFirestoreCallId || '';
+    const callerName = this.myProfile?.name || this.myNrp;
+
+    // 1. Trigger Supabase Edge Function send-fcm in background (non-blocking Deep Doze wake-up)
+    void supabaseSignaling.invokeSendFcm({
+      to_nrp: cleanTarget,
+      type: 'CALL',
+      title: callerName,
+      body: callType === 'video' ? 'Panggilan video masuk' : 'Panggilan suara masuk',
+      data: {
+        type: 'CALL',
+        action: 'incoming_call',
+        callerName,
+        callerNrp: this.myNrp,
+        callType: callType === 'video' ? 'video' : 'audio',
+        callId: resolvedCallId,
+        roomId: resolvedCallId,
+        roomName: resolvedCallId,
+      },
+    });
+
+    // 2. Keep existing Apps Script FCM wake-up fallback safely in background
     try {
       await fetch(FCM_APPS_SCRIPT_URL, {
         method: 'POST',
@@ -1372,12 +1394,12 @@ export class P2PManager {
         body: JSON.stringify({
           action: 'ring',
           targetNrp: cleanTarget,
-          callerName: this.myProfile?.name || this.myNrp,
+          callerName,
           callerNrp: this.myNrp,
           callType,
-          callId: callId || this.activeFirestoreCallId || '',
-          roomId: callId || this.activeFirestoreCallId || '',
-          roomName: callId || this.activeFirestoreCallId || '',
+          callId: resolvedCallId,
+          roomId: resolvedCallId,
+          roomName: resolvedCallId,
         }),
       });
     } catch (err) {
@@ -2407,6 +2429,26 @@ export class P2PManager {
 
       // 2. Kemudian kirim sinyal realtime Broadcast via waau_signaling untuk pengiriman instan jika lawan sedang online
       const broadcastRes = await supabaseSignaling.broadcast('chat_message', docData, 8000);
+
+      // 3. Picu push wake-up FCM (background, tanpa memblokir pengiriman & tanpa membocorkan plaintext AES-256-GCM)
+      if (opts.packetType === 'WAU_CHAT') {
+        const senderName = this.myProfile?.name || `Prajurit (${this.myNrp})`;
+        void supabaseSignaling.invokeSendFcm({
+          to_nrp: cleanTarget,
+          type: 'CHAT',
+          title: senderName,
+          body: 'Anda menerima pesan terenkripsi baru',
+          data: {
+            type: 'CHAT',
+            callerName: senderName,
+            callerNrp: this.myNrp,
+            senderNrp: this.myNrp,
+            nrp: this.myNrp,
+            msgId: String(docData.msgId || safeId),
+            message: 'Anda menerima pesan terenkripsi baru',
+          },
+        });
+      }
 
       if (dbRes.ok || broadcastRes.ok) {
         return { ok: true };
