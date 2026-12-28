@@ -74,6 +74,7 @@ interface ChatRoomProps {
   onAddReaction: (msgId: string, emoji: string) => void;
   onClearChat: (chatId: string) => void;
   onDeleteContact: (contactId: string) => void;
+  onRenameGroup?: (groupId: string, newName: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const VoiceNotePlayer: React.FC<{
@@ -210,6 +211,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   onAddReaction,
   onClearChat,
   onDeleteContact,
+  onRenameGroup,
 }) => {
   const [inputText, setInputText] = useState('');
   const [showAttachMenu, setShowAttachMenu] = useState(false);
@@ -225,6 +227,55 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [groupMembers, setGroupMembers] = useState<GroupMemberRow[]>([]);
   const [loadingGroupMembers, setLoadingGroupMembers] = useState(false);
+  const [isEditingGroupName, setIsEditingGroupName] = useState(false);
+  const [groupNameDraft, setGroupNameDraft] = useState(chat.name);
+  const [savingGroupName, setSavingGroupName] = useState(false);
+  const [groupNameError, setGroupNameError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setGroupNameDraft(chat.name);
+    setGroupNameError(null);
+    setIsEditingGroupName(false);
+  }, [chat.id, chat.name, showContactInfo]);
+
+  const handleSaveGroupName = async () => {
+    const trimmed = groupNameDraft.trim();
+    if (!trimmed) {
+      setGroupNameError('Nama grup tidak boleh kosong.');
+      return;
+    }
+    if (!onRenameGroup) {
+      setIsEditingGroupName(false);
+      return;
+    }
+    setSavingGroupName(true);
+    setGroupNameError(null);
+    const res = await onRenameGroup(chat.id, trimmed);
+    setSavingGroupName(false);
+    if (!res.ok && res.error) {
+      setGroupNameError(res.error);
+      return;
+    }
+    setIsEditingGroupName(false);
+  };
+
+  // Resolve nama anggota dari profil sendiri, peserta lokal, maupun daftar kontak jika group_members hanya menyimpan NRP
+  const enrichMemberName = (m: GroupMemberRow): GroupMemberRow => {
+    const looksGeneric = !m.name || m.name === `Prajurit (${m.nrp})`;
+    if (!looksGeneric) return m;
+    if (m.nrp === currentUser.id) {
+      return { ...m, name: currentUser.name, rank: currentUser.rank, unit: currentUser.unit };
+    }
+    const fromParticipant = chat.participants?.find((p) => p.id === m.nrp);
+    if (fromParticipant && fromParticipant.name && fromParticipant.name !== `Prajurit (${m.nrp})`) {
+      return { ...m, name: fromParticipant.name, rank: m.rank || fromParticipant.rank, unit: m.unit || fromParticipant.unit };
+    }
+    const fromDirectory = forwardTargets.find((t) => !t.isGroup && t.id === m.nrp);
+    if (fromDirectory && fromDirectory.name) {
+      return { ...m, name: fromDirectory.name, rank: m.rank || fromDirectory.rank, unit: m.unit || fromDirectory.unit };
+    }
+    return m;
+  };
 
   // Ambil daftar anggota grup langsung dari Supabase group_members
   useEffect(() => {
@@ -260,7 +311,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     };
   }, [chat.id, chat.isGroup, showContactInfo, chat.participants]);
 
-  const resolvedGroupMembers: GroupMemberRow[] =
+  const resolvedGroupMembers: GroupMemberRow[] = (
     groupMembers.length > 0
       ? groupMembers
       : Array.isArray(chat.participants)
@@ -271,7 +322,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             rank: p.rank,
             unit: p.unit,
           }))
-        : [];
+        : []
+  ).map(enrichMemberName);
   const groupMemberCount = resolvedGroupMembers.length;
 
   // Pre-send universal file preview state
@@ -1421,7 +1473,69 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 {getInitial(chat.name)}
               </div>
             )}
-            <h3 className="text-lg font-bold flex-shrink-0">{chat.name}</h3>
+            {chat.isGroup && isEditingGroupName ? (
+              <div className="w-full space-y-2 flex-shrink-0">
+                <input
+                  type="text"
+                  value={groupNameDraft}
+                  onChange={(e) => setGroupNameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleSaveGroupName();
+                  }}
+                  placeholder="Nama grup..."
+                  maxLength={60}
+                  autoFocus
+                  className={`w-full px-3 py-2 rounded-xl border text-sm font-semibold text-center focus:outline-none focus:ring-2 focus:ring-[#00A884] ${
+                    darkMode
+                      ? 'bg-[#111B21] border-[#374248] text-white'
+                      : 'bg-gray-50 border-gray-300 text-gray-900'
+                  }`}
+                />
+                {groupNameError && (
+                  <p className="text-[11px] text-red-400 break-words">{groupNameError}</p>
+                )}
+                <div className="flex gap-2 justify-center">
+                  <button
+                    type="button"
+                    disabled={savingGroupName}
+                    onClick={() => {
+                      setIsEditingGroupName(false);
+                      setGroupNameDraft(chat.name);
+                      setGroupNameError(null);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-gray-600 text-white text-xs font-semibold"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingGroupName}
+                    onClick={() => void handleSaveGroupName()}
+                    className="px-3.5 py-1.5 rounded-lg bg-[#00A884] text-white text-xs font-bold disabled:opacity-60"
+                  >
+                    {savingGroupName ? 'Menyimpan...' : 'Simpan Nama'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center justify-center gap-2 flex-shrink-0">
+                <h3 className="text-lg font-bold">{chat.name}</h3>
+                {chat.isGroup && onRenameGroup && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGroupNameDraft(chat.name);
+                      setGroupNameError(null);
+                      setIsEditingGroupName(true);
+                    }}
+                    className="p-1.5 rounded-full hover:bg-black/10 dark:hover:bg-white/10 text-[#00A884]"
+                    title="Ubah Nama Grup"
+                  >
+                    <Pencil className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            )}
             {chat.isGroup ? (
               <>
                 <p className="text-xs text-[#00A884] font-semibold mt-1">

@@ -537,17 +537,19 @@ class SupabaseSignalingClient {
 
   private normalizeGroupMemberRow(row: any): GroupMemberRow | null {
     if (!row || typeof row !== 'object') return null;
-    const rawNrp = row.member_nrp ?? row.nrp ?? row.user_nrp ?? row.user_id ?? '';
+    const rawNrp = row.nrp ?? row.member_nrp ?? row.user_nrp ?? row.user_id ?? '';
     const nrp = String(rawNrp).replace(/\D/g, '').slice(0, 6);
     if (nrp.length !== 6) return null;
-    const name = String(row.member_name ?? row.name ?? row.display_name ?? '').trim() || `Prajurit (${nrp})`;
+    const rawName = String(row.member_name ?? row.name ?? row.display_name ?? '').trim();
+    const role = row.role ? String(row.role).trim() : 'member';
     const rank = row.rank ? String(row.rank).trim() : undefined;
     const unit = row.unit ? String(row.unit).trim() : undefined;
     const groupId = String(row.group_id ?? row.groupId ?? '').trim();
     return {
       groupId,
       nrp,
-      name,
+      name: rawName || `Prajurit (${nrp})`,
+      role,
       rank,
       unit,
     };
@@ -557,81 +559,110 @@ class SupabaseSignalingClient {
     id: string;
     name: string;
     createdBy: string;
-    members: Array<{ nrp: string; name: string; rank?: string; unit?: string }>;
+    members: Array<{ nrp: string; name?: string; role?: string; rank?: string; unit?: string }>;
   }): Promise<{ ok: boolean; error?: string }> {
     try {
       const groupId = String(params.id || '').trim();
       const groupName = String(params.name || '').trim();
       const creatorNrp = String(params.createdBy || '').replace(/\D/g, '').slice(0, 6);
       if (!groupId || !groupName || creatorNrp.length !== 6) {
-        return { ok: false, error: 'Data grup tidak valid.' };
+        return { ok: false, error: 'Data grup tidak valid (id/nama/NRP pembuat kosong).' };
       }
 
       const now = Date.now();
-      let { error: groupErr } = await supabase.from('groups').insert({
-        id: groupId,
-        name: groupName,
-        created_by: creatorNrp,
-        created_at: now,
-      });
+      // 1. Upsert ke public.groups (kolom: id, name, created_by, created_at, updated_at)
+      let { error: groupErr } = await supabase
+        .from('groups')
+        .upsert(
+          {
+            id: groupId,
+            name: groupName,
+            created_by: creatorNrp,
+            created_at: now,
+            updated_at: now,
+          },
+          { onConflict: 'id' }
+        );
 
       if (groupErr && /column|schema cache/i.test(groupErr.message || '')) {
-        const retryMinimal = await supabase.from('groups').insert({
-          id: groupId,
-          name: groupName,
-          created_by: creatorNrp,
-        });
-        groupErr = retryMinimal.error;
+        const retryNoUpdated = await supabase
+          .from('groups')
+          .upsert(
+            {
+              id: groupId,
+              name: groupName,
+              created_by: creatorNrp,
+              created_at: now,
+            },
+            { onConflict: 'id' }
+          );
+        groupErr = retryNoUpdated.error;
+        if (groupErr && /column|schema cache/i.test(groupErr.message || '')) {
+          const retryIso = await supabase
+            .from('groups')
+            .upsert(
+              {
+                id: groupId,
+                name: groupName,
+                created_by: creatorNrp,
+                created_at: new Date(now).toISOString(),
+                updated_at: new Date(now).toISOString(),
+              },
+              { onConflict: 'id' }
+            );
+          groupErr = retryIso.error;
+        }
       }
 
-      if (groupErr && !/duplicate|already exists|23505/i.test(groupErr.message || '')) {
-        console.warn('Supabase groups INSERT error:', groupErr.message);
+      if (groupErr) {
+        console.warn('Supabase groups UPSERT error:', groupErr.message);
         return { ok: false, error: groupErr.message };
       }
 
-      const uniqueMembers = new Map<string, { nrp: string; name: string; rank?: string; unit?: string }>();
+      // 2. Upsert ke public.group_members (kolom: group_id, nrp, role, joined_at)
+      const uniqueMembers = new Map<string, { nrp: string; name?: string; role: string }>();
       for (const m of params.members) {
         const cleanNrp = String(m.nrp || '').replace(/\D/g, '').slice(0, 6);
         if (cleanNrp.length !== 6) continue;
         uniqueMembers.set(cleanNrp, {
           nrp: cleanNrp,
-          name: String(m.name || `Prajurit (${cleanNrp})`).trim(),
-          rank: m.rank,
-          unit: m.unit,
+          name: m.name,
+          role: m.role || (cleanNrp === creatorNrp ? 'admin' : 'member'),
         });
       }
 
-      const fullRows = Array.from(uniqueMembers.values()).map((m) => ({
+      const exactRows = Array.from(uniqueMembers.values()).map((m) => ({
         group_id: groupId,
-        member_nrp: m.nrp,
-        member_name: m.name,
-        rank: m.rank || 'Prajurit AU',
-        unit: m.unit || 'Satuan TNI AU',
+        nrp: m.nrp,
+        role: m.role,
         joined_at: now,
       }));
 
-      if (fullRows.length > 0) {
-        let { error: memberErr } = await supabase.from('group_members').insert(fullRows);
+      if (exactRows.length > 0) {
+        let { error: memberErr } = await supabase
+          .from('group_members')
+          .upsert(exactRows, { onConflict: 'group_id,nrp' });
+
         if (memberErr && /column|schema cache/i.test(memberErr.message || '')) {
-          const minimalRows = Array.from(uniqueMembers.values()).map((m) => ({
+          const legacyRows = Array.from(uniqueMembers.values()).map((m) => ({
             group_id: groupId,
             member_nrp: m.nrp,
-            member_name: m.name,
+            member_name: m.name || `Prajurit (${m.nrp})`,
           }));
-          const retryRes = await supabase.from('group_members').insert(minimalRows);
-          memberErr = retryRes.error;
-          if (memberErr && /column|schema cache/i.test(memberErr.message || '')) {
-            const altRows = Array.from(uniqueMembers.values()).map((m) => ({
-              group_id: groupId,
-              nrp: m.nrp,
-              name: m.name,
-            }));
-            const altRes = await supabase.from('group_members').insert(altRows);
-            memberErr = altRes.error;
-          }
+          const retryLegacy = await supabase
+            .from('group_members')
+            .upsert(legacyRows, { onConflict: 'group_id,member_nrp' });
+          memberErr = retryLegacy.error;
+        } else if (memberErr && /there is no unique|on conflict/i.test(memberErr.message || '')) {
+          const insertRes = await supabase.from('group_members').insert(exactRows);
+          memberErr =
+            insertRes.error && !/duplicate|23505/i.test(insertRes.error.message || '')
+              ? insertRes.error
+              : null;
         }
-        if (memberErr && !/duplicate|already exists|23505/i.test(memberErr.message || '')) {
-          console.warn('Supabase group_members INSERT error:', memberErr.message);
+
+        if (memberErr) {
+          console.warn('Supabase group_members UPSERT error:', memberErr.message);
           return { ok: false, error: memberErr.message };
         }
       }
@@ -640,6 +671,52 @@ class SupabaseSignalingClient {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.warn('Supabase createGroupInSupabase exception:', msg);
+      return { ok: false, error: msg };
+    }
+  }
+
+  public async updateGroupNameInSupabase(
+    groupId: string,
+    newName: string,
+    createdBy?: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const cleanId = String(groupId || '').trim();
+      const cleanName = String(newName || '').trim();
+      const cleanCreator = String(createdBy || '').replace(/\D/g, '').slice(0, 6);
+      if (!cleanId || !cleanName) {
+        return { ok: false, error: 'ID grup atau nama grup tidak boleh kosong.' };
+      }
+
+      const now = Date.now();
+      let { error } = await supabase
+        .from('groups')
+        .upsert(
+          {
+            id: cleanId,
+            name: cleanName,
+            ...(cleanCreator.length === 6 ? { created_by: cleanCreator } : {}),
+            updated_at: now,
+          },
+          { onConflict: 'id' }
+        );
+
+      if (error && /column|schema cache/i.test(error.message || '')) {
+        const retryUpdate = await supabase
+          .from('groups')
+          .update({ name: cleanName })
+          .eq('id', cleanId);
+        error = retryUpdate.error;
+      }
+
+      if (error) {
+        console.warn('Supabase groups rename error:', error.message);
+        return { ok: false, error: error.message };
+      }
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn('Supabase updateGroupNameInSupabase exception:', msg);
       return { ok: false, error: msg };
     }
   }
@@ -678,17 +755,16 @@ class SupabaseSignalingClient {
       const cleanNrp = String(myNrp || '').replace(/\D/g, '').slice(0, 6);
       if (cleanNrp.length !== 6) return [];
 
-      let myMemberships: any[] | null = null;
       let { data, error } = await supabase
         .from('group_members')
         .select('*')
-        .eq('member_nrp', cleanNrp);
+        .eq('nrp', cleanNrp);
 
       if (error && /column|schema cache/i.test(error.message || '')) {
         const retryAlt = await supabase
           .from('group_members')
           .select('*')
-          .eq('nrp', cleanNrp);
+          .eq('member_nrp', cleanNrp);
         data = retryAlt.data;
         error = retryAlt.error;
       }
@@ -697,7 +773,7 @@ class SupabaseSignalingClient {
         console.info('Supabase fetchUserGroups memberships skipped:', error.message);
         return [];
       }
-      myMemberships = Array.isArray(data) ? data : [];
+      const myMemberships = Array.isArray(data) ? data : [];
       const groupIds = Array.from(
         new Set(
           myMemberships
@@ -740,11 +816,19 @@ class SupabaseSignalingClient {
             : typeof rawCreatedAt === 'string'
               ? Date.parse(rawCreatedAt) || Date.now()
               : Date.now();
+        const rawUpdatedAt = gRow?.updated_at;
+        const updatedAt =
+          typeof rawUpdatedAt === 'number'
+            ? rawUpdatedAt
+            : typeof rawUpdatedAt === 'string'
+              ? Date.parse(rawUpdatedAt) || createdAt
+              : createdAt;
         return {
           id: gid,
           name: String(gRow?.name || gid).trim(),
           createdBy: String(gRow?.created_by || '').replace(/\D/g, '').slice(0, 6),
           createdAt,
+          updatedAt,
           members,
         };
       });
@@ -759,6 +843,7 @@ export interface GroupMemberRow {
   groupId: string;
   nrp: string;
   name: string;
+  role?: string;
   rank?: string;
   unit?: string;
 }
@@ -768,6 +853,7 @@ export interface GroupSummary {
   name: string;
   createdBy: string;
   createdAt: number;
+  updatedAt?: number;
   members: GroupMemberRow[];
 }
 

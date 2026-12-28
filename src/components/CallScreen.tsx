@@ -37,6 +37,7 @@ interface CallScreenProps {
   participants?: CallParticipant[];
   directoryPeers?: UserProfile[];
   currentUserNrp?: string;
+  isGroup?: boolean;
   darkMode: boolean;
   onSwitchCamera?: (targetFacing: 'user' | 'environment') => Promise<void> | void;
   onUpgradeToVideo?: () => Promise<void> | void;
@@ -250,6 +251,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   participants,
   directoryPeers = [],
   currentUserNrp = '',
+  isGroup = false,
   onSwitchCamera,
   onUpgradeToVideo,
   onAddParticipant,
@@ -306,7 +308,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             status: callStatus,
           },
         ];
-  const isGroupGrid = effectiveRemotePeers.length >= 2;
+  const isGroupGrid = Boolean(isGroup) || effectiveRemotePeers.length >= 2;
   const totalParticipants = 1 + effectiveRemotePeers.length;
   const hasLocalVideoTrack = Boolean(localStream && localStream.getVideoTracks().length > 0);
 

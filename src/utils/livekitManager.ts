@@ -75,7 +75,7 @@ export async function generateLiveKitToken(
   ttlSeconds: number = 3600
 ): Promise<string> {
   const cleanRoom = (roomName || '').trim();
-  const cleanIdentity = (participantIdentity || '').trim();
+  const cleanIdentity = (normalizeNrp(participantIdentity) || participantIdentity || '').trim();
   if (!cleanRoom) {
     throw new Error('Room name (callId) kosong');
   }
@@ -141,6 +141,7 @@ export interface LiveKitCallbacks {
   onLocalStream?: (stream: MediaStream | null) => void;
   onRemoteStream?: (identity: string, stream: MediaStream) => void;
   onRemoteStreamsChanged?: (streams: Record<string, MediaStream>) => void;
+  onParticipantsChanged?: (connectedIdentities: string[]) => void;
   onParticipantLeft?: (identity: string) => void;
   onStatus?: (status: string) => void;
   onError?: (err: unknown) => void;
@@ -188,6 +189,22 @@ class LiveKitManager {
       out[id] = stream;
     });
     return out;
+  }
+
+  public getConnectedRemoteIdentities(): string[] {
+    if (!this.room) return [];
+    const seen = new Set<string>();
+    this.room.remoteParticipants.forEach((p: RemoteParticipant) => {
+      const key = this.getParticipantKey(p);
+      if (key) seen.add(key);
+    });
+    return Array.from(seen);
+  }
+
+  private emitConnectedParticipants(): void {
+    try {
+      this.callbacks.onParticipantsChanged?.(this.getConnectedRemoteIdentities());
+    } catch {}
   }
 
   private getParticipantKey(participant: Participant): string {
@@ -290,6 +307,7 @@ class LiveKitManager {
     // Clone stream reference slightly? Keep same MediaStream object and emit new record so React updates
     this.callbacks.onRemoteStream?.(peerKey, stream);
     this.callbacks.onRemoteStreamsChanged?.(this.getRemoteStreamsRecord());
+    this.emitConnectedParticipants();
   }
 
   private handleRemoteTrackRemoved(
@@ -313,6 +331,7 @@ class LiveKitManager {
       }
     }
     this.callbacks.onRemoteStreamsChanged?.(this.getRemoteStreamsRecord());
+    this.emitConnectedParticipants();
   }
 
   public async connectToRoom(opts: {
@@ -336,6 +355,7 @@ class LiveKitManager {
       this.callbacks = opts.callbacks || this.callbacks;
       if (this.isConnected) {
         this.callbacks.onConnected?.(cleanRoom);
+        this.emitConnectedParticipants();
       }
       return true;
     }
@@ -518,9 +538,15 @@ class LiveKitManager {
         this.isConnecting = false;
         emitStatus('3C: TERHUBUNG');
         this.callbacks.onConnected?.(cleanRoom);
+        this.emitConnectedParticipants();
         try {
           room.startAudio().catch(() => {});
         } catch {}
+      });
+
+      room.on(RoomEvent.ParticipantConnected, () => {
+        if (this.connectEpoch !== myEpoch) return;
+        this.emitConnectedParticipants();
       });
 
       room.on(RoomEvent.MediaDevicesError, (devErr: Error) => {
@@ -573,6 +599,7 @@ class LiveKitManager {
           .forEach((k) => this.removeAudioElement(k));
         this.remoteStreams.delete(peerKey);
         this.callbacks.onRemoteStreamsChanged?.(this.getRemoteStreamsRecord());
+        this.emitConnectedParticipants();
         this.callbacks.onParticipantLeft?.(peerKey);
       });
 
@@ -598,6 +625,7 @@ class LiveKitManager {
         this.currentRoomName = '';
         this.room = null;
         this.callbacks.onRemoteStreamsChanged?.({});
+        this.callbacks.onParticipantsChanged?.([]);
         this.callbacks.onLocalStream?.(null);
         this.callbacks.onDisconnected?.();
       });
@@ -689,6 +717,7 @@ class LiveKitManager {
           }
         });
       });
+      this.emitConnectedParticipants();
 
       emitStatus('Terhubung ke server suara LiveKit');
       return true;

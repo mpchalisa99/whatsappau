@@ -38,6 +38,9 @@ export interface PendingCallStorage {
   callerNrp: string;
   callerName: string;
   callType: 'voice' | 'video';
+  isGroupCall?: boolean;
+  groupId?: string;
+  groupName?: string;
   timestamp: number;
 }
 
@@ -47,6 +50,9 @@ export function savePendingCallToStorage(partial: {
   callerNrp?: string;
   callerName?: string;
   callType?: string;
+  isGroupCall?: boolean;
+  groupId?: string;
+  groupName?: string;
 }): void {
   if (typeof localStorage === 'undefined') return;
   try {
@@ -62,15 +68,32 @@ export function savePendingCallToStorage(partial: {
       !nextCallerNrp ||
       normalizeNrp(existing.callerNrp) === nextCallerNrp;
 
-    const incomingRoom = String(partial.roomName || partial.callId || '').trim();
+    const incomingGroupId = String(partial.groupId || '').trim();
+    const existingGroupId = isSameCaller ? String(existing?.groupId || '').trim() : '';
+    const rawIncomingRoom = String(partial.roomName || partial.callId || '').trim();
     const existingRoom = isSameCaller
       ? String(existing?.roomName || existing?.callId || '').trim()
       : '';
-    const resolvedRoom = incomingRoom || existingRoom;
+
+    const derivedGroupId =
+      incomingGroupId ||
+      (rawIncomingRoom.startsWith('waau-group-') ? rawIncomingRoom.replace(/^waau-group-/, '') : '') ||
+      existingGroupId ||
+      (existingRoom.startsWith('waau-group-') ? existingRoom.replace(/^waau-group-/, '') : '');
+    const isGroupCall = Boolean(
+      partial.isGroupCall ||
+        derivedGroupId ||
+        rawIncomingRoom.startsWith('waau-group-') ||
+        (isSameCaller && existing?.isGroupCall)
+    );
+
+    const resolvedRoom = isGroupCall && derivedGroupId
+      ? buildGroupRoomName(derivedGroupId)
+      : rawIncomingRoom || existingRoom;
 
     const resolvedName =
-      String(partial.callerName || '').trim() ||
-      (isSameCaller ? String(existing?.callerName || '').trim() : '') ||
+      String(partial.groupName || partial.callerName || '').trim() ||
+      (isSameCaller ? String(existing?.groupName || existing?.callerName || '').trim() : '') ||
       (nextCallerNrp ? `Prajurit (${nextCallerNrp})` : 'Panggilan Masuk');
 
     const resolvedType: 'voice' | 'video' =
@@ -87,6 +110,9 @@ export function savePendingCallToStorage(partial: {
       callerNrp: nextCallerNrp,
       callerName: resolvedName,
       callType: resolvedType,
+      ...(isGroupCall ? { isGroupCall: true } : {}),
+      ...(derivedGroupId ? { groupId: derivedGroupId } : {}),
+      ...(isGroupCall && resolvedName ? { groupName: resolvedName } : {}),
       timestamp: Date.now(),
     };
     localStorage.setItem(WAAU_PENDING_CALL_KEY, JSON.stringify(payload));
@@ -100,9 +126,14 @@ export function readPendingCallFromStorage(): PendingCallStorage | null {
       const raw = localStorage.getItem(WAAU_PENDING_CALL_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        const roomName = String(parsed?.roomName || parsed?.callId || '').trim();
+        const rawGroupId = String(parsed?.groupId || '').trim();
+        const rawRoom = String(parsed?.roomName || parsed?.callId || '').trim();
+        const isGroupCall = Boolean(
+          parsed?.isGroupCall || rawGroupId || rawRoom.startsWith('waau-group-')
+        );
+        const roomName = isGroupCall && rawGroupId ? buildGroupRoomName(rawGroupId) : rawRoom;
         const callerNrp = normalizeNrp(parsed?.callerNrp || '');
-        const callerName = String(parsed?.callerName || '').trim();
+        const callerName = String(parsed?.groupName || parsed?.callerName || '').trim();
         const callType: 'voice' | 'video' =
           String(parsed?.callType || '').toLowerCase() === 'video' ? 'video' : 'voice';
         const ts = Number(parsed?.timestamp || 0);
@@ -113,6 +144,9 @@ export function readPendingCallFromStorage(): PendingCallStorage | null {
             callerNrp,
             callerName: callerName || (callerNrp ? `Prajurit (${callerNrp})` : 'Panggilan Masuk'),
             callType,
+            ...(isGroupCall ? { isGroupCall: true } : {}),
+            ...(rawGroupId ? { groupId: rawGroupId } : {}),
+            ...(isGroupCall && callerName ? { groupName: callerName } : {}),
             timestamp: ts || Date.now(),
           };
         }
@@ -125,9 +159,17 @@ export function readPendingCallFromStorage(): PendingCallStorage | null {
         const rawNative = (window as any).AndroidBridge?.consumePendingCall?.();
         if (rawNative && typeof rawNative === 'string' && rawNative.length > 2) {
           const parsed = JSON.parse(rawNative);
-          const roomName = String(parsed?.roomName || parsed?.callId || '').trim();
+          const rawGroupId = String(parsed?.groupId || '').trim();
+          const rawRoom = String(parsed?.roomName || parsed?.callId || '').trim();
+          const isGroupCall = Boolean(
+            parsed?.isGroupCall === true ||
+              String(parsed?.isGroupCall || '').toLowerCase() === 'true' ||
+              rawGroupId ||
+              rawRoom.startsWith('waau-group-')
+          );
+          const roomName = isGroupCall && rawGroupId ? buildGroupRoomName(rawGroupId) : rawRoom;
           const callerNrp = normalizeNrp(parsed?.callerNrp || '');
-          const callerName = String(parsed?.callerName || '').trim();
+          const callerName = String(parsed?.groupName || parsed?.callerName || '').trim();
           const callType: 'voice' | 'video' =
             String(parsed?.callType || '').toLowerCase() === 'video' ? 'video' : 'voice';
           if (roomName || callerNrp || callerName) {
@@ -137,6 +179,9 @@ export function readPendingCallFromStorage(): PendingCallStorage | null {
               callerNrp,
               callerName: callerName || (callerNrp ? `Prajurit (${callerNrp})` : 'Panggilan Masuk'),
               callType,
+              ...(isGroupCall ? { isGroupCall: true } : {}),
+              ...(rawGroupId ? { groupId: rawGroupId } : {}),
+              ...(isGroupCall && callerName ? { groupName: callerName } : {}),
               timestamp: Date.now(),
             };
           }
@@ -144,11 +189,19 @@ export function readPendingCallFromStorage(): PendingCallStorage | null {
         if (!fromNative || !fromNative.roomName) {
           const autoPending = (window as any).__WAAU_AUTO_ANSWER_PENDING__;
           if (autoPending && typeof autoPending === 'object') {
-            const roomName = String(
+            const rawGroupId = String(autoPending.groupId || '').trim();
+            const rawRoom = String(
               autoPending.roomName || autoPending.callId || autoPending.roomId || ''
             ).trim();
+            const isGroupCall = Boolean(
+              autoPending.isGroupCall === true ||
+                String(autoPending.isGroupCall || '').toLowerCase() === 'true' ||
+                rawGroupId ||
+                rawRoom.startsWith('waau-group-')
+            );
+            const roomName = isGroupCall && rawGroupId ? buildGroupRoomName(rawGroupId) : rawRoom;
             const callerNrp = normalizeNrp(autoPending.callerNrp || '');
-            const callerName = String(autoPending.callerName || '').trim();
+            const callerName = String(autoPending.groupName || autoPending.callerName || '').trim();
             const callType: 'voice' | 'video' =
               String(autoPending.callType || '').toLowerCase() === 'video' ? 'video' : 'voice';
             if (roomName || callerNrp || callerName) {
@@ -161,6 +214,10 @@ export function readPendingCallFromStorage(): PendingCallStorage | null {
                   fromNative?.callerName ||
                   (callerNrp ? `Prajurit (${callerNrp})` : 'Panggilan Masuk'),
                 callType: callType || fromNative?.callType || 'voice',
+                ...(isGroupCall || fromNative?.isGroupCall ? { isGroupCall: true } : {}),
+                ...(rawGroupId || fromNative?.groupId
+                  ? { groupId: rawGroupId || fromNative?.groupId }
+                  : {}),
                 timestamp: Date.now(),
               };
             }
@@ -170,13 +227,23 @@ export function readPendingCallFromStorage(): PendingCallStorage | null {
     }
 
     if (fromStorage && fromNative) {
-      const mergedRoom = fromStorage.roomName || fromNative.roomName;
+      const groupRoom =
+        (fromNative.roomName.startsWith('waau-group-') ? fromNative.roomName : '') ||
+        (fromStorage.roomName.startsWith('waau-group-') ? fromStorage.roomName : '');
+      const mergedRoom = groupRoom || fromStorage.roomName || fromNative.roomName;
+      const mergedGroupId = fromNative.groupId || fromStorage.groupId;
+      const mergedIsGroup = Boolean(
+        fromNative.isGroupCall || fromStorage.isGroupCall || mergedRoom.startsWith('waau-group-')
+      );
       return {
         callId: mergedRoom,
         roomName: mergedRoom,
         callerNrp: fromStorage.callerNrp || fromNative.callerNrp,
         callerName: fromStorage.callerName || fromNative.callerName,
         callType: fromNative.callType || fromStorage.callType,
+        ...(mergedIsGroup ? { isGroupCall: true } : {}),
+        ...(mergedGroupId ? { groupId: mergedGroupId } : {}),
+        ...(mergedIsGroup ? { groupName: fromStorage.groupName || fromNative.groupName || fromStorage.callerName } : {}),
         timestamp: Math.max(fromStorage.timestamp, fromNative.timestamp),
       };
     }
@@ -416,6 +483,7 @@ export class P2PManager {
   // Multi-Peer Mesh Group Call State (up to 8 total participants)
   private activeRoomId: string = '';
   private roomParticipants: string[] = [];
+  private livekitConnectedIdentities: Set<string> = new Set();
   private extraMeshPeers: Map<string, MeshPeerSession> = new Map();
   private pendingMeshPeerInits: Set<string> = new Set();
   private queuedMeshInvites: Map<string, { callId: string; data: any }> = new Map();
@@ -2640,12 +2708,30 @@ export class P2PManager {
     const callerRank = data.callerRank || 'Prajurit AU';
     const callerAvatar = data.callerAvatar || '';
 
+    const isGroupIncoming = Boolean(
+      data.isGroupCall ||
+        data.groupId ||
+        callId.startsWith('waau-group-') ||
+        incomingRoomId.startsWith('waau-group-')
+    );
+    const resolvedGroupId = String(
+      data.groupId ||
+        (callId.startsWith('waau-group-') ? callId.replace(/^waau-group-/, '') : '') ||
+        (incomingRoomId.startsWith('waau-group-') ? incomingRoomId.replace(/^waau-group-/, '') : '')
+    ).trim();
+    const resolvedIncomingCallId = isGroupIncoming && resolvedGroupId
+      ? buildGroupRoomName(resolvedGroupId)
+      : callId;
+
     savePendingCallToStorage({
-      callId,
-      roomName: callId,
+      callId: resolvedIncomingCallId,
+      roomName: resolvedIncomingCallId,
       callerNrp,
       callerName,
       callType: isVideo ? 'video' : 'voice',
+      ...(isGroupIncoming ? { isGroupCall: true } : {}),
+      ...(resolvedGroupId ? { groupId: resolvedGroupId } : {}),
+      ...(isGroupIncoming ? { groupName: String(data.groupName || callerName) } : {}),
     });
 
     // t = 0: Keep/reconnect Supabase signaling immediately while incoming call prepares
@@ -5936,10 +6022,11 @@ export class P2PManager {
       (window as any).AndroidBridge?.prepareHardwareCallSession?.(isVideo);
     } catch {}
 
+    const strictIdentity = normalizeNrp(myIdentity) || myIdentity.trim();
     await livekitManager.connectToRoom({
       roomName: cleanCallId,
-      identity: myIdentity,
-      participantName: myDisplayName || `Prajurit (${myIdentity})`,
+      identity: strictIdentity,
+      participantName: myDisplayName || `Prajurit (${strictIdentity})`,
       isVideo,
       callbacks: {
         onConnected: () => {
@@ -5947,6 +6034,7 @@ export class P2PManager {
           this.isCallConnected = true;
           this.isMediaActuallyConnected = true;
           this.primaryPeerCallStatus = 'connected';
+          this.livekitConnectedIdentities = new Set(livekitManager.getConnectedRemoteIdentities());
           if (!this.callAnsweredAt) {
             this.callAnsweredAt = Date.now();
           }
@@ -5957,6 +6045,19 @@ export class P2PManager {
             (window as any).AndroidBridge?.setCallState?.(true, this.activeFirestoreCallType === 'video');
           } catch {}
           this.onCallMediaConnectedCallback?.(cleanPeer);
+          this.emitAllCallPeers();
+        },
+        onParticipantsChanged: (identities) => {
+          if (this.isEndingCall || this.activeFirestoreCallId !== cleanCallId) return;
+          this.livekitConnectedIdentities = new Set(
+            identities.map((id) => normalizeNrp(id) || id).filter(Boolean)
+          );
+          if (this.livekitConnectedIdentities.size > 0 && !this.isMediaActuallyConnected) {
+            this.isCallConnected = true;
+            this.isMediaActuallyConnected = true;
+            this.primaryPeerCallStatus = 'connected';
+            this.onCallMediaConnectedCallback?.(cleanPeer);
+          }
           this.emitAllCallPeers();
         },
         onLocalStream: (stream) => {
@@ -5979,8 +6080,8 @@ export class P2PManager {
             this.isMediaActuallyConnected = true;
             this.primaryPeerCallStatus = 'connected';
             this.onCallMediaConnectedCallback?.(cleanPeer);
-            this.emitAllCallPeers();
           }
+          this.emitAllCallPeers();
         },
         onRemoteStreamsChanged: (streams) => {
           this.remoteStreamsByNrp = { ...streams };
@@ -5988,6 +6089,7 @@ export class P2PManager {
             (cleanPeer ? streams[cleanPeer] : undefined) || Object.values(streams)[0] || null;
           this.remoteStream = primaryStream;
           this.emitRemoteStreamsByNrp();
+          this.emitAllCallPeers();
         },
         onStatus: (status) => {
           if (this.isEndingCall || this.activeFirestoreCallId !== cleanCallId) return;
@@ -6006,13 +6108,20 @@ export class P2PManager {
     });
   }
 
-  private answerLiveKitCall(callId: string, callerNrp: string, isVideo: boolean): void {
+  private answerLiveKitCall(
+    callId: string,
+    callerNrp: string,
+    isVideo: boolean,
+    groupParticipantsOverride?: string[]
+  ): void {
     const cleanCallId = (callId || '').trim();
     const cleanCaller = normalizeNrp(callerNrp);
     if (!cleanCallId) {
       this.onCallErrorCallback?.('Gagal: ID panggilan kosong');
       return;
     }
+    const isGroupRoom = cleanCallId.startsWith('waau-group-');
+    const existingGroupParticipants = this.incomingFirestoreCall?.participants || [];
     this.incomingFirestoreCall = null;
     this.activeFirestoreCallId = cleanCallId;
     this.activeRoomId = cleanCallId;
@@ -6022,22 +6131,40 @@ export class P2PManager {
     this.primaryPeerCallStatus = 'connecting';
     this.isEndingCall = false;
 
-    this.subscribeToFirestoreCallDoc(cleanCallId, cleanCaller, 'callee');
-
-    void supabaseSignaling
-      .broadcast('call_signal', {
-        callId: cleanCallId,
-        roomId: cleanCallId,
-        callerNrp: cleanCaller,
-        calleeNrp: this.myNrp,
-        callType: isVideo ? 'video' : 'voice',
-        status: 'answered',
-        answer: { type: 'answer', sdp: `LIVEKIT:${cleanCallId}` },
-        updatedAt: Date.now(),
-      })
-      .catch((err) => {
-        console.info('Supabase LiveKit answer broadcast warning:', err);
-      });
+    if (isGroupRoom) {
+      const mergedParticipants = Array.from(
+        new Set(
+          [
+            this.readMyNrpFallback(),
+            cleanCaller,
+            ...existingGroupParticipants,
+            ...(groupParticipantsOverride || []),
+            ...this.roomParticipants,
+          ]
+            .map((n) => normalizeNrp(n))
+            .filter((n) => /^[0-9]{6}$/.test(n))
+        )
+      );
+      this.roomParticipants = mergedParticipants;
+      this.livekitConnectedIdentities.clear();
+      this.emitAllCallPeers();
+    } else {
+      this.subscribeToFirestoreCallDoc(cleanCallId, cleanCaller, 'callee');
+      void supabaseSignaling
+        .broadcast('call_signal', {
+          callId: cleanCallId,
+          roomId: cleanCallId,
+          callerNrp: cleanCaller,
+          calleeNrp: this.myNrp,
+          callType: isVideo ? 'video' : 'voice',
+          status: 'answered',
+          answer: { type: 'answer', sdp: `LIVEKIT:${cleanCallId}` },
+          updatedAt: Date.now(),
+        })
+        .catch((err) => {
+          console.info('Supabase LiveKit answer broadcast warning:', err);
+        });
+    }
 
     this.onCallStatusLogCallback?.('Langkah 1/4: Meminta izin mic...');
     void this.connectLiveKitForCall(cleanCallId, cleanCaller, isVideo);
@@ -6092,8 +6219,18 @@ export class P2PManager {
         ''
     );
 
-    // Deterministic fallback: never fail with "Panggilan tidak ditemukan"
+    const explicitGroupRoom =
+      (this.incomingFirestoreCall?.callId?.startsWith('waau-group-')
+        ? this.incomingFirestoreCall.callId
+        : '') ||
+      (this.activeFirestoreCallId.startsWith('waau-group-') ? this.activeFirestoreCallId : '') ||
+      (this.activeRoomId.startsWith('waau-group-') ? this.activeRoomId : '') ||
+      (stored?.roomName?.startsWith('waau-group-') ? stored.roomName : '') ||
+      (stored?.groupId ? buildGroupRoomName(stored.groupId) : '');
+
+    // Jangan pernah fallback ke rumus 1-on-1 jika ini panggilan grup!
     const fallbackRoom =
+      explicitGroupRoom ||
       (
         this.incomingFirestoreCall?.callId ||
         this.activeFirestoreCallId ||
@@ -6101,7 +6238,8 @@ export class P2PManager {
         stored?.roomName ||
         stored?.callId ||
         ''
-      ).trim() || buildDeterministicRoomName(resolvedCaller, myIdentity);
+      ).trim() ||
+      (stored?.isGroupCall ? '' : buildDeterministicRoomName(resolvedCaller, myIdentity));
 
     if (fallbackRoom && !this.isEndingCall && this.answerRecoveryRunId === runId) {
       this.answerLiveKitCall(
@@ -6406,7 +6544,13 @@ export class P2PManager {
     }
   }
 
-  answerIncomingCall(stream: MediaStream | null, callIdOverride?: string, callerNrpOverride?: string, isVideoOverride?: boolean) {
+  answerIncomingCall(
+    stream: MediaStream | null,
+    callIdOverride?: string,
+    callerNrpOverride?: string,
+    isVideoOverride?: boolean,
+    groupParticipantsOverride?: string[]
+  ) {
     // Release any unused pre-captured stream so LiveKit exclusively manages microphone/camera
     if (stream) {
       try {
@@ -6442,21 +6586,36 @@ export class P2PManager {
         ''
     );
 
-    // Priority fallback chain for roomName:
-    // a) activeCall / override / memory
-    // b) localStorage('waau_pending_call')
-    // c) native Intent extras (via readPendingCallFromStorage)
-    // d) deterministic roomName: waau-${minNrp}-${maxNrp}
-    const resolvedCallId = (
-      (callIdOverride && callIdOverride.trim()) ||
-      this.incomingFirestoreCall?.callId ||
-      this.activeFirestoreCallId ||
-      this.activeRoomId ||
-      storedPending?.roomName ||
-      storedPending?.callId ||
-      buildDeterministicRoomName(resolvedCallerNrp, myIdentity) ||
-      ''
-    ).trim();
+    // Prioritas MUTLAK untuk panggilan grup: jika ada groupId / isGroupCall / prefix waau-group-,
+    // JANGAN PERNAH fallback ke rumus 1-on-1 waau-minNrp-maxNrp!
+    const groupRoomCandidate =
+      (callIdOverride && callIdOverride.trim().startsWith('waau-group-')
+        ? callIdOverride.trim()
+        : '') ||
+      (this.incomingFirestoreCall?.callId?.startsWith('waau-group-')
+        ? this.incomingFirestoreCall.callId.trim()
+        : '') ||
+      (this.activeFirestoreCallId.startsWith('waau-group-')
+        ? this.activeFirestoreCallId.trim()
+        : '') ||
+      (this.activeRoomId.startsWith('waau-group-') ? this.activeRoomId.trim() : '') ||
+      (storedPending?.roomName?.startsWith('waau-group-') ? storedPending.roomName.trim() : '') ||
+      (storedPending?.groupId ? buildGroupRoomName(storedPending.groupId) : '');
+
+    const isGroupCallResolved = Boolean(groupRoomCandidate || storedPending?.isGroupCall);
+
+    const resolvedCallId =
+      groupRoomCandidate ||
+      (
+        (callIdOverride && callIdOverride.trim()) ||
+        this.incomingFirestoreCall?.callId ||
+        this.activeFirestoreCallId ||
+        this.activeRoomId ||
+        storedPending?.roomName ||
+        storedPending?.callId ||
+        (isGroupCallResolved ? '' : buildDeterministicRoomName(resolvedCallerNrp, myIdentity)) ||
+        ''
+      ).trim();
 
     const resolvedIsVideo =
       typeof isVideoOverride === 'boolean'
@@ -6476,8 +6635,17 @@ export class P2PManager {
         callerNrp: resolvedCallerNrp,
         callerName: storedPending?.callerName || this.incomingFirestoreCall?.callerName,
         callType: resolvedIsVideo ? 'video' : 'voice',
+        ...(isGroupCallResolved ? { isGroupCall: true } : {}),
+        ...(resolvedCallId.startsWith('waau-group-')
+          ? { groupId: resolvedCallId.replace(/^waau-group-/, '') }
+          : {}),
       });
-      this.answerLiveKitCall(resolvedCallId, resolvedCallerNrp, resolvedIsVideo);
+      this.answerLiveKitCall(
+        resolvedCallId,
+        resolvedCallerNrp,
+        resolvedIsVideo,
+        groupParticipantsOverride
+      );
       return;
     }
 
@@ -6826,11 +6994,51 @@ export class P2PManager {
     const list: CallParticipant[] = [];
     const seen = new Set<string>();
     const isGroupRoom = this.activeFirestoreCallId.startsWith('waau-group-');
+    const myIdentity = this.readMyNrpFallback();
+
+    // Pada Panggilan Grup LiveKit Cloud, status TIAP kartu peserta dibaca LANGSUNG
+    // dari room.remoteParticipants (this.livekitConnectedIdentities), bukan state broadcast lokal!
+    if (isGroupRoom) {
+      const liveSet = this.livekitConnectedIdentities;
+      const allRemoteNrps = Array.from(
+        new Set([
+          ...Array.from(liveSet),
+          ...Object.keys(this.remoteStreamsByNrp),
+          ...this.roomParticipants,
+          ...(this.activeCallPeerNrp ? [this.activeCallPeerNrp] : []),
+        ])
+      )
+        .map((n) => normalizeNrp(n) || n)
+        .filter((n) => n && n !== myIdentity);
+
+      allRemoteNrps.forEach((cleanId) => {
+        if (seen.has(cleanId)) return;
+        seen.add(cleanId);
+        const meta = this.lookupPeerMeta(cleanId);
+        const stream = this.remoteStreamsByNrp[cleanId] || null;
+        const isInLiveKitRoom = liveSet.has(cleanId);
+        list.push({
+          peerNrp: cleanId,
+          peerName: meta.peerName,
+          rank: meta.rank,
+          avatar: meta.avatar,
+          remoteStream: stream,
+          status: isInLiveKitRoom
+            ? 'connected'
+            : livekitManager.isConnected
+              ? 'calling'
+              : 'connecting',
+        });
+      });
+
+      this.onCallPeersChangedCallback?.(list);
+      return;
+    }
 
     if (this.activeCallPeerNrp) {
       const cleanPrimary = normalizeNrp(this.activeCallPeerNrp);
       const meta = this.lookupPeerMeta(cleanPrimary);
-      const primaryStream = this.remoteStreamsByNrp[cleanPrimary] || (isGroupRoom ? null : this.remoteStream);
+      const primaryStream = this.remoteStreamsByNrp[cleanPrimary] || this.remoteStream;
       if (cleanPrimary && primaryStream) {
         this.remoteStreamsByNrp[cleanPrimary] = primaryStream;
       }
@@ -6842,7 +7050,7 @@ export class P2PManager {
           rank: meta.rank,
           avatar: meta.avatar,
           remoteStream: primaryStream,
-          status: primaryStream || (this.isMediaActuallyConnected && !isGroupRoom) ? 'connected' : this.primaryPeerCallStatus,
+          status: this.isMediaActuallyConnected ? 'connected' : this.primaryPeerCallStatus,
         });
       }
     }
@@ -6862,38 +7070,6 @@ export class P2PManager {
         status: sess.status,
       });
     });
-
-    // Untuk panggilan grup LiveKit Cloud (lebih dari 2 peserta), tampilkan seluruh stream peserta remote
-    if (isGroupRoom) {
-      Object.entries(this.remoteStreamsByNrp).forEach(([rawId, stream]) => {
-        const cleanId = normalizeNrp(rawId) || rawId;
-        if (!cleanId || cleanId === this.myNrp || seen.has(cleanId)) return;
-        seen.add(cleanId);
-        const meta = this.lookupPeerMeta(cleanId);
-        list.push({
-          peerNrp: cleanId,
-          peerName: meta.peerName,
-          rank: meta.rank,
-          avatar: meta.avatar,
-          remoteStream: stream,
-          status: 'connected',
-        });
-      });
-      this.roomParticipants.forEach((p) => {
-        const cleanId = normalizeNrp(p);
-        if (!cleanId || cleanId === this.myNrp || seen.has(cleanId)) return;
-        seen.add(cleanId);
-        const meta = this.lookupPeerMeta(cleanId);
-        list.push({
-          peerNrp: cleanId,
-          peerName: meta.peerName,
-          rank: meta.rank,
-          avatar: meta.avatar,
-          remoteStream: this.remoteStreamsByNrp[cleanId] || null,
-          status: this.remoteStreamsByNrp[cleanId] ? 'connected' : 'calling',
-        });
-      });
-    }
 
     this.onCallPeersChangedCallback?.(list);
   }
@@ -7806,6 +7982,7 @@ export class P2PManager {
     this.activeCallPeerNrp = '';
     this.activeRoomId = '';
     this.roomParticipants = [];
+    this.livekitConnectedIdentities.clear();
     this.queuedMeshInvites.clear();
     this.primaryPeerCallStatus = 'calling';
     this.hasAppliedGroupVideoConstraint = false;
