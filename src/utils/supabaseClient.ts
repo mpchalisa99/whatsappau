@@ -392,20 +392,67 @@ class SupabaseSignalingClient {
       const cleanTo = String(toNrp || '').replace(/\D/g, '').slice(0, 6);
       if (cleanTo.length !== 6) return [];
 
-      const { data, error } = await supabase
+      // 1. Tarik pesan pribadi yang ditujukan langsung ke to_nrp
+      const directPromise = supabase
         .from('messages')
         .select('*')
         .eq('to_nrp', cleanTo)
         .order('created_at', { ascending: true });
 
-      if (error) {
-        console.warn('Supabase messages SELECT error:', error.message);
-        return [];
+      // 2. Tarik pesan grup yang ditujukan ke grup-grup tempat to_nrp menjadi anggota
+      const groupMembershipsPromise = supabase
+        .from('group_members')
+        .select('group_id')
+        .eq('nrp', cleanTo);
+
+      const [directRes, membershipsRes] = await Promise.all([directPromise, groupMembershipsPromise]);
+      const directRows = Array.isArray(directRes.data) ? directRes.data : [];
+
+      const groupIds = Array.from(
+        new Set(
+          (Array.isArray(membershipsRes.data) ? membershipsRes.data : [])
+            .map((m: any) => String(m?.group_id ?? m?.groupId ?? '').trim())
+            .filter(Boolean)
+        )
+      );
+
+      let groupRows: any[] = [];
+      if (groupIds.length > 0) {
+        // Ambil pesan grup berdasarkan payload->>groupId atau to_nrp berawalan group-
+        const gRes = await supabase
+          .from('messages')
+          .select('*')
+          .in('to_nrp', groupIds)
+          .order('created_at', { ascending: true });
+        if (Array.isArray(gRes.data)) {
+          groupRows = gRes.data;
+        }
+
+        // Juga cek payload->>groupId
+        const altGRes = await supabase
+          .from('messages')
+          .select('*')
+          .filter('payload->>groupId', 'in', `(${groupIds.join(',')})`)
+          .order('created_at', { ascending: true });
+        if (Array.isArray(altGRes.data)) {
+          groupRows = [...groupRows, ...altGRes.data];
+        }
       }
-      if (!Array.isArray(data)) {
-        return [];
+
+      const combined = new Map<string, any>();
+      for (const r of [...directRows, ...groupRows]) {
+        if (r && r.id) {
+          // Jangan sertakan pesan yang dikirim sendiri oleh to_nrp di inbox
+          if (String(r.from_nrp || '').replace(/\D/g, '') === cleanTo) continue;
+          combined.set(r.id, r);
+        }
       }
-      return data as Array<{
+
+      const sorted = Array.from(combined.values()).sort(
+        (a, b) => Number(a.created_at || 0) - Number(b.created_at || 0)
+      );
+
+      return sorted as Array<{
         id: string;
         msg_id: string;
         packet_type: string;

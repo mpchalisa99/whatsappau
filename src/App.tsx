@@ -1727,26 +1727,130 @@ export default function App() {
 
     let sentMsg: Message;
     try {
-      sentMsg = targetChatId.startsWith('group-')
-        ? {
-            id: fallbackMsgId,
-            chatId: targetChatId,
-            senderId: 'ME',
-            senderName: 'Saya',
-            text,
-            timestamp: fallbackTimestamp,
-            type,
-            status: 'sent',
-            ...extra,
-            expiresAt,
-          }
-        : await p2pManager.sendMessage(
-            targetChatId,
-            text,
-            type,
-            { ...extra, msgId: fallbackMsgId, timestamp: fallbackTimestamp, expiresAt },
-            currentUser
+      if (targetChatId.startsWith('group-')) {
+        const myNrp = normalizeNrp(currentUser?.id || '');
+        const groupParticipants = targetChat?.participants || [];
+        let memberNrps = Array.from(
+          new Set(
+            groupParticipants
+              .map((p) => normalizeNrp(p.id))
+              .filter((n) => /^[0-9]{6}$/.test(n) && n !== myNrp)
+          )
+        );
+
+        if (memberNrps.length === 0) {
+          const dbMembers = await supabaseSignaling.fetchGroupMembers(targetChatId);
+          memberNrps = Array.from(
+            new Set(
+              dbMembers
+                .map((m) => normalizeNrp(m.nrp))
+                .filter((n) => /^[0-9]{6}$/.test(n) && n !== myNrp)
+            )
           );
+        }
+
+        const senderName = currentUser.name || `Prajurit (${myNrp})`;
+        sentMsg = {
+          id: fallbackMsgId,
+          chatId: targetChatId,
+          senderId: 'ME',
+          senderName: 'Saya',
+          text,
+          timestamp: fallbackTimestamp,
+          type,
+          status: 'sent',
+          ...extra,
+          expiresAt,
+        };
+
+        const groupPayload: Record<string, any> = {
+          docId: fallbackMsgId,
+          msgId: fallbackMsgId,
+          packetType: 'WAU_CHAT',
+          groupId: targetChatId,
+          groupName: targetChat?.name || 'Grup Taktis',
+          fromNrp: myNrp,
+          toNrp: targetChatId,
+          senderName,
+          rank: currentUser.rank || 'Prajurit AU',
+          unit: currentUser.unit || 'Satuan TNI AU',
+          avatar: currentUser.avatar || '',
+          text,
+          msgType: type,
+          timestamp: fallbackTimestamp,
+          createdAt: fallbackTimestamp,
+          ...extra,
+        };
+
+        // 1. Simpan pesan ke tabel `messages` Supabase untuk setiap anggota (atau group_id)
+        let lastInsertError: string | null = null;
+        for (const memberNrp of memberNrps) {
+          const res = await supabaseSignaling.insertPendingMessage({
+            id: `${fallbackMsgId}_${memberNrp}`,
+            msg_id: fallbackMsgId,
+            packet_type: 'WAU_CHAT',
+            from_nrp: myNrp,
+            to_nrp: memberNrp,
+            payload: { ...groupPayload, toNrp: memberNrp },
+            created_at: fallbackTimestamp,
+          });
+          if (!res.ok && res.error) {
+            lastInsertError = res.error;
+          }
+        }
+
+        // Simpan juga baris dengan to_nrp = targetChatId untuk sinkronisasi umum
+        const groupRowRes = await supabaseSignaling.insertPendingMessage({
+          id: `${fallbackMsgId}_group`,
+          msg_id: fallbackMsgId,
+          packet_type: 'WAU_CHAT',
+          from_nrp: myNrp,
+          to_nrp: targetChatId,
+          payload: groupPayload,
+          created_at: fallbackTimestamp,
+        });
+        if (!groupRowRes.ok && groupRowRes.error && !lastInsertError) {
+          lastInsertError = groupRowRes.error;
+        }
+
+        if (lastInsertError) {
+          setSupabaseErrorToast(`Error simpan pesan grup: ${lastInsertError}`);
+          setTimeout(() => setSupabaseErrorToast(null), 6500);
+        }
+
+        // 2. Broadcast Realtime HTTP ke waau_signaling
+        void supabaseSignaling.broadcast('chat_message', groupPayload, 8000);
+
+        // 3. Kirim FCM push notification (type: "CHAT") ke setiap anggota grup
+        for (const memberNrp of memberNrps) {
+          void supabaseSignaling.invokeSendFcm({
+            to_nrp: memberNrp,
+            type: 'CHAT',
+            title: `${targetChat?.name || 'Grup'} (${senderName})`,
+            body: text.length > 80 ? text.substring(0, 80) + '...' : text,
+            data: {
+              type: 'CHAT',
+              action: 'group_message',
+              groupId: targetChatId,
+              groupName: targetChat?.name || 'Grup',
+              callerName: senderName,
+              callerNrp: myNrp,
+              senderNrp: myNrp,
+              nrp: myNrp,
+              msgId: fallbackMsgId,
+              message: text.length > 80 ? text.substring(0, 80) + '...' : text,
+            },
+          });
+        }
+      } else {
+        sentMsg = await p2pManager.sendMessage(
+          targetChatId,
+          text,
+          type,
+          { ...extra, msgId: fallbackMsgId, timestamp: fallbackTimestamp, expiresAt },
+          currentUser
+        );
+      }
     } catch (sendErr) {
       const errMsg = sendErr instanceof Error ? sendErr.message : String(sendErr);
       console.error('Error dispatching chat message:', sendErr);
@@ -1763,6 +1867,8 @@ export default function App() {
         ...extra,
         expiresAt,
       };
+      setSupabaseErrorToast(`Gagal mengirim pesan: ${errMsg}`);
+      setTimeout(() => setSupabaseErrorToast(null), 6500);
     }
 
     setMessagesMap((prev) => {
