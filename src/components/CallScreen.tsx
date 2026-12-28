@@ -549,7 +549,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     });
 
   const headerTitle = isGroupGrid
-    ? `Panggilan Grup (${totalParticipants}/4)`
+    ? `Panggilan Grup (${totalParticipants} Peserta)`
     : peerName;
 
   const headerSubtitle = isGroupGrid
@@ -643,8 +643,8 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       {/* Center avatar / 1-on-1 video / multi-participant grid */}
       <div className="flex-1 min-h-0 flex items-center justify-center relative my-2.5 sm:my-4 overflow-hidden">
         {isGroupGrid ? (
-          <div className="w-full h-full max-w-md grid grid-cols-2 auto-rows-fr gap-2.5">
-            {effectiveRemotePeers.slice(0, 3).map((peer) => {
+          <div className="w-full h-full max-w-md grid grid-cols-2 auto-rows-fr gap-2.5 overflow-y-auto">
+            {effectiveRemotePeers.map((peer) => {
               const cleanPeerNrp = normalizeNrp(peer.peerNrp);
               const tileStream =
                 (cleanPeerNrp ? remoteStreamsByNrp?.[cleanPeerNrp] : undefined) ||

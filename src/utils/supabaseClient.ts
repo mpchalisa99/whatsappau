@@ -534,6 +534,241 @@ class SupabaseSignalingClient {
       return { ok: false, error: msg };
     }
   }
+
+  private normalizeGroupMemberRow(row: any): GroupMemberRow | null {
+    if (!row || typeof row !== 'object') return null;
+    const rawNrp = row.member_nrp ?? row.nrp ?? row.user_nrp ?? row.user_id ?? '';
+    const nrp = String(rawNrp).replace(/\D/g, '').slice(0, 6);
+    if (nrp.length !== 6) return null;
+    const name = String(row.member_name ?? row.name ?? row.display_name ?? '').trim() || `Prajurit (${nrp})`;
+    const rank = row.rank ? String(row.rank).trim() : undefined;
+    const unit = row.unit ? String(row.unit).trim() : undefined;
+    const groupId = String(row.group_id ?? row.groupId ?? '').trim();
+    return {
+      groupId,
+      nrp,
+      name,
+      rank,
+      unit,
+    };
+  }
+
+  public async createGroupInSupabase(params: {
+    id: string;
+    name: string;
+    createdBy: string;
+    members: Array<{ nrp: string; name: string; rank?: string; unit?: string }>;
+  }): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const groupId = String(params.id || '').trim();
+      const groupName = String(params.name || '').trim();
+      const creatorNrp = String(params.createdBy || '').replace(/\D/g, '').slice(0, 6);
+      if (!groupId || !groupName || creatorNrp.length !== 6) {
+        return { ok: false, error: 'Data grup tidak valid.' };
+      }
+
+      const now = Date.now();
+      let { error: groupErr } = await supabase.from('groups').insert({
+        id: groupId,
+        name: groupName,
+        created_by: creatorNrp,
+        created_at: now,
+      });
+
+      if (groupErr && /column|schema cache/i.test(groupErr.message || '')) {
+        const retryMinimal = await supabase.from('groups').insert({
+          id: groupId,
+          name: groupName,
+          created_by: creatorNrp,
+        });
+        groupErr = retryMinimal.error;
+      }
+
+      if (groupErr && !/duplicate|already exists|23505/i.test(groupErr.message || '')) {
+        console.warn('Supabase groups INSERT error:', groupErr.message);
+        return { ok: false, error: groupErr.message };
+      }
+
+      const uniqueMembers = new Map<string, { nrp: string; name: string; rank?: string; unit?: string }>();
+      for (const m of params.members) {
+        const cleanNrp = String(m.nrp || '').replace(/\D/g, '').slice(0, 6);
+        if (cleanNrp.length !== 6) continue;
+        uniqueMembers.set(cleanNrp, {
+          nrp: cleanNrp,
+          name: String(m.name || `Prajurit (${cleanNrp})`).trim(),
+          rank: m.rank,
+          unit: m.unit,
+        });
+      }
+
+      const fullRows = Array.from(uniqueMembers.values()).map((m) => ({
+        group_id: groupId,
+        member_nrp: m.nrp,
+        member_name: m.name,
+        rank: m.rank || 'Prajurit AU',
+        unit: m.unit || 'Satuan TNI AU',
+        joined_at: now,
+      }));
+
+      if (fullRows.length > 0) {
+        let { error: memberErr } = await supabase.from('group_members').insert(fullRows);
+        if (memberErr && /column|schema cache/i.test(memberErr.message || '')) {
+          const minimalRows = Array.from(uniqueMembers.values()).map((m) => ({
+            group_id: groupId,
+            member_nrp: m.nrp,
+            member_name: m.name,
+          }));
+          const retryRes = await supabase.from('group_members').insert(minimalRows);
+          memberErr = retryRes.error;
+          if (memberErr && /column|schema cache/i.test(memberErr.message || '')) {
+            const altRows = Array.from(uniqueMembers.values()).map((m) => ({
+              group_id: groupId,
+              nrp: m.nrp,
+              name: m.name,
+            }));
+            const altRes = await supabase.from('group_members').insert(altRows);
+            memberErr = altRes.error;
+          }
+        }
+        if (memberErr && !/duplicate|already exists|23505/i.test(memberErr.message || '')) {
+          console.warn('Supabase group_members INSERT error:', memberErr.message);
+          return { ok: false, error: memberErr.message };
+        }
+      }
+
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn('Supabase createGroupInSupabase exception:', msg);
+      return { ok: false, error: msg };
+    }
+  }
+
+  public async fetchGroupMembers(groupId: string): Promise<GroupMemberRow[]> {
+    try {
+      const cleanId = String(groupId || '').trim();
+      if (!cleanId) return [];
+
+      const { data, error } = await supabase
+        .from('group_members')
+        .select('*')
+        .eq('group_id', cleanId);
+
+      if (error || !Array.isArray(data)) {
+        if (error) console.info('Supabase fetchGroupMembers skipped:', error.message);
+        return [];
+      }
+
+      const dedup = new Map<string, GroupMemberRow>();
+      for (const raw of data) {
+        const parsed = this.normalizeGroupMemberRow(raw);
+        if (parsed) {
+          dedup.set(parsed.nrp, parsed);
+        }
+      }
+      return Array.from(dedup.values());
+    } catch (err) {
+      console.info('Supabase fetchGroupMembers exception:', err);
+      return [];
+    }
+  }
+
+  public async fetchUserGroups(myNrp: string): Promise<GroupSummary[]> {
+    try {
+      const cleanNrp = String(myNrp || '').replace(/\D/g, '').slice(0, 6);
+      if (cleanNrp.length !== 6) return [];
+
+      let myMemberships: any[] | null = null;
+      let { data, error } = await supabase
+        .from('group_members')
+        .select('*')
+        .eq('member_nrp', cleanNrp);
+
+      if (error && /column|schema cache/i.test(error.message || '')) {
+        const retryAlt = await supabase
+          .from('group_members')
+          .select('*')
+          .eq('nrp', cleanNrp);
+        data = retryAlt.data;
+        error = retryAlt.error;
+      }
+
+      if (error) {
+        console.info('Supabase fetchUserGroups memberships skipped:', error.message);
+        return [];
+      }
+      myMemberships = Array.isArray(data) ? data : [];
+      const groupIds = Array.from(
+        new Set(
+          myMemberships
+            .map((r) => String(r?.group_id ?? r?.groupId ?? '').trim())
+            .filter(Boolean)
+        )
+      );
+      if (groupIds.length === 0) return [];
+
+      const [groupsRes, allMembersRes] = await Promise.all([
+        supabase.from('groups').select('*').in('id', groupIds),
+        supabase.from('group_members').select('*').in('group_id', groupIds),
+      ]);
+
+      const groupRows = Array.isArray(groupsRes.data) ? groupsRes.data : [];
+      const allMemberRows = Array.isArray(allMembersRes.data) ? allMembersRes.data : [];
+
+      const membersByGroup = new Map<string, Map<string, GroupMemberRow>>();
+      for (const raw of allMemberRows) {
+        const parsed = this.normalizeGroupMemberRow(raw);
+        if (!parsed || !parsed.groupId) continue;
+        if (!membersByGroup.has(parsed.groupId)) {
+          membersByGroup.set(parsed.groupId, new Map());
+        }
+        membersByGroup.get(parsed.groupId)!.set(parsed.nrp, parsed);
+      }
+
+      const groupMap = new Map<string, any>();
+      for (const g of groupRows) {
+        if (g && g.id) groupMap.set(String(g.id), g);
+      }
+
+      return groupIds.map((gid) => {
+        const gRow = groupMap.get(gid);
+        const members = Array.from(membersByGroup.get(gid)?.values() || []);
+        const rawCreatedAt = gRow?.created_at;
+        const createdAt =
+          typeof rawCreatedAt === 'number'
+            ? rawCreatedAt
+            : typeof rawCreatedAt === 'string'
+              ? Date.parse(rawCreatedAt) || Date.now()
+              : Date.now();
+        return {
+          id: gid,
+          name: String(gRow?.name || gid).trim(),
+          createdBy: String(gRow?.created_by || '').replace(/\D/g, '').slice(0, 6),
+          createdAt,
+          members,
+        };
+      });
+    } catch (err) {
+      console.info('Supabase fetchUserGroups exception:', err);
+      return [];
+    }
+  }
+}
+
+export interface GroupMemberRow {
+  groupId: string;
+  nrp: string;
+  name: string;
+  rank?: string;
+  unit?: string;
+}
+
+export interface GroupSummary {
+  id: string;
+  name: string;
+  createdBy: string;
+  createdAt: number;
+  members: GroupMemberRow[];
 }
 
 export const supabaseSignaling = new SupabaseSignalingClient();

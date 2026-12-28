@@ -45,6 +45,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { getFileBlobFromLocalDb, getFileDataUrlFromLocalDb, blobToDataUrl } from '../utils/fileStorage';
+import { supabaseSignaling, GroupMemberRow } from '../utils/supabaseClient';
 
 interface ChatRoomProps {
   chat: Chat;
@@ -222,6 +223,56 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [showRoomMenu, setShowRoomMenu] = useState(false);
   const [showContactInfo, setShowContactInfo] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [groupMembers, setGroupMembers] = useState<GroupMemberRow[]>([]);
+  const [loadingGroupMembers, setLoadingGroupMembers] = useState(false);
+
+  // Ambil daftar anggota grup langsung dari Supabase group_members
+  useEffect(() => {
+    if (!chat.isGroup) {
+      setGroupMembers([]);
+      return;
+    }
+    let cancelled = false;
+    const loadMembers = async () => {
+      setLoadingGroupMembers(true);
+      const rows = await supabaseSignaling.fetchGroupMembers(chat.id);
+      if (cancelled) return;
+      if (rows.length > 0) {
+        setGroupMembers(rows);
+      } else if (Array.isArray(chat.participants) && chat.participants.length > 0) {
+        setGroupMembers(
+          chat.participants.map((p) => ({
+            groupId: chat.id,
+            nrp: p.id,
+            name: p.name,
+            rank: p.rank,
+            unit: p.unit,
+          }))
+        );
+      } else {
+        setGroupMembers([]);
+      }
+      setLoadingGroupMembers(false);
+    };
+    void loadMembers();
+    return () => {
+      cancelled = true;
+    };
+  }, [chat.id, chat.isGroup, showContactInfo, chat.participants]);
+
+  const resolvedGroupMembers: GroupMemberRow[] =
+    groupMembers.length > 0
+      ? groupMembers
+      : Array.isArray(chat.participants)
+        ? chat.participants.map((p) => ({
+            groupId: chat.id,
+            nrp: p.id,
+            name: p.name,
+            rank: p.rank,
+            unit: p.unit,
+          }))
+        : [];
+  const groupMemberCount = resolvedGroupMembers.length;
 
   // Pre-send universal file preview state
   const [pendingFile, setPendingFile] = useState<{
@@ -1223,7 +1274,11 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 </h3>
                 <p className="text-[11px] font-medium truncate mt-0.5">
                   {chat.isGroup ? (
-                    <span className="text-[#00A884]">{chat.unit || 'Grup Satuan Terenkripsi'}</span>
+                    <span className="text-[#00A884]">
+                      {groupMemberCount > 0
+                        ? `${groupMemberCount} Anggota`
+                        : chat.unit || 'Grup Satuan Terenkripsi'}
+                    </span>
                   ) : isPeerTyping === 'recording' ? (
                     <span className="text-[#25D366] font-semibold">Merekam audio...</span>
                   ) : isPeerTyping === 'typing' ? (
@@ -1286,7 +1341,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     className="w-full text-left px-4 py-2.5 hover:bg-black/5 dark:hover:bg-white/5 text-xs font-semibold flex items-center gap-2.5"
                   >
                     <Users className="w-4 h-4 text-[#00A884]" />
-                    <span>Info Kontak</span>
+                    <span>{chat.isGroup ? 'Info Grup' : 'Info Kontak'}</span>
                   </button>
                   <button
                     type="button"
@@ -1343,11 +1398,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         </header>
       )}
 
-      {/* Contact Info Modal */}
+      {/* Contact / Group Info Modal */}
       {showContactInfo && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+        <div
+          onClick={() => setShowContactInfo(false)}
+          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+        >
           <div
-            className={`w-full max-w-sm rounded-2xl p-6 text-center shadow-2xl ${
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-sm rounded-2xl p-6 text-center shadow-2xl max-h-[85dvh] flex flex-col ${
               darkMode ? 'bg-[#202C33] text-white border border-[#374248]' : 'bg-white text-gray-900'
             }`}
           >
@@ -1355,16 +1414,83 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               <img
                 src={chat.avatar}
                 alt={chat.name}
-                className="w-24 h-24 rounded-full object-cover mx-auto border-4 border-[#00A884] shadow-lg mb-4 bg-black"
+                className="w-20 h-20 rounded-full object-cover mx-auto border-4 border-[#00A884] shadow-lg mb-3 bg-black flex-shrink-0"
               />
             ) : (
-              <div className="w-24 h-24 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-3xl mx-auto mb-4">
+              <div className="w-20 h-20 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-3xl mx-auto mb-3 flex-shrink-0">
                 {getInitial(chat.name)}
               </div>
             )}
-            <h3 className="text-lg font-bold">{chat.name}</h3>
-            <p className="text-xs text-[#00A884] font-semibold mt-1 tabular-nums">NRP: {chat.id}</p>
-            <p className="text-xs text-gray-400 mt-0.5">{chat.unit || 'Satuan TNI AU'}</p>
+            <h3 className="text-lg font-bold flex-shrink-0">{chat.name}</h3>
+            {chat.isGroup ? (
+              <>
+                <p className="text-xs text-[#00A884] font-semibold mt-1">
+                  Info Grup · {groupMemberCount} Anggota
+                </p>
+                <p className="text-[11px] text-gray-400 mt-0.5 font-mono truncate">{chat.id}</p>
+
+                <div className="mt-4 text-left flex-1 min-h-0 flex flex-col">
+                  <div className="flex items-center justify-between mb-2 px-1">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
+                      Daftar Anggota ({groupMemberCount})
+                    </span>
+                    {loadingGroupMembers && (
+                      <span className="text-[10px] text-[#00A884]">Memuat...</span>
+                    )}
+                  </div>
+                  <div
+                    className={`rounded-xl border divide-y overflow-y-auto max-h-56 ${
+                      darkMode
+                        ? 'bg-[#111B21]/70 border-[#374248] divide-[#2A3942]'
+                        : 'bg-gray-50 border-gray-200 divide-gray-200'
+                    }`}
+                  >
+                    {resolvedGroupMembers.length === 0 ? (
+                      <p className="px-3 py-4 text-center text-xs text-gray-400">
+                        {loadingGroupMembers
+                          ? 'Mengambil daftar anggota dari server...'
+                          : 'Belum ada data anggota grup.'}
+                      </p>
+                    ) : (
+                      resolvedGroupMembers.map((member) => {
+                        const isSelf = member.nrp === currentUser.id;
+                        return (
+                          <div
+                            key={member.nrp}
+                            className="flex items-center gap-3 px-3 py-2.5"
+                          >
+                            <div className="w-8 h-8 rounded-full bg-[#00A884]/20 text-[#00A884] font-bold flex items-center justify-center text-xs flex-shrink-0">
+                              {getInitial(member.name)}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-xs font-semibold truncate">
+                                  {member.name}
+                                </span>
+                                {isSelf && (
+                                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#00A884]/20 text-[#00A884] flex-shrink-0">
+                                    Anda
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] font-mono text-gray-400 tabular-nums truncate">
+                                NRP: {member.nrp}
+                                {member.rank ? ` · ${member.rank}` : ''}
+                              </p>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="text-xs text-[#00A884] font-semibold mt-1 tabular-nums">NRP: {chat.id}</p>
+                <p className="text-xs text-gray-400 mt-0.5">{chat.unit || 'Satuan TNI AU'}</p>
+              </>
+            )}
 
             {onSetDisappearing && (
               <button
@@ -1373,7 +1499,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   setShowContactInfo(false);
                   setShowDisappearingModal(true);
                 }}
-                className="mt-4 w-full py-2.5 px-3 rounded-xl bg-black/20 border border-[#374248] flex items-center justify-between text-xs"
+                className="mt-4 w-full py-2.5 px-3 rounded-xl bg-black/20 border border-[#374248] flex items-center justify-between text-xs flex-shrink-0"
               >
                 <span className="flex items-center gap-2">
                   <Clock className="w-4 h-4 text-[#00A884]" />
@@ -1389,7 +1515,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               </button>
             )}
 
-            <div className="mt-5 flex gap-3">
+            <div className="mt-4 flex gap-3 flex-shrink-0">
               <button
                 type="button"
                 onClick={() => setShowContactInfo(false)}

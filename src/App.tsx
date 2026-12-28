@@ -32,7 +32,9 @@ import {
   readPendingCallFromStorage,
   clearPendingCallFromStorage,
   buildDeterministicRoomName,
+  buildGroupRoomName,
 } from './utils/p2pManager';
+import { supabaseSignaling } from './utils/supabaseClient';
 import { registerFcmToken } from './utils/fcmToken';
 import { soundManager } from './utils/audio';
 import { getCachedMasterNrpProfiles } from './utils/masterNrpCache';
@@ -121,11 +123,79 @@ export default function App() {
   const isStandbyActiveRef = useRef(false);
   isStandbyActiveRef.current = isStandbyActive;
 
+  const syncGroupsFromSupabase = useCallback(async () => {
+    const myNrp = normalizeNrp(currentUserRef.current?.id || '');
+    if (!myNrp || !/^[0-9]{6}$/.test(myNrp)) return;
+    const remoteGroups = await supabaseSignaling.fetchUserGroups(myNrp);
+    if (!remoteGroups || remoteGroups.length === 0) return;
+
+    setChats((prev) => {
+      let changed = false;
+      const byId = new Map<string, Chat>();
+      for (const c of prev) byId.set(c.id, c);
+
+      for (const g of remoteGroups) {
+        const participants: UserProfile[] = g.members.map((m) => ({
+          id: m.nrp,
+          nrp: m.nrp,
+          name: m.name,
+          rank: m.rank || 'Prajurit AU',
+          unit: m.unit || 'Satuan TNI AU',
+          avatar: '',
+          statusText: '',
+          isOnline: false,
+        }));
+        const memberCount = participants.length;
+        const unitLabel = memberCount > 0 ? `${memberCount} Anggota` : 'Grup Satuan';
+        const existing = byId.get(g.id);
+
+        if (existing) {
+          const prevCount = existing.participants?.length || 0;
+          if (
+            existing.name !== g.name ||
+            existing.unit !== unitLabel ||
+            prevCount !== memberCount
+          ) {
+            changed = true;
+            byId.set(g.id, {
+              ...existing,
+              isGroup: true,
+              name: g.name || existing.name,
+              unit: unitLabel,
+              participants: memberCount > 0 ? participants : existing.participants,
+            });
+          }
+        } else {
+          changed = true;
+          byId.set(g.id, {
+            id: g.id,
+            isGroup: true,
+            name: g.name,
+            unit: unitLabel,
+            avatar: '',
+            lastMessage: 'Grup taktis terenkripsi.',
+            lastMessageTime: g.createdAt || Date.now(),
+            unreadCount: 0,
+            participants,
+          });
+        }
+      }
+
+      if (!changed) return prev;
+      return Array.from(byId.values()).sort(
+        (a, b) => (b.lastMessageTime || 0) - (a.lastMessageTime || 0)
+      );
+    });
+  }, []);
+  const syncGroupsRef = useRef(syncGroupsFromSupabase);
+  syncGroupsRef.current = syncGroupsFromSupabase;
+
   const exitStandby = useCallback(() => {
     lastUserInteractionRef.current = Date.now();
     if (isStandbyActiveRef.current) {
       setIsStandbyActive(false);
       void p2pManager.syncPendingMessages(true);
+      void syncGroupsRef.current();
     }
   }, []);
   const exitStandbyRef = useRef(exitStandby);
@@ -898,6 +968,14 @@ export default function App() {
       (window as any).AndroidBridge?.saveUserNrp?.(currentUserId);
     } catch {}
     registerFcmToken(currentUserId);
+    void syncGroupsRef.current();
+
+    const handleOnlineOrSync = () => {
+      void syncGroupsRef.current();
+    };
+    window.addEventListener('online', handleOnlineOrSync);
+    window.addEventListener('waau-sync-messages', handleOnlineOrSync);
+    window.addEventListener('waau-group-sync', handleOnlineOrSync);
     p2pManager.initialize(currentUserId, currentUserRef.current, {
       onMessage: (peerNrp, message) => {
         const alreadyStored = (messagesMapRef.current[peerNrp] || []).some(
@@ -1506,6 +1584,9 @@ export default function App() {
     });
 
     return () => {
+      window.removeEventListener('online', handleOnlineOrSync);
+      window.removeEventListener('waau-sync-messages', handleOnlineOrSync);
+      window.removeEventListener('waau-group-sync', handleOnlineOrSync);
       soundManager.stopAllRingtones();
       Object.values(typingExpireTimersRef.current).forEach((t) => clearTimeout(t));
       typingExpireTimersRef.current = {};
@@ -1974,28 +2055,160 @@ export default function App() {
 
   const handleCreateGroup = (groupName: string, selectedNrps: string[]) => {
     setShowNewChat(false);
+    const cleanGroupName = groupName.trim();
+    const myNrp = normalizeNrp(currentUser?.id || '');
     const groupId = 'group-' + Date.now();
+
+    const otherMemberNrps = Array.from(
+      new Set(
+        selectedNrps
+          .map((n) => normalizeNrp(n))
+          .filter((n) => /^[0-9]{6}$/.test(n) && n !== myNrp)
+      )
+    );
+
+    const allMembers: UserProfile[] = [];
+    if (currentUser && myNrp) {
+      allMembers.push({
+        ...currentUser,
+        id: myNrp,
+        nrp: myNrp,
+      });
+    }
+    for (const memberNrp of otherMemberNrps) {
+      const found =
+        contactsRef.current.find((c) => normalizeNrp(c.id) === memberNrp) || null;
+      allMembers.push({
+        id: memberNrp,
+        nrp: memberNrp,
+        name: found?.name || `Prajurit (${memberNrp})`,
+        rank: found?.rank || 'Prajurit AU',
+        unit: found?.unit || 'Satuan TNI AU',
+        avatar: found?.avatar || '',
+        statusText: found?.statusText || '',
+        isOnline: Boolean(found?.isOnline),
+      });
+    }
+
     const groupChat: Chat = {
       id: groupId,
       isGroup: true,
-      name: groupName,
-      unit: `Grup Satuan (${selectedNrps.length} Anggota)`,
+      name: cleanGroupName,
+      unit: `${allMembers.length} Anggota`,
       avatar: '',
       lastMessage: 'Grup taktis terenkripsi dibuat.',
       lastMessageTime: Date.now(),
       unreadCount: 0,
+      participants: allMembers,
     };
     setChats((prev) => [groupChat, ...prev]);
     handleOpenChat(groupId);
+
+    // 1. Simpan grup & seluruh anggota ke tabel Supabase (groups + group_members)
+    void (async () => {
+      const saveRes = await supabaseSignaling.createGroupInSupabase({
+        id: groupId,
+        name: cleanGroupName,
+        createdBy: myNrp,
+        members: allMembers.map((m) => ({
+          nrp: m.id,
+          name: m.name,
+          rank: m.rank,
+          unit: m.unit,
+        })),
+      });
+
+      if (!saveRes.ok && saveRes.error) {
+        setSupabaseErrorToast(`Gagal menyimpan grup ke Supabase: ${saveRes.error}`);
+        setTimeout(() => setSupabaseErrorToast(null), 5000);
+      }
+
+      // 2. Kirim FCM (type: "CHAT") & sinyal sinkronisasi ke setiap NRP anggota (kecuali pembuat grup)
+      for (const memberNrp of otherMemberNrps) {
+        void supabaseSignaling.invokeSendFcm({
+          to_nrp: memberNrp,
+          type: 'CHAT',
+          title: cleanGroupName,
+          body: `Anda telah ditambahkan ke grup ${cleanGroupName}`,
+          data: {
+            type: 'CHAT',
+            action: 'group_created',
+            groupId,
+            groupName: cleanGroupName,
+            callerName: cleanGroupName,
+            callerNrp: myNrp,
+            senderNrp: myNrp,
+            nrp: myNrp,
+            message: `Anda telah ditambahkan ke grup ${cleanGroupName}`,
+          },
+        });
+
+        void supabaseSignaling.broadcast('chat_message', {
+          packetType: 'WAU_GROUP_SYNC',
+          groupId,
+          groupName: cleanGroupName,
+          fromNrp: myNrp,
+          toNrp: memberNrp,
+          createdAt: Date.now(),
+        });
+      }
+    })();
   };
 
-  // Real Outgoing Call (LiveKit Cloud media + Firestore waau_calls ring trigger)
+  // Real Outgoing Call (LiveKit Cloud media + Supabase waau_signaling + FCM wake-up)
   const handleStartCall = async (peerNrp: string, name: string, type: 'voice' | 'video') => {
     p2pManager.unlockAudioPlaybackNow();
     try {
       callConnectedAtRef.current = null;
       setCallParticipants([]);
       setRemoteStreamsByNrp({});
+
+      const groupChat = chatsRef.current.find((c) => c.id === peerNrp && c.isGroup);
+      if (groupChat || peerNrp.startsWith('group-')) {
+        const groupId = groupChat?.id || peerNrp;
+        const groupName = groupChat?.name || name || 'Panggilan Grup';
+        const myNrp = normalizeNrp(currentUserRef.current?.id || '');
+
+        let memberNrps = Array.from(
+          new Set(
+            (groupChat?.participants || [])
+              .map((p) => normalizeNrp(p.id))
+              .filter((n) => /^[0-9]{6}$/.test(n) && n !== myNrp)
+          )
+        );
+
+        // Ambil daftar terbaru dari Supabase group_members jika state lokal belum lengkap
+        const dbMembers = await supabaseSignaling.fetchGroupMembers(groupId);
+        if (dbMembers.length > 0) {
+          memberNrps = Array.from(
+            new Set(
+              dbMembers
+                .map((m) => normalizeNrp(m.nrp))
+                .filter((n) => /^[0-9]{6}$/.test(n) && n !== myNrp)
+            )
+          );
+        }
+
+        const roomName = buildGroupRoomName(groupId);
+        if (roomName) {
+          p2pManager.startGroupCall(groupId, groupName, memberNrps, type);
+          setActiveCall({
+            peerNrp: memberNrps[0] || groupId,
+            peerName: groupName,
+            rank: `Panggilan Grup (${memberNrps.length + 1} Anggota)`,
+            avatar: groupChat?.avatar || '',
+            type,
+            direction: 'outgoing',
+            callStatus: 'connecting',
+            callError: null,
+            callDiagLog: 'Menghubungkan ke room panggilan grup LiveKit...',
+            localStream: null,
+            remoteStream: null,
+          });
+        }
+        return;
+      }
+
       const contact = contactsRef.current.find((c) => c.id === peerNrp);
       p2pManager.startCall(peerNrp, null, type);
       if (privacySettingsRef.current.soundEnabled) {
@@ -2128,7 +2341,7 @@ export default function App() {
     try {
       p2pManager.answerIncomingCall(null, resolvedCallId, targetNrp, isVideoCall);
       p2pManager.unlockAudioPlaybackNow();
-      if (targetNrp) {
+      if (targetNrp && !(resolvedCallId && resolvedCallId.startsWith('waau-group-'))) {
         void p2pManager.sendCallSignal(targetNrp, 'ANSWERED');
       }
       try {
@@ -2158,13 +2371,17 @@ export default function App() {
     clearPendingCallFromStorage();
     if (!currentIncoming && !targetNrp) return;
 
+    const isGroupReject = Boolean(
+      currentIncoming?.callId?.startsWith('waau-group-') ||
+        storedPending?.roomName?.startsWith('waau-group-')
+    );
     readyGateTokenRef.current++;
-    if (targetNrp) {
+    if (targetNrp && !isGroupReject) {
       p2pManager.markCallerRejected(targetNrp);
     }
     soundManager.stopAllRingtones();
     try {
-      if (targetNrp) {
+      if (targetNrp && !isGroupReject) {
         (window as any).AndroidBridge?.markCallRejected?.(targetNrp);
       }
       (window as any).AndroidBridge?.stopRingtone?.();
@@ -2172,7 +2389,7 @@ export default function App() {
       (window as any).AndroidBridge?.setCallState?.(false, false);
       (window as any).AndroidBridge?.setOutgoingTarget?.('');
     } catch (e) {}
-    if (targetNrp) {
+    if (targetNrp && !isGroupReject) {
       void p2pManager.sendCallSignal(targetNrp, 'HANGUP');
     }
     p2pManager.cleanupCallTracks();
@@ -2790,6 +3007,7 @@ export default function App() {
               onResetConnection={() => {
                 void p2pManager.resetConnection();
                 void p2pManager.syncPendingMessages(true);
+                void syncGroupsRef.current();
               }}
               onOpenNewGroup={() => {
                 setNewChatInitialMode('group');
