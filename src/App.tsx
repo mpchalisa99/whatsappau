@@ -35,6 +35,7 @@ import {
   buildGroupRoomName,
 } from './utils/p2pManager';
 import { supabaseSignaling } from './utils/supabaseClient';
+import { deriveGroupAesKey, encryptMessage } from './utils/crypto';
 import { registerFcmToken } from './utils/fcmToken';
 import { soundManager } from './utils/audio';
 import { getCachedMasterNrpProfiles } from './utils/masterNrpCache';
@@ -1763,11 +1764,20 @@ export default function App() {
           expiresAt,
         };
 
+        let encrypted = { iv: '', ciphertext: '' };
+        try {
+          const groupAesKey = await deriveGroupAesKey(targetChatId);
+          encrypted = await encryptMessage(groupAesKey, text);
+        } catch (encErr) {
+          console.error('Failed encrypting outgoing group message:', encErr);
+        }
+
         const groupPayload: Record<string, any> = {
           docId: fallbackMsgId,
           msgId: fallbackMsgId,
           packetType: 'WAU_CHAT',
           groupId: targetChatId,
+          group_id: targetChatId,
           groupName: targetChat?.name || 'Grup Taktis',
           fromNrp: myNrp,
           toNrp: targetChatId,
@@ -1775,7 +1785,8 @@ export default function App() {
           rank: currentUser.rank || 'Prajurit AU',
           unit: currentUser.unit || 'Satuan TNI AU',
           avatar: currentUser.avatar || '',
-          text,
+          iv: encrypted.iv,
+          data: encrypted.ciphertext,
           msgType: type,
           timestamp: fallbackTimestamp,
           createdAt: fallbackTimestamp,
@@ -1791,7 +1802,8 @@ export default function App() {
             packet_type: 'WAU_CHAT',
             from_nrp: myNrp,
             to_nrp: memberNrp,
-            payload: { ...groupPayload, toNrp: memberNrp },
+            group_id: targetChatId,
+            payload: { ...groupPayload, toNrp: memberNrp, group_id: targetChatId },
             created_at: fallbackTimestamp,
           });
           if (!res.ok && res.error) {
@@ -1806,7 +1818,8 @@ export default function App() {
           packet_type: 'WAU_CHAT',
           from_nrp: myNrp,
           to_nrp: targetChatId,
-          payload: groupPayload,
+          group_id: targetChatId,
+          payload: { ...groupPayload, group_id: targetChatId },
           created_at: fallbackTimestamp,
         });
         if (!groupRowRes.ok && groupRowRes.error && !lastInsertError) {

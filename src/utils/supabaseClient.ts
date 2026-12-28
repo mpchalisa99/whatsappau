@@ -309,6 +309,7 @@ class SupabaseSignalingClient {
     packet_type: string;
     from_nrp: string;
     to_nrp: string;
+    group_id?: string;
     payload: Record<string, any>;
     created_at: number;
   }): Promise<{ ok: boolean; error?: string }> {
@@ -316,6 +317,7 @@ class SupabaseSignalingClient {
       const cleanId = String(row.id || '').trim().slice(0, 140);
       const cleanFrom = String(row.from_nrp || '').replace(/\D/g, '').slice(0, 6);
       const cleanTo = String(row.to_nrp || '').replace(/\D/g, '').slice(0, 6);
+      const cleanGroupId = String(row.group_id || row.payload?.groupId || row.payload?.group_id || '').trim();
       if (!cleanId || cleanFrom.length !== 6 || cleanTo.length !== 6) {
         return { ok: false, error: 'Parameter pesan Supabase tidak valid.' };
       }
@@ -326,6 +328,7 @@ class SupabaseSignalingClient {
         packet_type: String(row.packet_type || 'WAU_CHAT').slice(0, 32),
         from_nrp: cleanFrom,
         to_nrp: cleanTo,
+        ...(cleanGroupId ? { group_id: cleanGroupId } : {}),
         payload: row.payload,
         created_at:
           typeof row.created_at === 'number' && Number.isFinite(row.created_at)
@@ -333,7 +336,13 @@ class SupabaseSignalingClient {
             : Date.now(),
       };
 
-      const { error } = await supabase.from('messages').insert(record);
+      let { error } = await supabase.from('messages').insert(record);
+      if (error && /column "group_id" of relation/i.test(error.message || '')) {
+        const fallbackRecord = { ...record };
+        delete (fallbackRecord as any).group_id;
+        const retryRes = await supabase.from('messages').insert(fallbackRecord);
+        error = retryRes.error;
+      }
 
       if (error) {
         if (error.code === '23505') {

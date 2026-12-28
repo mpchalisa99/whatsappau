@@ -59,6 +59,8 @@ export interface Message {
   isDeleted?: boolean;
   isForwarded?: boolean;
   expiresAt?: number;
+  groupId?: string;
+  group_id?: string;
 }
 
 export type CallAction = 'RINGING' | 'ANSWERED' | 'HANGUP';

@@ -168,3 +168,33 @@ export async function decryptBinaryChunk(
   );
   return new Uint8Array(decrypted);
 }
+
+/**
+ * Derive 100% deterministic AES-GCM CryptoKey for any group ID using PBKDF2
+ */
+export async function deriveGroupAesKey(groupId: string): Promise<CryptoKey> {
+  const cleanGroupId = String(groupId || '').trim();
+
+  const enc = new TextEncoder();
+  const passwordKey = await window.crypto.subtle.importKey(
+    'raw',
+    enc.encode('SECRET_GROUP:' + cleanGroupId),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveKey']
+  );
+
+  return await window.crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      salt: enc.encode('WAU-TNI-AU-GROUP-E2EE-2026'),
+      iterations: 100000,
+      hash: 'SHA-256',
+    },
+    passwordKey,
+    { name: 'AES-GCM', length: 256 },
+    true,
+    ['encrypt', 'decrypt']
+  );
+}
+

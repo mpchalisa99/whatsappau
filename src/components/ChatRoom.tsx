@@ -2091,6 +2091,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     : 'bg-[#FFFFFF] text-[#111B21]'
                 }`}
               >
+                {chat.isGroup && !isMe && msg.senderName && (
+                  <span className="text-[11px] font-bold text-[#00A884] dark:text-[#00A884] block mb-1">
+                    {msg.senderName}
+                  </span>
+                )}
+
                 {/* Forwarded Tag */}
                 {msg.isForwarded && !msg.isDeleted && (
                   <div className="flex items-center gap-1 text-[11px] italic opacity-75 mb-1">

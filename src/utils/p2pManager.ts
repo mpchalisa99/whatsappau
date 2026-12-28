@@ -3,6 +3,7 @@ import masterNrp from '../data/masterNrp.json';
 import { UserProfile, Message, CallAction, StatusStory, CallParticipant, CallRecord } from '../types';
 import {
   derivePairAesKey,
+  deriveGroupAesKey,
   encryptMessage,
   decryptMessage,
   encryptBinaryChunk,
@@ -2078,11 +2079,22 @@ export class P2PManager {
       const packetType = data.packetType;
 
       if (packetType === 'WAU_CHAT') {
+        const rawGroupId = String(data.groupId || data.group_id || '').trim();
+        const toNrp = String(data.toNrp || '');
+        const isGroupMsg = Boolean(rawGroupId || toNrp.startsWith('group-'));
+        const groupId = rawGroupId || (toNrp.startsWith('group-') ? toNrp : '');
+        const targetChatId = isGroupMsg && groupId ? groupId : peerNrp;
+
         let decryptedText = '[Pesan tidak dapat didekripsi]';
         try {
           if (data.data && data.iv) {
-            const aesKey = await derivePairAesKey(this.myNrp, peerNrp);
-            decryptedText = await decryptMessage(aesKey, data.data, data.iv);
+            if (isGroupMsg && groupId) {
+              const groupAesKey = await deriveGroupAesKey(groupId);
+              decryptedText = await decryptMessage(groupAesKey, data.data, data.iv);
+            } else {
+              const aesKey = await derivePairAesKey(this.myNrp, peerNrp);
+              decryptedText = await decryptMessage(aesKey, data.data, data.iv);
+            }
           } else {
             console.warn('Missing ciphertext/iv for Firestore WAU_CHAT from NRP:', peerNrp, docId);
           }
@@ -2096,7 +2108,7 @@ export class P2PManager {
 
         const effectiveMsgId = data.msgId || docId || 'm-' + Date.now();
         if (this.processedMsgIds.has(effectiveMsgId)) {
-          if (data.msgId) {
+          if (data.msgId && !isGroupMsg) {
             this.sendChatAck(peerNrp, data.msgId);
             await this.writeFirestoreMessagePacket(peerNrp, {
               msgId: `ack_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -2122,9 +2134,11 @@ export class P2PManager {
 
         const msg: Message = {
           id: effectiveMsgId,
-          chatId: peerNrp,
+          chatId: targetChatId,
           senderId: peerNrp,
           senderName: data.senderName || `Prajurit (${peerNrp})`,
+          groupId: isGroupMsg && groupId ? groupId : undefined,
+          group_id: isGroupMsg && groupId ? groupId : undefined,
           text: decryptedText,
           timestamp: safeTimestamp,
           type: data.msgType || 'text',
@@ -2155,10 +2169,10 @@ export class P2PManager {
           isOnline: true,
         });
 
-        this.onMessageCallback?.(peerNrp, msg);
+        this.onMessageCallback?.(targetChatId, msg);
 
         // Kirim balik sinyal ACK (Centang 2) ke pengirim setelah pesan berhasil masuk ke aplikasi & localStorage
-        if (data.msgId) {
+        if (data.msgId && !isGroupMsg) {
           this.sendChatAck(peerNrp, data.msgId);
           await this.writeFirestoreMessagePacket(peerNrp, {
             msgId: `ack_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
