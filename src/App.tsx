@@ -541,6 +541,9 @@ export default function App() {
       if (isStandbyActiveRef.current) {
         setIsStandbyActive(false);
         void p2pManager.syncPendingMessages(true);
+        if (activeChatIdRef.current && document.visibilityState === 'visible') {
+          markChatAsRead(activeChatIdRef.current);
+        }
       }
       if (!isIdleLocked) {
         touchActivity(false);
@@ -753,7 +756,11 @@ export default function App() {
   // Trigger read receipt when user returns to visible tab while viewing a chat
   useEffect(() => {
     const handleVisibility = () => {
-      if (document.visibilityState === 'visible' && activeChatIdRef.current) {
+      if (
+        document.visibilityState === 'visible' &&
+        !isStandbyActiveRef.current &&
+        activeChatIdRef.current
+      ) {
         markChatAsRead(activeChatIdRef.current);
       }
     };
@@ -900,10 +907,12 @@ export default function App() {
           return;
         }
 
+        const wasInStandby = isStandbyActiveRef.current;
         // Exit standby immediately on incoming chat message
         exitStandbyRef.current();
 
         const isViewing =
+          !wasInStandby &&
           activeChatIdRef.current === peerNrp &&
           (typeof document === 'undefined' || document.visibilityState === 'visible');
 

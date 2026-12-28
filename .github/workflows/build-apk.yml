@@ -2513,9 +2513,27 @@ jobs:
           import androidx.core.app.NotificationCompat;
           import com.google.firebase.messaging.FirebaseMessagingService;
           import com.google.firebase.messaging.RemoteMessage;
+          import java.net.URLEncoder;
+          import java.nio.charset.StandardCharsets;
           import java.util.Map;
+          import java.util.concurrent.TimeUnit;
+          import okhttp3.MediaType;
+          import okhttp3.OkHttpClient;
+          import okhttp3.Request;
+          import okhttp3.RequestBody;
+          import okhttp3.Response;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
 
           public class MyFirebaseMessagingService extends FirebaseMessagingService {
+              private static final String SUPABASE_URL = "https://xyfxrhwqcrmjrbrnpzdm.supabase.co";
+              private static final String SUPABASE_ANON_KEY = "sb_publishable_FBZjcO0k-bDviasKAcrcGg_gktqeyT_";
+              private static final MediaType JSON_MEDIA_TYPE = MediaType.get("application/json; charset=utf-8");
+              private static final OkHttpClient ackHttpClient = new OkHttpClient.Builder()
+                      .connectTimeout(8, TimeUnit.SECONDS)
+                      .readTimeout(8, TimeUnit.SECONDS)
+                      .writeTimeout(8, TimeUnit.SECONDS)
+                      .build();
               private static final String CALL_LOCK_CHANNEL_ID = "waau_incoming_call_v2";
               private static final String LEGACY_CALL_CHANNEL_ID = "whatsappau_call_fullscreen_v28";
               private static final String MSG_CHANNEL_ID = "whatsappau_msg_instant_v26";
@@ -2799,15 +2817,147 @@ jobs:
                                   callId
                           );
                       } else if (isMessage || messagePreview != null) {
+                          String senderNrp = callerNrp != null ? callerNrp : "";
+                          if (senderNrp.trim().isEmpty()) {
+                              String altSender = data.get("senderNrp");
+                              if (altSender != null) senderNrp = altSender;
+                          }
+                          String msgId = data.get("msgId");
+                          if (msgId == null || msgId.trim().isEmpty()) msgId = data.get("msg_id");
+                          if (msgId == null) msgId = "";
+                          sendBackgroundDeliveryAck(senderNrp, msgId);
+
                           wakeScreen(this);
                           showIncomingMessageNotification(
                                   callerName != null ? callerName : "Pesan Baru WhatsappAU",
-                                  callerNrp != null ? callerNrp : "",
+                                  senderNrp,
                                   messagePreview != null ? messagePreview : "Anda menerima pesan terenkripsi baru"
                           );
-                          MainActivity.dispatchChatWakeToWebView(callerNrp != null ? callerNrp : "");
+                          MainActivity.dispatchChatWakeToWebView(senderNrp);
                       }
                   } catch (Exception ignored) {}
+              }
+
+              private void sendBackgroundDeliveryAck(final String rawSenderNrp, final String rawMsgId) {
+                  final String cleanMsgId = rawMsgId != null ? rawMsgId.trim() : "";
+                  final String cleanSender = rawSenderNrp != null ? rawSenderNrp.replaceAll("\\D+", "") : "";
+                  final Context appCtx = getApplicationContext();
+                  if (cleanMsgId.isEmpty() || cleanSender.length() != 6) return;
+
+                  new Thread(() -> {
+                      try {
+                          String myNrp = appCtx
+                                  .getSharedPreferences("WhatsappAUPrefs", MODE_PRIVATE)
+                                  .getString("my_nrp", "");
+                          if (myNrp != null) myNrp = myNrp.replaceAll("\\D+", "");
+                          if (myNrp == null || myNrp.length() != 6) return;
+
+                          long now = System.currentTimeMillis();
+                          String encMsgId = URLEncoder.encode(cleanMsgId, StandardCharsets.UTF_8.name());
+
+                          // 1. Perbarui status pesan asli di public.messages menjadi "delivered" tanpa menghapus ciphertext
+                          String getUrl = SUPABASE_URL + "/rest/v1/messages?msg_id=eq." + encMsgId
+                                  + "&packet_type=eq.WAU_CHAT&select=id,payload&limit=1";
+                          Request getReq = new Request.Builder()
+                                  .url(getUrl)
+                                  .get()
+                                  .addHeader("apikey", SUPABASE_ANON_KEY)
+                                  .addHeader("Authorization", "Bearer " + SUPABASE_ANON_KEY)
+                                  .build();
+
+                          try (Response getResp = ackHttpClient.newCall(getReq).execute()) {
+                              if (getResp.isSuccessful() && getResp.body() != null) {
+                                  String bodyStr = getResp.body().string();
+                                  JSONArray arr = new JSONArray(bodyStr);
+                                  if (arr.length() > 0) {
+                                      JSONObject row = arr.getJSONObject(0);
+                                      String rowId = row.optString("id", "");
+                                      JSONObject payloadObj = row.optJSONObject("payload");
+                                      if (payloadObj == null) payloadObj = new JSONObject();
+                                      if (!"read".equalsIgnoreCase(payloadObj.optString("status", ""))) {
+                                          payloadObj.put("status", "delivered");
+                                          payloadObj.put("deliveredAt", now);
+                                      }
+                                      if (!rowId.isEmpty()) {
+                                          String encRowId = URLEncoder.encode(rowId, StandardCharsets.UTF_8.name());
+                                          JSONObject patchBody = new JSONObject();
+                                          patchBody.put("payload", payloadObj);
+                                          Request patchReq = new Request.Builder()
+                                                  .url(SUPABASE_URL + "/rest/v1/messages?id=eq." + encRowId)
+                                                  .patch(RequestBody.create(patchBody.toString(), JSON_MEDIA_TYPE))
+                                                  .addHeader("apikey", SUPABASE_ANON_KEY)
+                                                  .addHeader("Authorization", "Bearer " + SUPABASE_ANON_KEY)
+                                                  .addHeader("Content-Type", "application/json")
+                                                  .addHeader("Prefer", "return=minimal")
+                                                  .build();
+                                          try (Response patchResp = ackHttpClient.newCall(patchReq).execute()) {
+                                              // Status di tabel messages berhasil diperbarui menjadi delivered
+                                          }
+                                      }
+                                  }
+                              }
+                          } catch (Exception ignored) {}
+
+                          // 2. Susun paket WAU_ACK agar pengirim mendapat centang dua abu-abu baik online maupun offline
+                          String safeAckId = "ack_bg_" + cleanMsgId.replaceAll("[^a-zA-Z0-9_-]", "");
+                          if (safeAckId.length() > 110) safeAckId = safeAckId.substring(0, 110);
+
+                          JSONObject ackPayload = new JSONObject();
+                          ackPayload.put("docId", safeAckId);
+                          ackPayload.put("msgId", cleanMsgId);
+                          ackPayload.put("fileName", cleanMsgId);
+                          ackPayload.put("packetType", "WAU_ACK");
+                          ackPayload.put("fromNrp", myNrp);
+                          ackPayload.put("toNrp", cleanSender);
+                          ackPayload.put("status", "delivered");
+                          ackPayload.put("timestamp", now);
+                          ackPayload.put("createdAt", now);
+
+                          JSONObject ackRow = new JSONObject();
+                          ackRow.put("id", safeAckId);
+                          ackRow.put("msg_id", cleanMsgId);
+                          ackRow.put("packet_type", "WAU_ACK");
+                          ackRow.put("from_nrp", myNrp);
+                          ackRow.put("to_nrp", cleanSender);
+                          ackRow.put("payload", ackPayload);
+                          ackRow.put("created_at", now);
+
+                          Request insertAckReq = new Request.Builder()
+                                  .url(SUPABASE_URL + "/rest/v1/messages")
+                                  .post(RequestBody.create(ackRow.toString(), JSON_MEDIA_TYPE))
+                                  .addHeader("apikey", SUPABASE_ANON_KEY)
+                                  .addHeader("Authorization", "Bearer " + SUPABASE_ANON_KEY)
+                                  .addHeader("Content-Type", "application/json")
+                                  .addHeader("Prefer", "resolution=ignore-duplicates,return=minimal")
+                                  .build();
+                          try (Response insertResp = ackHttpClient.newCall(insertAckReq).execute()) {
+                              // WAU_ACK tersimpan untuk pengirim saat offline
+                          } catch (Exception ignored) {}
+
+                          // 3. Broadcast Realtime HTTP agar pengirim yang sedang online langsung melihat centang dua abu-abu
+                          JSONObject broadcastMsg = new JSONObject();
+                          broadcastMsg.put("topic", "waau_signaling");
+                          broadcastMsg.put("event", "chat_message");
+                          broadcastMsg.put("payload", ackPayload);
+
+                          JSONArray messagesArr = new JSONArray();
+                          messagesArr.put(broadcastMsg);
+
+                          JSONObject broadcastBody = new JSONObject();
+                          broadcastBody.put("messages", messagesArr);
+
+                          Request broadcastReq = new Request.Builder()
+                                  .url(SUPABASE_URL + "/realtime/v1/api/broadcast")
+                                  .post(RequestBody.create(broadcastBody.toString(), JSON_MEDIA_TYPE))
+                                  .addHeader("apikey", SUPABASE_ANON_KEY)
+                                  .addHeader("Authorization", "Bearer " + SUPABASE_ANON_KEY)
+                                  .addHeader("Content-Type", "application/json")
+                                  .build();
+                          try (Response bcResp = ackHttpClient.newCall(broadcastReq).execute()) {
+                              // Broadcast terkirim ke waau_signaling
+                          } catch (Exception ignored) {}
+                      } catch (Exception ignored) {}
+                  }).start();
               }
 
               public static void wakeScreen(Context ctx) {
