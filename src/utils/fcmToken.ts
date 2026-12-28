@@ -45,6 +45,9 @@ export async function saveFcmTokenLocallyAndSync(myNrp: string, token: string): 
       localStorage.setItem('wau_fcm_token', cleanToken);
     } catch {}
 
+    // Save FCM wake-up token to Supabase public.device_tokens (non-blocking fallback if table missing/offline)
+    const upsertRes = await supabaseSignaling.upsertDeviceToken(cleanNrp, cleanToken);
+
     await supabaseSignaling.broadcast(
       'profile_presence',
       {
@@ -56,7 +59,9 @@ export async function saveFcmTokenLocallyAndSync(myNrp: string, token: string): 
       4000
     );
 
-    lastSavedKey = saveKey;
+    if (upsertRes.ok) {
+      lastSavedKey = saveKey;
+    }
   } catch (err) {
     console.info('FCM sync skip:', err);
   }
@@ -76,16 +81,22 @@ export function registerFcmToken(myNrp: string): void {
 
     if (!isListenerRegistered) {
       window.addEventListener('waau-fcm-token', handleFcmTokenEvent);
+      window.addEventListener('native-fcm-token', handleFcmTokenEvent);
       isListenerRegistered = true;
     }
 
     const bridgeTokenRaw = (window as any).AndroidBridge?.getFcmToken?.();
-    if (typeof bridgeTokenRaw === 'string') {
-      const bridgeToken = bridgeTokenRaw.trim();
-      if (bridgeToken) {
-        void saveFcmTokenLocallyAndSync(cleanNrp, bridgeToken);
-      }
+    if (typeof bridgeTokenRaw === 'string' && bridgeTokenRaw.trim()) {
+      void saveFcmTokenLocallyAndSync(cleanNrp, bridgeTokenRaw.trim());
+      return;
     }
+
+    try {
+      const storedToken = localStorage.getItem('wau_fcm_token');
+      if (storedToken && storedToken.trim()) {
+        void saveFcmTokenLocallyAndSync(cleanNrp, storedToken.trim());
+      }
+    } catch {}
   } catch (err) {
     console.info('FCM skip:', err);
   }

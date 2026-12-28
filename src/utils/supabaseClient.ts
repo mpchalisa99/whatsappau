@@ -441,6 +441,61 @@ class SupabaseSignalingClient {
       }
     } catch {}
   }
+
+  public async upsertDeviceToken(
+    nrp: string,
+    fcmToken: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const cleanNrp = String(nrp || '').replace(/\D/g, '').slice(0, 6);
+      const cleanToken = String(fcmToken || '').trim().slice(0, 512);
+      if (cleanNrp.length !== 6 || !cleanToken) {
+        return { ok: false, error: 'Parameter device_tokens tidak valid.' };
+      }
+
+      const { error } = await supabase
+        .from('device_tokens')
+        .upsert(
+          {
+            nrp: cleanNrp,
+            fcm_token: cleanToken,
+            updated_at: Date.now(),
+          },
+          { onConflict: 'nrp' }
+        );
+
+      if (error) {
+        console.info('Supabase device_tokens UPSERT skipped:', error.message);
+        return { ok: false, error: error.message };
+      }
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.info('Supabase device_tokens UPSERT exception:', msg);
+      return { ok: false, error: msg };
+    }
+  }
+
+  public async fetchDeviceToken(nrp: string): Promise<string | null> {
+    try {
+      const cleanNrp = String(nrp || '').replace(/\D/g, '').slice(0, 6);
+      if (cleanNrp.length !== 6) return null;
+
+      const { data, error } = await supabase
+        .from('device_tokens')
+        .select('fcm_token')
+        .eq('nrp', cleanNrp)
+        .maybeSingle();
+
+      if (error || !data || typeof (data as any).fcm_token !== 'string') {
+        return null;
+      }
+      const token = (data as any).fcm_token.trim();
+      return token || null;
+    } catch {
+      return null;
+    }
+  }
 }
 
 export const supabaseSignaling = new SupabaseSignalingClient();

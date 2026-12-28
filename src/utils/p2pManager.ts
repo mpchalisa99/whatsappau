@@ -593,6 +593,12 @@ export class P2PManager {
         }
       };
 
+      window.addEventListener('waau-sync-messages', () => {
+        if (this.myNrp) {
+          void this.syncPendingMessages(true);
+        }
+      });
+
       const handleAppStateChangeEvent = (ev: any) => {
         const isActive =
           typeof ev?.detail?.isActive === 'boolean'
