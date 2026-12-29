@@ -1809,7 +1809,7 @@ export default function App() {
       return `Gagal menyimpan profil lokal: ${msg.slice(0, 60)}`;
     }
 
-    // Enter main terminal immediately without waiting for Firebase
+    // Enter main terminal immediately without waiting for background FCM sync
     setCurrentUser(profile);
 
     // Run Supabase contacts & FCM sync strictly in the background
@@ -1836,11 +1836,11 @@ export default function App() {
           await Promise.race([
             p2pManager.registerFcmToken(undefined, profile.id),
             new Promise<never>((_, reject) => {
-              timeoutId = setTimeout(() => reject(new Error('Timeout sinkronisasi Firebase (5 detik)')), 5000);
+              timeoutId = setTimeout(() => reject(new Error('Timeout sinkronisasi token FCM (5 detik)')), 5000);
             }),
           ]);
         } catch (syncErr) {
-          console.info('Sinkronisasi Firebase latar belakang dilewati:', syncErr);
+          console.info('Sinkronisasi token FCM latar belakang dilewati:', syncErr);
         } finally {
           if (timeoutId) clearTimeout(timeoutId);
         }

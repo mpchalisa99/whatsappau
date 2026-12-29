@@ -67,9 +67,6 @@ export async function saveFcmTokenLocallyAndSync(myNrp: string, token: string): 
   }
 }
 
-// Keep export alias for backward compatibility
-export const saveFcmTokenToFirestore = saveFcmTokenLocallyAndSync;
-
 export function registerFcmToken(myNrp: string): void {
   try {
     const cleanNrp = String(myNrp ?? '').trim();
