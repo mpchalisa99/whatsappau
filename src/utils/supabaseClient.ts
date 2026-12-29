@@ -893,6 +893,133 @@ class SupabaseSignalingClient {
       return [];
     }
   }
+
+  public async upsertContact(params: {
+    nrp: string;
+    name: string;
+    updatedAt?: number;
+  }): Promise<{ ok: boolean; error?: string; contact?: SupabaseContactRow }> {
+    try {
+      const cleanNrp = String(params.nrp || '').replace(/\D/g, '').slice(0, 6);
+      const cleanName = String(params.name || '').trim();
+      if (cleanNrp.length !== 6) {
+        return { ok: false, error: 'NRP harus tepat 6 digit angka.' };
+      }
+      if (!cleanName) {
+        return { ok: false, error: 'Nama kontak tidak boleh kosong.' };
+      }
+
+      const now =
+        typeof params.updatedAt === 'number' && Number.isFinite(params.updatedAt)
+          ? Math.trunc(params.updatedAt)
+          : Date.now();
+
+      let { error } = await supabase
+        .from('contacts')
+        .upsert(
+          {
+            nrp: cleanNrp,
+            name: cleanName,
+            updated_at: now,
+          },
+          { onConflict: 'nrp' }
+        );
+
+      if (error && /timestamp|date\/time|out of range|invalid input syntax/i.test(error.message || '')) {
+        const retryIso = await supabase
+          .from('contacts')
+          .upsert(
+            {
+              nrp: cleanNrp,
+              name: cleanName,
+              updated_at: new Date(now).toISOString(),
+            },
+            { onConflict: 'nrp' }
+          );
+        error = retryIso.error;
+      } else if (error && /column "updated_at"|schema cache/i.test(error.message || '')) {
+        const retryNoTs = await supabase
+          .from('contacts')
+          .upsert(
+            {
+              nrp: cleanNrp,
+              name: cleanName,
+            },
+            { onConflict: 'nrp' }
+          );
+        error = retryNoTs.error;
+      }
+
+      if (error) {
+        console.warn('Supabase contacts UPSERT error:', error.message);
+        return { ok: false, error: error.message };
+      }
+
+      return {
+        ok: true,
+        contact: { nrp: cleanNrp, name: cleanName, updated_at: now },
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn('Supabase contacts UPSERT exception:', msg);
+      return { ok: false, error: msg };
+    }
+  }
+
+  public async fetchContacts(): Promise<{
+    ok: boolean;
+    error?: string;
+    contacts: SupabaseContactRow[];
+  }> {
+    try {
+      const pageSize = 1000;
+      let offset = 0;
+      const allRows: SupabaseContactRow[] = [];
+
+      while (offset < 20000) {
+        const { data, error } = await supabase
+          .from('contacts')
+          .select('nrp, name, updated_at')
+          .order('name', { ascending: true })
+          .range(offset, offset + pageSize - 1);
+
+        if (error) {
+          console.warn('Supabase contacts SELECT error:', error.message);
+          return { ok: false, error: error.message, contacts: [] };
+        }
+
+        const rows = Array.isArray(data) ? data : [];
+        for (const r of rows) {
+          const cleanNrp = String((r as any)?.nrp || '').replace(/\D/g, '').slice(0, 6);
+          const cleanName = String((r as any)?.name || '').trim();
+          if (cleanNrp.length !== 6 || !cleanName) continue;
+          const rawTs = (r as any)?.updated_at;
+          const updated_at =
+            typeof rawTs === 'number' && Number.isFinite(rawTs)
+              ? rawTs
+              : typeof rawTs === 'string'
+                ? Date.parse(rawTs) || 0
+                : 0;
+          allRows.push({ nrp: cleanNrp, name: cleanName, updated_at });
+        }
+
+        if (rows.length < pageSize) break;
+        offset += pageSize;
+      }
+
+      return { ok: true, contacts: allRows };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn('Supabase contacts SELECT exception:', msg);
+      return { ok: false, error: msg, contacts: [] };
+    }
+  }
+}
+
+export interface SupabaseContactRow {
+  nrp: string;
+  name: string;
+  updated_at?: number;
 }
 
 export interface GroupMemberRow {

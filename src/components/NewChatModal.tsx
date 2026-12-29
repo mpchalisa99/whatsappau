@@ -10,6 +10,7 @@ interface NewChatModalProps {
   onStartChat: (contact: UserProfile) => void;
   onAddContact: (contact: UserProfile) => void;
   onCreateGroup: (groupName: string, selectedNrps: string[]) => void;
+  onRefreshContacts?: () => void;
   onClose: () => void;
 }
 
@@ -20,6 +21,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   onStartChat,
   onAddContact,
   onCreateGroup,
+  onRefreshContacts,
   onClose,
 }) => {
   const [mode, setMode] = useState<'menu' | 'add' | 'scan' | 'group'>(initialMode);
@@ -43,6 +45,15 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   useEffect(() => {
     setModalDisplayLimit(50);
   }, [debouncedContactSearch]);
+
+  // Pull latest contacts from Supabase when opening modal or switching to menu/group
+  const onRefreshContactsRef = React.useRef(onRefreshContacts);
+  onRefreshContactsRef.current = onRefreshContacts;
+  useEffect(() => {
+    if (mode === 'menu' || mode === 'group') {
+      onRefreshContactsRef.current?.();
+    }
+  }, [mode]);
 
   // Add Contact Form State
   const [newNrp, setNewNrp] = useState('');
@@ -97,6 +108,13 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
     const clean = normalizeNrp(val).slice(0, 6);
     setNewNrp(clean);
     setError('');
+    if (clean.length === 6) {
+      const existing = contacts.find((c) => normalizeNrp(c.id) === clean);
+      if (existing) {
+        if (!newName.trim() && existing.name) setNewName(existing.name);
+        if (!newUnit.trim() && existing.unit) setNewUnit(existing.unit);
+      }
+    }
     runProbe(clean);
   };
 

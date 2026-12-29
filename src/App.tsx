@@ -34,7 +34,7 @@ import {
   buildDeterministicRoomName,
   buildGroupRoomName,
 } from './utils/p2pManager';
-import { supabaseSignaling } from './utils/supabaseClient';
+import { supabaseSignaling, SupabaseContactRow } from './utils/supabaseClient';
 import { deriveGroupAesKey, encryptMessage } from './utils/crypto';
 import { registerFcmToken } from './utils/fcmToken';
 import { soundManager } from './utils/audio';
@@ -243,6 +243,7 @@ export default function App() {
     if (isStandbyActiveRef.current) {
       setIsStandbyActive(false);
       void p2pManager.syncPendingMessages(true);
+      void syncContactsRef.current(true);
       void syncGroupsRef.current();
     }
   }, []);
@@ -301,6 +302,113 @@ export default function App() {
     loadStoredJson<UserProfile[]>('whatsappau_contacts', null, [])
   );
   const [directoryPeers, setDirectoryPeers] = useState<UserProfile[]>([]);
+  const [supabaseContacts, setSupabaseContacts] = useState<SupabaseContactRow[]>(() =>
+    loadStoredJson<SupabaseContactRow[]>('waau_contacts_supabase_cache', null, [])
+  );
+  const isSyncingContactsRef = useRef(false);
+  const lastContactsSyncAtRef = useRef(0);
+  const supabaseContactsMapRef = useRef<Map<string, string>>(new Map());
+
+  useEffect(() => {
+    const map = new Map<string, string>();
+    for (const row of supabaseContacts) {
+      const cleanNrp = normalizeNrp(row.nrp || '').slice(0, 6);
+      const cleanName = String(row.name || '').trim();
+      if (cleanNrp.length === 6 && cleanName) {
+        map.set(cleanNrp, cleanName);
+      }
+    }
+    supabaseContactsMapRef.current = map;
+  }, [supabaseContacts]);
+
+  const applySupabaseContactLocally = useCallback((nrp: string, name: string, updatedAt?: number) => {
+    const cleanNrp = normalizeNrp(nrp).slice(0, 6);
+    const cleanName = String(name || '').trim();
+    if (cleanNrp.length !== 6 || !cleanName) return;
+    const ts = updatedAt || Date.now();
+    setSupabaseContacts((prev) => {
+      const idx = prev.findIndex((r) => normalizeNrp(r.nrp) === cleanNrp);
+      const next =
+        idx >= 0
+          ? prev.map((r, i) => (i === idx ? { nrp: cleanNrp, name: cleanName, updated_at: ts } : r))
+          : [...prev, { nrp: cleanNrp, name: cleanName, updated_at: ts }];
+      try {
+        localStorage.setItem('waau_contacts_supabase_cache', JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  const syncContactsFromSupabase = useCallback(async (force: boolean = false) => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (isSyncingContactsRef.current) return;
+    const now = Date.now();
+    if (!force && now - lastContactsSyncAtRef.current < 4000) return;
+
+    isSyncingContactsRef.current = true;
+    lastContactsSyncAtRef.current = now;
+    try {
+      const res = await supabaseSignaling.fetchContacts();
+      if (!res.ok) {
+        if (res.error) {
+          setSupabaseErrorToast(`Error sinkron kontak Supabase: ${res.error}`);
+          setTimeout(() => setSupabaseErrorToast(null), 6000);
+        }
+        return;
+      }
+
+      const remoteRows = res.contacts;
+      setSupabaseContacts(remoteRows);
+      try {
+        localStorage.setItem('waau_contacts_supabase_cache', JSON.stringify(remoteRows));
+      } catch {}
+
+      if (remoteRows.length === 0) return;
+
+      const remoteMap = new Map<string, string>();
+      for (const r of remoteRows) {
+        remoteMap.set(r.nrp, r.name);
+      }
+
+      setChats((prev) => {
+        let changed = false;
+        const next = prev.map((c) => {
+          if (c.isGroup) {
+            if (!Array.isArray(c.participants) || c.participants.length === 0) return c;
+            let pChanged = false;
+            const nextParticipants = c.participants.map((p) => {
+              const pNrp = normalizeNrp(p.id);
+              const rName = remoteMap.get(pNrp);
+              if (rName && rName !== p.name) {
+                pChanged = true;
+                return { ...p, name: rName };
+              }
+              return p;
+            });
+            if (!pChanged) return c;
+            changed = true;
+            return { ...c, participants: nextParticipants };
+          }
+          const rName = remoteMap.get(normalizeNrp(c.id));
+          if (rName && rName !== c.name) {
+            changed = true;
+            return { ...c, name: rName };
+          }
+          return c;
+        });
+        return changed ? next : prev;
+      });
+    } finally {
+      isSyncingContactsRef.current = false;
+    }
+  }, []);
+
+  const syncContactsRef = useRef(syncContactsFromSupabase);
+  syncContactsRef.current = syncContactsFromSupabase;
+
+  const handleRefreshContacts = useCallback(() => {
+    void syncContactsRef.current(true);
+  }, []);
 
   const [chats, setChats] = useState<Chat[]>(() =>
     loadStoredJson<Chat[]>('wau_chat_threads', 'whatsappau_chats', [])
@@ -359,7 +467,11 @@ export default function App() {
     const myCleanNrp = normalizeNrp(currentUser?.id || '').trim();
     const { list: masterList, map: masterMap } = getCachedMasterNrpProfiles();
 
-    const hasOverrides = directoryPeers.length > 0 || contacts.length > 0 || Object.keys(onlinePeers).length > 0;
+    const hasOverrides =
+      supabaseContacts.length > 0 ||
+      directoryPeers.length > 0 ||
+      contacts.length > 0 ||
+      Object.keys(onlinePeers).length > 0;
     if (!hasOverrides) {
       if (!myCleanNrp) return masterList;
       return masterList.filter((p) => p.id !== myCleanNrp);
@@ -370,7 +482,34 @@ export default function App() {
       map.delete(myCleanNrp);
     }
 
-    // 1. Overlay live directoryPeers from Firestore
+    // 1. Overlay locally saved contacts (metadata cache)
+    for (const localContact of contacts) {
+      const cleanId = normalizeNrp(localContact.id).trim();
+      if (!cleanId || cleanId === myCleanNrp) continue;
+      const existing = map.get(cleanId);
+      if (existing) {
+        map.set(cleanId, {
+          ...existing,
+          id: cleanId,
+          nrp: cleanId,
+          name: localContact.name ? localContact.name.trim() : existing.name,
+          rank: localContact.rank || existing.rank,
+          unit: localContact.unit || existing.unit,
+          avatar: localContact.avatar || existing.avatar || '',
+          isOnline: onlinePeers[cleanId] ?? localContact.isOnline ?? existing.isOnline ?? false,
+        });
+      } else {
+        map.set(cleanId, {
+          ...localContact,
+          id: cleanId,
+          nrp: cleanId,
+          name: (localContact.name && String(localContact.name).trim()) || `Prajurit (${cleanId})`,
+          isOnline: onlinePeers[cleanId] ?? localContact.isOnline ?? false,
+        });
+      }
+    }
+
+    // 2. Overlay live directoryPeers from P2P presence
     for (const dirPeer of directoryPeers) {
       const cleanId = normalizeNrp(dirPeer.id).trim();
       if (!cleanId || cleanId === myCleanNrp) continue;
@@ -398,35 +537,41 @@ export default function App() {
       }
     }
 
-    // 2. Overlay locally saved contacts
-    for (const localContact of contacts) {
-      const cleanId = normalizeNrp(localContact.id).trim();
-      if (!cleanId || cleanId === myCleanNrp) continue;
+    // 3. Authoritative overlay from Supabase `public.contacts` (primary source of truth for nrp & name)
+    for (const sbRow of supabaseContacts) {
+      const cleanId = normalizeNrp(sbRow.nrp).trim();
+      const cleanName = String(sbRow.name || '').trim();
+      if (!cleanId || !cleanName || cleanId === myCleanNrp) continue;
       const existing = map.get(cleanId);
       if (existing) {
-        const isDirGeneric = !existing.name || existing.name === `Prajurit (${cleanId})`;
+        const nextRank = cleanName.split(' ')[0] || existing.rank;
+        const nextUnit = existing.unit || 'TNI AU';
         map.set(cleanId, {
           ...existing,
           id: cleanId,
           nrp: cleanId,
-          name: isDirGeneric && localContact.name ? localContact.name.trim() : existing.name,
-          rank: localContact.rank || existing.rank,
-          unit: localContact.unit || existing.unit,
-          avatar: existing.avatar || localContact.avatar || '',
-          isOnline: onlinePeers[cleanId] ?? existing.isOnline ?? localContact.isOnline ?? false,
+          name: cleanName,
+          rank: existing.rank || nextRank,
+          searchKey: `${cleanName} ${cleanId} ${nextUnit} ${existing.rank || nextRank}`.toLowerCase(),
+          isOnline: onlinePeers[cleanId] ?? existing.isOnline ?? false,
         });
       } else {
+        const nextRank = cleanName.split(' ')[0] || 'Prajurit AU';
         map.set(cleanId, {
-          ...localContact,
           id: cleanId,
           nrp: cleanId,
-          name: (localContact.name && String(localContact.name).trim()) || `Prajurit (${cleanId})`,
-          isOnline: onlinePeers[cleanId] ?? localContact.isOnline ?? false,
+          name: cleanName,
+          rank: nextRank,
+          unit: 'TNI AU',
+          avatar: '',
+          statusText: 'Tersinkron dari Supabase',
+          isOnline: onlinePeers[cleanId] ?? false,
+          searchKey: `${cleanName} ${cleanId} TNI AU ${nextRank}`.toLowerCase(),
         });
       }
     }
 
-    // 3. Apply live online presence
+    // 4. Apply live online presence
     for (const [peerId, isOnline] of Object.entries(onlinePeers)) {
       if (isOnline && peerId !== myCleanNrp) {
         const item = map.get(peerId);
@@ -437,7 +582,7 @@ export default function App() {
     }
 
     // If only online status changed and no names were modified, keep A-Z order
-    if (directoryPeers.length === 0 && contacts.length === 0) {
+    if (supabaseContacts.length === 0 && directoryPeers.length === 0 && contacts.length === 0) {
       return Array.from(map.values());
     }
 
@@ -447,7 +592,7 @@ export default function App() {
       const nameB = (b.name && String(b.name).trim()) || `Prajurit (${b.id})`;
       return nameA.localeCompare(nameB, 'id', { sensitivity: 'base' });
     });
-  }, [directoryPeers, contacts, onlinePeers, currentUser?.id]);
+  }, [supabaseContacts, directoryPeers, contacts, onlinePeers, currentUser?.id]);
 
   // Refs to keep P2P callbacks fresh without re-initializing PeerJS
   const contactsRef = useRef(mergedContacts);
@@ -1018,14 +1163,22 @@ export default function App() {
       (window as any).AndroidBridge?.saveUserNrp?.(currentUserId);
     } catch {}
     registerFcmToken(currentUserId);
+    void syncContactsRef.current(true);
     void syncGroupsRef.current();
 
     const handleOnlineOrSync = () => {
+      void syncContactsRef.current(true);
       void syncGroupsRef.current();
+    };
+    const handleVisibilitySync = () => {
+      if (document.visibilityState === 'visible') {
+        void syncContactsRef.current(false);
+      }
     };
     window.addEventListener('online', handleOnlineOrSync);
     window.addEventListener('waau-sync-messages', handleOnlineOrSync);
     window.addEventListener('waau-group-sync', handleOnlineOrSync);
+    document.addEventListener('visibilitychange', handleVisibilitySync);
     p2pManager.initialize(currentUserId, currentUserRef.current, {
       onMessage: (peerNrp, message) => {
         const alreadyStored = (messagesMapRef.current[peerNrp] || []).some(
@@ -1357,9 +1510,10 @@ export default function App() {
             if (c.isGroup) return c;
             const match = peers.find((p) => p.id === c.id);
             if (!match) return c;
+            const sbName = supabaseContactsMapRef.current.get(normalizeNrp(c.id));
             return {
               ...c,
-              name: c.name && !c.name.startsWith('Prajurit (') ? c.name : match.name,
+              name: sbName || (c.name && !c.name.startsWith('Prajurit (') ? c.name : match.name),
               avatar: c.avatar || match.avatar,
               unit: c.unit && c.unit !== 'Satuan P2P' ? c.unit : match.unit,
               isOnline: match.isOnline,
@@ -1637,6 +1791,7 @@ export default function App() {
       window.removeEventListener('online', handleOnlineOrSync);
       window.removeEventListener('waau-sync-messages', handleOnlineOrSync);
       window.removeEventListener('waau-group-sync', handleOnlineOrSync);
+      document.removeEventListener('visibilitychange', handleVisibilitySync);
       soundManager.stopAllRingtones();
       Object.values(typingExpireTimersRef.current).forEach((t) => clearTimeout(t));
       typingExpireTimersRef.current = {};
@@ -1657,9 +1812,25 @@ export default function App() {
     // Enter main terminal immediately without waiting for Firebase
     setCurrentUser(profile);
 
-    // Run Firebase/FCM sync strictly in the background with a 5-second timeout
+    // Run Supabase contacts & FCM sync strictly in the background
     setTimeout(() => {
       void (async () => {
+        try {
+          const contactRes = await supabaseSignaling.upsertContact({
+            nrp: profile.id,
+            name: profile.name,
+          });
+          if (!contactRes.ok && contactRes.error) {
+            setSupabaseErrorToast(`Error simpan profil ke contacts: ${contactRes.error}`);
+            setTimeout(() => setSupabaseErrorToast(null), 6500);
+          } else {
+            applySupabaseContactLocally(profile.id, profile.name);
+          }
+          void syncContactsRef.current(true);
+        } catch (err) {
+          console.info('Sinkronisasi kontak saat login dilewati:', err);
+        }
+
         let timeoutId: ReturnType<typeof setTimeout> | null = null;
         try {
           await Promise.race([
@@ -1682,17 +1853,105 @@ export default function App() {
     localStorage.setItem('wau_user_profile', JSON.stringify(updated));
     localStorage.setItem('whatsappau_profile', JSON.stringify(updated));
     p2pManager.updateLocalProfile(updated);
+    applySupabaseContactLocally(updated.id, updated.name);
+    void supabaseSignaling
+      .upsertContact({ nrp: updated.id, name: updated.name })
+      .then((res) => {
+        if (!res.ok && res.error) {
+          setSupabaseErrorToast(`Error simpan profil ke Supabase: ${res.error}`);
+          setTimeout(() => setSupabaseErrorToast(null), 6500);
+        }
+      });
   };
 
   const handleAddContact = async (contact: UserProfile) => {
+    const cleanNrp = normalizeNrp(contact.id).slice(0, 6);
+    const cleanName = String(contact.name || '').trim();
+    const normalized: UserProfile = {
+      ...contact,
+      id: cleanNrp || contact.id,
+      nrp: cleanNrp || contact.nrp || contact.id,
+      name: cleanName || contact.name,
+    };
+
     setContacts((prev) => {
-      if (prev.some((c) => c.id === contact.id)) return prev;
-      return [...prev, contact];
+      const idx = prev.findIndex((c) => normalizeNrp(c.id) === normalized.id);
+      if (idx >= 0) {
+        return prev.map((c, i) => (i === idx ? { ...c, ...normalized } : c));
+      }
+      return [...prev, normalized];
     });
+    setChats((prev) =>
+      prev.map((c) =>
+        !c.isGroup && normalizeNrp(c.id) === normalized.id
+          ? { ...c, name: normalized.name, unit: normalized.unit || c.unit }
+          : c
+      )
+    );
+    applySupabaseContactLocally(normalized.id, normalized.name);
+
+    const saveRes = await supabaseSignaling.upsertContact({
+      nrp: normalized.id,
+      name: normalized.name,
+    });
+    if (!saveRes.ok && saveRes.error) {
+      setSupabaseErrorToast(`Error simpan kontak Supabase: ${saveRes.error}`);
+      setTimeout(() => setSupabaseErrorToast(null), 6500);
+    }
 
     if (currentUser) {
-      await p2pManager.connectToPeer(contact.id, currentUser);
+      await p2pManager.connectToPeer(normalized.id, currentUser);
     }
+  };
+
+  const handleEditContact = async (
+    contactNrp: string,
+    newName: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const cleanNrp = normalizeNrp(contactNrp).slice(0, 6);
+    const cleanName = String(newName || '').trim();
+    if (cleanNrp.length !== 6) {
+      const msg = 'NRP kontak harus 6 digit angka.';
+      setSupabaseErrorToast(msg);
+      setTimeout(() => setSupabaseErrorToast(null), 6500);
+      return { ok: false, error: msg };
+    }
+    if (!cleanName) {
+      return { ok: false, error: 'Nama kontak tidak boleh kosong.' };
+    }
+
+    const res = await supabaseSignaling.upsertContact({ nrp: cleanNrp, name: cleanName });
+    if (!res.ok) {
+      const msg = res.error || 'Gagal menyimpan perubahan kontak ke Supabase.';
+      setSupabaseErrorToast(`Error edit kontak Supabase: ${msg}`);
+      setTimeout(() => setSupabaseErrorToast(null), 6500);
+      return { ok: false, error: msg };
+    }
+
+    applySupabaseContactLocally(cleanNrp, cleanName);
+    setContacts((prev) => {
+      const idx = prev.findIndex((c) => normalizeNrp(c.id) === cleanNrp);
+      if (idx >= 0) {
+        return prev.map((c, i) => (i === idx ? { ...c, name: cleanName } : c));
+      }
+      return [
+        ...prev,
+        {
+          id: cleanNrp,
+          nrp: cleanNrp,
+          name: cleanName,
+          rank: cleanName.split(' ')[0] || 'Prajurit AU',
+          unit: 'TNI AU',
+          avatar: '',
+          statusText: 'Tersinkron dari Supabase',
+          isOnline: Boolean(onlinePeers[cleanNrp]),
+        },
+      ];
+    });
+    setChats((prev) =>
+      prev.map((c) => (!c.isGroup && normalizeNrp(c.id) === cleanNrp ? { ...c, name: cleanName } : c))
+    );
+    return { ok: true };
   };
 
   const handleOpenChat = (chatId: string) => {
@@ -2200,14 +2459,22 @@ export default function App() {
 
   const handleStartChat = async (contact: UserProfile) => {
     setShowNewChat(false);
-    handleAddContact(contact);
+    const cleanNrp = normalizeNrp(contact.id).slice(0, 6);
+    setContacts((prev) => {
+      if (prev.some((c) => normalizeNrp(c.id) === cleanNrp)) return prev;
+      return [...prev, contact];
+    });
+    if (currentUser) {
+      void p2pManager.connectToPeer(contact.id, currentUser);
+    }
 
     const existing = chats.find((c) => c.id === contact.id);
     if (!existing) {
+      const sbName = supabaseContactsMapRef.current.get(cleanNrp);
       const newChat: Chat = {
         id: contact.id,
         isGroup: false,
-        name: contact.name,
+        name: sbName || contact.name,
         rank: contact.rank,
         unit: contact.unit,
         avatar: contact.avatar,
@@ -3282,6 +3549,7 @@ export default function App() {
               setActiveChatId(null);
             }}
             onRenameGroup={handleRenameGroup}
+            onEditContact={handleEditContact}
           />
         ) : (
           <div className="flex-1 min-h-0 flex flex-col h-full overflow-hidden">
@@ -3295,6 +3563,7 @@ export default function App() {
               onResetConnection={() => {
                 void p2pManager.resetConnection();
                 void p2pManager.syncPendingMessages(true);
+                void syncContactsRef.current(true);
                 void syncGroupsRef.current();
               }}
               onOpenNewGroup={() => {
@@ -3389,7 +3658,12 @@ export default function App() {
 
             <Tabs
               activeTab={activeTab}
-              onChangeTab={setActiveTab}
+              onChangeTab={(tab) => {
+                setActiveTab(tab);
+                if (tab === 'contacts') {
+                  void syncContactsRef.current(true);
+                }
+              }}
               unreadChatsCount={unreadChatsCount}
               missedCallsCount={missedCallsCount}
               contactsCount={mergedContacts.length}
@@ -3445,6 +3719,7 @@ export default function App() {
           onStartChat={handleStartChat}
           onAddContact={handleAddContact}
           onCreateGroup={handleCreateGroup}
+          onRefreshContacts={handleRefreshContacts}
           onClose={() => setShowNewChat(false)}
         />
       )}

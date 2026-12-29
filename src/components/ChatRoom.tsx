@@ -75,6 +75,7 @@ interface ChatRoomProps {
   onClearChat: (chatId: string) => void;
   onDeleteContact: (contactId: string) => void;
   onRenameGroup?: (groupId: string, newName: string) => Promise<{ ok: boolean; error?: string }>;
+  onEditContact?: (nrp: string, newName: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const VoiceNotePlayer: React.FC<{
@@ -212,6 +213,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   onClearChat,
   onDeleteContact,
   onRenameGroup,
+  onEditContact,
 }) => {
   const [inputText, setInputText] = useState('');
   const [showAttachMenu, setShowAttachMenu] = useState(false);
@@ -241,16 +243,32 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const handleSaveGroupName = async () => {
     const trimmed = groupNameDraft.trim();
     if (!trimmed) {
-      setGroupNameError('Nama grup tidak boleh kosong.');
+      setGroupNameError(chat.isGroup ? 'Nama grup tidak boleh kosong.' : 'Nama kontak tidak boleh kosong.');
       return;
     }
-    if (!onRenameGroup) {
+    if (chat.isGroup) {
+      if (!onRenameGroup) {
+        setIsEditingGroupName(false);
+        return;
+      }
+      setSavingGroupName(true);
+      setGroupNameError(null);
+      const res = await onRenameGroup(chat.id, trimmed);
+      setSavingGroupName(false);
+      if (!res.ok && res.error) {
+        setGroupNameError(res.error);
+        return;
+      }
+      setIsEditingGroupName(false);
+      return;
+    }
+    if (!onEditContact) {
       setIsEditingGroupName(false);
       return;
     }
     setSavingGroupName(true);
     setGroupNameError(null);
-    const res = await onRenameGroup(chat.id, trimmed);
+    const res = await onEditContact(chat.id, trimmed);
     setSavingGroupName(false);
     if (!res.ok && res.error) {
       setGroupNameError(res.error);
@@ -1473,7 +1491,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 {getInitial(chat.name)}
               </div>
             )}
-            {chat.isGroup && isEditingGroupName ? (
+            {((chat.isGroup && onRenameGroup) || (!chat.isGroup && onEditContact)) && isEditingGroupName ? (
               <div className="w-full space-y-2 flex-shrink-0">
                 <input
                   type="text"
@@ -1482,7 +1500,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') void handleSaveGroupName();
                   }}
-                  placeholder="Nama grup..."
+                  placeholder={chat.isGroup ? 'Nama grup...' : 'Nama kontak...'}
                   maxLength={60}
                   autoFocus
                   className={`w-full px-3 py-2 rounded-xl border text-sm font-semibold text-center focus:outline-none focus:ring-2 focus:ring-[#00A884] ${
@@ -1520,7 +1538,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             ) : (
               <div className="flex items-center justify-center gap-2 flex-shrink-0">
                 <h3 className="text-lg font-bold">{chat.name}</h3>
-                {chat.isGroup && onRenameGroup && (
+                {((chat.isGroup && onRenameGroup) || (!chat.isGroup && onEditContact)) && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1529,7 +1547,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       setIsEditingGroupName(true);
                     }}
                     className="p-1.5 rounded-full hover:bg-black/10 dark:hover:bg-white/10 text-[#00A884]"
-                    title="Ubah Nama Grup"
+                    title={chat.isGroup ? 'Ubah Nama Grup' : 'Ubah Nama Kontak'}
                   >
                     <Pencil className="w-4 h-4" />
                   </button>
