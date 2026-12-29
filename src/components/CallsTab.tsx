@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { CallRecord, UserProfile } from '../types';
-import { Phone, Video, ArrowDownLeft, ArrowUpRight, PhoneMissed, Plus, Trash2 } from 'lucide-react';
+import { ProfilePreviewTarget } from './ProfilePreviewModal';
+import { Phone, Video, ArrowDownLeft, ArrowUpRight, PhoneMissed, Plus, Trash2, MessageSquare, X } from 'lucide-react';
 
 interface CallsTabProps {
   calls: CallRecord[];
@@ -10,6 +11,8 @@ interface CallsTabProps {
   onStartCall: (peerId: string, name: string, type: 'voice' | 'video') => void;
   onOpenNewCall: () => void;
   onClearCalls?: () => void;
+  onPreviewProfile?: (target: ProfilePreviewTarget) => void;
+  onOpenChat?: (peerId: string, name: string) => void;
 }
 
 export const CallsTab: React.FC<CallsTabProps> = ({
@@ -20,8 +23,19 @@ export const CallsTab: React.FC<CallsTabProps> = ({
   onStartCall,
   onOpenNewCall,
   onClearCalls,
+  onPreviewProfile,
+  onOpenChat,
 }) => {
   const [filter, setFilter] = useState<'all' | 'incoming' | 'outgoing' | 'missed'>('all');
+  const [selectedCallDetail, setSelectedCallDetail] = useState<{
+    call: CallRecord;
+    displayName: string;
+    avatarSrc: string;
+    unit?: string;
+    isMissed: boolean;
+    durationStr: string | null;
+    dirLabel: string;
+  } | null>(null);
   const q = externalSearchQuery.trim().toLowerCase();
 
   const sortedCalls = [...calls]
@@ -159,23 +173,63 @@ export const CallsTab: React.FC<CallsTabProps> = ({
               return (
                 <div
                   key={call.id}
-                  onClick={() => onStartCall(call.peerId, displayName, call.type)}
+                  onClick={() =>
+                    setSelectedCallDetail({
+                      call,
+                      displayName,
+                      avatarSrc,
+                      unit: contactMatch?.unit,
+                      isMissed,
+                      durationStr,
+                      dirLabel,
+                    })
+                  }
                   className={`flex items-center justify-between p-2.5 rounded-xl cursor-pointer transition-colors min-h-[68px] ${
                     darkMode ? 'hover:bg-[#202C33]' : 'hover:bg-gray-50'
                   }`}
                 >
                   <div className="flex items-center gap-3 min-w-0 flex-1">
-                    {avatarSrc ? (
-                      <img
-                        src={avatarSrc}
-                        alt={displayName}
-                        className="w-12 h-12 rounded-full object-cover border border-gray-200 dark:border-gray-700 flex-shrink-0"
-                      />
-                    ) : (
-                      <div className="w-12 h-12 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-lg flex-shrink-0">
-                        {getInitial(displayName)}
-                      </div>
-                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (onPreviewProfile) {
+                          onPreviewProfile({
+                            id: call.peerId,
+                            nrp: call.peerId,
+                            name: displayName,
+                            avatar: avatarSrc,
+                            rank: contactMatch?.rank || call.rank,
+                            unit: contactMatch?.unit,
+                            isOnline: contactMatch?.isOnline,
+                          });
+                        } else {
+                          setSelectedCallDetail({
+                            call,
+                            displayName,
+                            avatarSrc,
+                            unit: contactMatch?.unit,
+                            isMissed,
+                            durationStr,
+                            dirLabel,
+                          });
+                        }
+                      }}
+                      className="flex-shrink-0 rounded-full focus:outline-none cursor-pointer"
+                      title="Lihat profil"
+                    >
+                      {avatarSrc ? (
+                        <img
+                          src={avatarSrc}
+                          alt={displayName}
+                          className="w-12 h-12 rounded-full object-cover border border-gray-200 dark:border-gray-700"
+                        />
+                      ) : (
+                        <div className="w-12 h-12 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-lg">
+                          {getInitial(displayName)}
+                        </div>
+                      )}
+                    </button>
                     <div className="min-w-0 flex-1">
                       <h4
                         className={`text-[15px] font-semibold truncate ${
@@ -231,6 +285,122 @@ export const CallsTab: React.FC<CallsTabProps> = ({
           </div>
         )}
       </div>
+
+      {/* Call Detail Modal (prevents accidental calls) */}
+      {selectedCallDetail && (
+        <div
+          onClick={() => setSelectedCallDetail(null)}
+          className="fixed inset-0 z-[75] bg-black/65 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-xs rounded-2xl p-5 shadow-2xl border ${
+              darkMode
+                ? 'bg-[#202C33] border-[#374248] text-[#E9EDEF]'
+                : 'bg-white border-gray-200 text-[#111B21]'
+            }`}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-sm font-bold text-[#00A884]">Info Panggilan</h3>
+              <button
+                type="button"
+                onClick={() => setSelectedCallDetail(null)}
+                className="p-1 rounded-full hover:bg-white/10"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-3 mb-4">
+              {selectedCallDetail.avatarSrc ? (
+                <img
+                  src={selectedCallDetail.avatarSrc}
+                  alt={selectedCallDetail.displayName}
+                  className="w-12 h-12 rounded-full object-cover border border-[#00A884]/50"
+                />
+              ) : (
+                <div className="w-12 h-12 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-lg">
+                  {getInitial(selectedCallDetail.displayName)}
+                </div>
+              )}
+              <div className="min-w-0">
+                <p className="font-bold text-sm truncate">{selectedCallDetail.displayName}</p>
+                <p className="text-xs font-mono text-gray-400 tabular-nums">
+                  NRP {selectedCallDetail.call.peerId}
+                </p>
+              </div>
+            </div>
+
+            <div
+              className={`rounded-xl p-3 text-xs space-y-1.5 mb-4 border ${
+                darkMode ? 'bg-[#111B21]/60 border-[#2A3942]' : 'bg-gray-50 border-gray-200'
+              }`}
+            >
+              <div className="flex justify-between">
+                <span className="text-gray-400">Status</span>
+                <span className={selectedCallDetail.isMissed ? 'text-[#F15C6D] font-semibold' : 'font-semibold'}>
+                  {selectedCallDetail.dirLabel}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-gray-400">Jenis</span>
+                <span className="font-medium">
+                  {selectedCallDetail.call.type === 'video' ? 'Panggilan Video' : 'Panggilan Suara'}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-gray-400">Waktu</span>
+                <span className="tabular-nums">{formatCallTime(selectedCallDetail.call.timestamp)}</span>
+              </div>
+              {selectedCallDetail.durationStr && (
+                <div className="flex justify-between">
+                  <span className="text-gray-400">Durasi</span>
+                  <span className="tabular-nums font-mono">{selectedCallDetail.durationStr}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = selectedCallDetail;
+                  setSelectedCallDetail(null);
+                  onOpenChat?.(target.call.peerId, target.displayName);
+                }}
+                className="py-2.5 rounded-xl bg-[#00A884]/15 hover:bg-[#00A884]/25 text-[#00A884] text-xs font-semibold flex flex-col items-center gap-1 cursor-pointer"
+              >
+                <MessageSquare className="w-4 h-4" />
+                <span>Chat</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = selectedCallDetail;
+                  setSelectedCallDetail(null);
+                  onStartCall(target.call.peerId, target.displayName, 'voice');
+                }}
+                className="py-2.5 rounded-xl bg-[#00A884] hover:bg-[#008f72] text-white text-xs font-semibold flex flex-col items-center gap-1 cursor-pointer"
+              >
+                <Phone className="w-4 h-4" />
+                <span>Telepon</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = selectedCallDetail;
+                  setSelectedCallDetail(null);
+                  onStartCall(target.call.peerId, target.displayName, 'video');
+                }}
+                className="py-2.5 rounded-xl bg-[#005C4B] hover:bg-[#00735e] text-white text-xs font-semibold flex flex-col items-center gap-1 cursor-pointer"
+              >
+                <Video className="w-4 h-4" />
+                <span>Video</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <button
         type="button"

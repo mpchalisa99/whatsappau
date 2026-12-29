@@ -5,6 +5,7 @@ export const SUPABASE_URL = 'https://xyfxrhwqcrmjrbrnpzdm.supabase.co';
 export const SUPABASE_ANON_KEY = 'sb_publishable_FBZjcO0k-bDviasKAcrcGg_gktqeyT_';
 
 export const WAAU_SIGNALING_CHANNEL = 'waau_signaling';
+export const WAAU_PRESENCE_CHANNEL = 'waau_presence';
 
 export type SignalingEventName =
   | 'call_signal'
@@ -47,6 +48,8 @@ class SupabaseSignalingClient {
   private activeEpoch = 0;
   private statusListeners: Set<(isOk: boolean, rawStatus: string) => void> = new Set();
   private lastChannelState: string = 'INIT';
+  private presenceChannel: RealtimeChannel | null = null;
+  private presenceNrp: string = '';
 
   public getIsSubscribed(): boolean {
     return this.isSubscribed;
@@ -300,6 +303,67 @@ class SupabaseSignalingClient {
         void supabase.removeChannel(this.channel);
       } catch {}
       this.channel = null;
+    }
+    this.leavePresence();
+  }
+
+  public joinPresence(
+    myNrp: string,
+    onSync: (onlineMap: Record<string, boolean>) => void
+  ): void {
+    const cleanNrp = String(myNrp || '').replace(/\D/g, '').slice(0, 6);
+    if (cleanNrp.length !== 6) return;
+    if (this.presenceChannel && this.presenceNrp === cleanNrp) return;
+
+    this.leavePresence();
+    this.presenceNrp = cleanNrp;
+
+    try {
+      const ch = supabase.channel(WAAU_PRESENCE_CHANNEL, {
+        config: {
+          presence: { key: cleanNrp },
+        },
+      });
+
+      const emitPresence = () => {
+        try {
+          const state = ch.presenceState() || {};
+          const map: Record<string, boolean> = {};
+          for (const key of Object.keys(state)) {
+            const k = String(key || '').replace(/\D/g, '').slice(0, 6);
+            if (k.length === 6 && Array.isArray((state as any)[key]) && (state as any)[key].length > 0) {
+              map[k] = true;
+            }
+          }
+          onSync(map);
+        } catch {}
+      };
+
+      ch.on('presence', { event: 'sync' }, emitPresence);
+      ch.on('presence', { event: 'join' }, emitPresence);
+      ch.on('presence', { event: 'leave' }, emitPresence);
+
+      this.presenceChannel = ch;
+      ch.subscribe(async (status) => {
+        if (status === 'SUBSCRIBED') {
+          try {
+            await ch.track({ nrp: cleanNrp, online_at: Date.now() });
+          } catch {}
+        }
+      });
+    } catch {}
+  }
+
+  public leavePresence(): void {
+    this.presenceNrp = '';
+    if (this.presenceChannel) {
+      try {
+        void this.presenceChannel.untrack();
+      } catch {}
+      try {
+        void supabase.removeChannel(this.presenceChannel);
+      } catch {}
+      this.presenceChannel = null;
     }
   }
 
@@ -1014,6 +1078,78 @@ class SupabaseSignalingClient {
       return { ok: false, error: msg, contacts: [] };
     }
   }
+
+  public async fetchDeviceTokensSummary(): Promise<DeviceTokenSummary[]> {
+    try {
+      const pageSize = 1000;
+      let offset = 0;
+      const results: DeviceTokenSummary[] = [];
+
+      while (offset < 20000) {
+        const { data, error } = await supabase
+          .from('device_tokens')
+          .select('nrp, updated_at')
+          .range(offset, offset + pageSize - 1);
+
+        if (error) {
+          console.info('Supabase device_tokens summary skipped:', error.message);
+          return results;
+        }
+
+        const rows = Array.isArray(data) ? data : [];
+        for (const r of rows) {
+          const cleanNrp = String((r as any)?.nrp || '').replace(/\D/g, '').slice(0, 6);
+          if (cleanNrp.length !== 6) continue;
+          const rawTs = (r as any)?.updated_at;
+          const updated_at =
+            typeof rawTs === 'number' && Number.isFinite(rawTs)
+              ? rawTs
+              : typeof rawTs === 'string'
+                ? Date.parse(rawTs) || 0
+                : 0;
+          results.push({ nrp: cleanNrp, updated_at });
+        }
+
+        if (rows.length < pageSize) break;
+        offset += pageSize;
+      }
+
+      return results;
+    } catch {
+      return [];
+    }
+  }
+
+  public async fetchLatestAppVersion(): Promise<AppVersionInfo | null> {
+    try {
+      const { data, error } = await supabase
+        .from('app_version')
+        .select('latest_version, download_url')
+        .limit(1);
+
+      if (error || !Array.isArray(data) || data.length === 0) {
+        return null;
+      }
+
+      const row = data[0] as any;
+      const latest_version = String(row?.latest_version || '').trim();
+      const download_url = String(row?.download_url || '').trim();
+      if (!latest_version || !download_url) return null;
+      return { latest_version, download_url };
+    } catch {
+      return null;
+    }
+  }
+}
+
+export interface DeviceTokenSummary {
+  nrp: string;
+  updated_at: number;
+}
+
+export interface AppVersionInfo {
+  latest_version: string;
+  download_url: string;
 }
 
 export interface SupabaseContactRow {

@@ -12,6 +12,7 @@ import {
   ArrowLeft,
   X,
   Moon,
+  LogOut,
 } from 'lucide-react';
 interface HeaderProps {
   darkMode: boolean;
@@ -26,6 +27,7 @@ interface HeaderProps {
   onOpenStarred: () => void;
   onOpenSettings: () => void;
   onOpenStatus: () => void;
+  onLogout?: () => void;
   hasUnreadStatus?: boolean;
 }
 
@@ -42,6 +44,7 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenStarred,
   onOpenSettings,
   onOpenStatus,
+  onLogout,
   hasUnreadStatus = false,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -257,6 +260,19 @@ export const Header: React.FC<HeaderProps> = ({
                 <SettingsIcon className="w-4 h-4 text-[#00A884]" />
                 <span>Setelan</span>
               </button>
+              {onLogout && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onLogout();
+                  }}
+                  className="w-full text-left px-4 py-2.5 hover:bg-red-500/10 text-red-400 flex items-center gap-3 text-sm"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Keluar / Logout</span>
+                </button>
+              )}
             </div>
           )}
         </div>

@@ -1894,6 +1894,12 @@ export class P2PManager {
             }
             return;
           }
+          if (payload?.packetType === 'WAU_GROUP_RECEIPT') {
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('waau-group-receipt', { detail: payload }));
+            }
+            return;
+          }
           const docId = String(payload?.docId || payload?.msgId || `sb_${Date.now()}`);
           void this.processFirestoreMessageDoc(docId, payload, false).catch((procErr) => {
             console.info('Error processing Supabase chat_message:', docId, procErr);
@@ -2178,6 +2184,16 @@ export class P2PManager {
             msgId: `ack_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             packetType: 'WAU_ACK',
             replyMsgId: data.msgId,
+          });
+        } else if (data.msgId && isGroupMsg && groupId && peerNrp && peerNrp !== this.myNrp) {
+          void supabaseSignaling.broadcast('chat_message', {
+            packetType: 'WAU_GROUP_RECEIPT',
+            groupId,
+            msgIds: [effectiveMsgId],
+            fromNrp: this.myNrp,
+            toNrp: peerNrp,
+            status: 'delivered',
+            createdAt: Date.now(),
           });
         }
 
@@ -2747,6 +2763,20 @@ export class P2PManager {
       ...(resolvedGroupId ? { groupId: resolvedGroupId } : {}),
       ...(isGroupIncoming ? { groupName: String(data.groupName || callerName) } : {}),
     });
+
+    if (isGroupIncoming && resolvedGroupId && typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('waau-group-call-active', {
+          detail: {
+            groupId: resolvedGroupId,
+            groupName: String(data.groupName || callerName),
+            callType: isVideo ? 'video' : 'voice',
+            roomName: resolvedIncomingCallId,
+            timestamp: Date.now(),
+          },
+        })
+      );
+    }
 
     // t = 0: Keep/reconnect Supabase signaling immediately while incoming call prepares
     if (!supabaseSignaling.getIsSubscribed()) {

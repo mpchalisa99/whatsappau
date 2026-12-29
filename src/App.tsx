@@ -16,6 +16,7 @@ import { StarredMessagesModal } from './components/StarredMessagesModal';
 import { LinkedDevicesModal } from './components/LinkedDevicesModal';
 import { PermissionsSetupModal } from './components/PermissionsSetupModal';
 import { StandbyOverlay } from './components/StandbyOverlay';
+import { ProfilePreviewModal, ProfilePreviewTarget } from './components/ProfilePreviewModal';
 import {
   UserProfile,
   Chat,
@@ -24,7 +25,7 @@ import {
   StatusStory,
   CallParticipant,
 } from './types';
-import { Lock } from 'lucide-react';
+import { Lock, Download, X } from 'lucide-react';
 import {
   p2pManager,
   normalizeNrp,
@@ -34,7 +35,7 @@ import {
   buildDeterministicRoomName,
   buildGroupRoomName,
 } from './utils/p2pManager';
-import { supabaseSignaling, SupabaseContactRow } from './utils/supabaseClient';
+import { supabaseSignaling, SupabaseContactRow, AppVersionInfo } from './utils/supabaseClient';
 import { deriveGroupAesKey, encryptMessage } from './utils/crypto';
 import { registerFcmToken } from './utils/fcmToken';
 import { soundManager } from './utils/audio';
@@ -56,6 +57,36 @@ function loadStoredJson<T>(primaryKey: string, fallbackKey: string | null, defau
     }
   } catch (e) {}
   return defaultValue;
+}
+
+const DEFAULT_APP_VERSION = '1.0.0';
+
+function getInstalledAppVersion(): string {
+  try {
+    const bridgeVer = (window as any).AndroidBridge?.getAppVersion?.();
+    if (typeof bridgeVer === 'string' && bridgeVer.trim()) {
+      return bridgeVer.trim();
+    }
+  } catch {}
+  return DEFAULT_APP_VERSION;
+}
+
+function isNewerVersion(remote: string, current: string): boolean {
+  const parse = (v: string) =>
+    v
+      .replace(/^v/i, '')
+      .split('.')
+      .map((n) => parseInt(n.replace(/\D/g, ''), 10) || 0);
+  const r = parse(remote);
+  const c = parse(current);
+  const len = Math.max(r.length, c.length);
+  for (let i = 0; i < len; i++) {
+    const rv = r[i] || 0;
+    const cv = c[i] || 0;
+    if (rv > cv) return true;
+    if (rv < cv) return false;
+  }
+  return false;
 }
 
 function formatDurationMMSS(sec: number): string {
@@ -295,7 +326,34 @@ export default function App() {
   // Real-time peer typing & presence maps
   const [typingPeers, setTypingPeers] = useState<Record<string, 'typing' | 'recording' | false>>({});
   const [onlinePeers, setOnlinePeers] = useState<Record<string, boolean>>({});
+  const [presenceOnlinePeers, setPresenceOnlinePeers] = useState<Record<string, boolean>>({});
+  const [registeredTokens, setRegisteredTokens] = useState<Record<string, number>>({});
+  const [onlineToast, setOnlineToast] = useState<string | null>(null);
+  const [profilePreviewTarget, setProfilePreviewTarget] = useState<ProfilePreviewTarget | null>(null);
+  const [openChatInfoInitially, setOpenChatInfoInitially] = useState(false);
+  const [showLogoutConfirmFromHeader, setShowLogoutConfirmFromHeader] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<AppVersionInfo | null>(null);
+  const [activeGroupCalls, setActiveGroupCalls] = useState<
+    Record<
+      string,
+      {
+        groupId: string;
+        groupName: string;
+        callType: 'voice' | 'video';
+        timestamp: number;
+      }
+    >
+  >({});
+  const prevPresenceRef = useRef<Record<string, boolean>>({});
+  const hasInitialPresenceSyncRef = useRef(false);
+  const activeTabRef = useRef<TabType>(activeTab);
+  activeTabRef.current = activeTab;
   const typingExpireTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+
+  const effectiveOnlinePeers = useMemo(
+    () => ({ ...onlinePeers, ...presenceOnlinePeers }),
+    [onlinePeers, presenceOnlinePeers]
+  );
 
   // Zero mock data by default (100% real P2P storage)
   const [contacts, setContacts] = useState<UserProfile[]>(() =>
@@ -1014,6 +1072,26 @@ export default function App() {
       }));
       if (!chatId.startsWith('group-') && privacySettingsRef.current.readReceipts) {
         p2pManager.sendReadReceipt(chatId, unreadIncomingIds);
+      } else if (chatId.startsWith('group-') && privacySettingsRef.current.readReceipts && userId) {
+        const bySender = new Map<string, string[]>();
+        for (const m of list) {
+          if (!unreadIncomingIds.includes(m.id)) continue;
+          const senderNrp = normalizeNrp(m.senderId);
+          if (!senderNrp || senderNrp === normalizeNrp(userId)) continue;
+          if (!bySender.has(senderNrp)) bySender.set(senderNrp, []);
+          bySender.get(senderNrp)!.push(m.id);
+        }
+        bySender.forEach((msgIds, senderNrp) => {
+          void supabaseSignaling.broadcast('chat_message', {
+            packetType: 'WAU_GROUP_RECEIPT',
+            groupId: chatId,
+            msgIds,
+            fromNrp: normalizeNrp(userId),
+            toNrp: senderNrp,
+            status: 'read',
+            createdAt: Date.now(),
+          });
+        });
       }
     }
   };
@@ -1799,6 +1877,236 @@ export default function App() {
     };
   }, [currentUserId]);
 
+  // Fetch registered device tokens summary, join lightweight waau_presence channel,
+  // check app_version silently, and listen for group receipts & active group call banners
+  useEffect(() => {
+    if (!currentUserId) {
+      supabaseSignaling.leavePresence();
+      setPresenceOnlinePeers({});
+      hasInitialPresenceSyncRef.current = false;
+      prevPresenceRef.current = {};
+      return;
+    }
+
+    let cancelled = false;
+    const loadDeviceTokens = async () => {
+      const rows = await supabaseSignaling.fetchDeviceTokensSummary();
+      if (cancelled || rows.length === 0) return;
+      const map: Record<string, number> = {};
+      for (const r of rows) {
+        if (r.nrp) map[r.nrp] = r.updated_at || 0;
+      }
+      setRegisteredTokens(map);
+    };
+    void loadDeviceTokens();
+
+    const checkAppVersion = async () => {
+      const info = await supabaseSignaling.fetchLatestAppVersion();
+      if (cancelled || !info) return;
+      if (isNewerVersion(info.latest_version, getInstalledAppVersion())) {
+        setAvailableUpdate(info);
+      }
+    };
+    void checkAppVersion();
+
+    supabaseSignaling.joinPresence(currentUserId, (onlineMap) => {
+      if (cancelled) return;
+      const prev = prevPresenceRef.current;
+      if (hasInitialPresenceSyncRef.current && activeTabRef.current === 'contacts') {
+        const newlyOnlineNrp = Object.keys(onlineMap).find(
+          (nrp) => nrp !== currentUserId && onlineMap[nrp] && !prev[nrp]
+        );
+        if (newlyOnlineNrp) {
+          const contact = contactsRef.current.find((c) => c.id === newlyOnlineNrp);
+          const label = contact?.name || `NRP ${newlyOnlineNrp}`;
+          setOnlineToast(`${label} baru saja online`);
+          setTimeout(() => {
+            setOnlineToast((cur) => (cur === `${label} baru saja online` ? null : cur));
+          }, 3000);
+        }
+      } else if (!hasInitialPresenceSyncRef.current) {
+        hasInitialPresenceSyncRef.current = true;
+      }
+      prevPresenceRef.current = onlineMap;
+      setPresenceOnlinePeers(onlineMap);
+    });
+
+    const handleGroupReceipt = (ev: Event) => {
+      const detail = (ev as CustomEvent<any>).detail;
+      if (!detail || !detail.groupId || !detail.fromNrp || !Array.isArray(detail.msgIds)) return;
+      const groupId = String(detail.groupId).trim();
+      const fromNrp = normalizeNrp(detail.fromNrp);
+      const status: 'delivered' | 'read' = detail.status === 'read' ? 'read' : 'delivered';
+      const ids: string[] = detail.msgIds.map((x: any) => String(x || '')).filter(Boolean);
+      if (!groupId || !fromNrp || ids.length === 0) return;
+
+      setMessagesMap((prev) => {
+        const list = prev[groupId];
+        if (!list) return prev;
+        let changed = false;
+        const nextList = list.map((m) => {
+          if (!ids.includes(m.id)) return m;
+          const prevDelivered = Array.isArray(m.deliveredBy) ? m.deliveredBy : [];
+          const prevRead = Array.isArray(m.readBy) ? m.readBy : [];
+          const nextDelivered = prevDelivered.includes(fromNrp)
+            ? prevDelivered
+            : [...prevDelivered, fromNrp];
+          const nextRead =
+            status === 'read'
+              ? prevRead.includes(fromNrp)
+                ? prevRead
+                : [...prevRead, fromNrp]
+              : prevRead;
+          const nextStatus =
+            status === 'read'
+              ? 'read'
+              : STATUS_PRIORITY[m.status] >= STATUS_PRIORITY.delivered
+                ? m.status
+                : 'delivered';
+          if (
+            nextDelivered.length !== prevDelivered.length ||
+            nextRead.length !== prevRead.length ||
+            nextStatus !== m.status
+          ) {
+            changed = true;
+            return { ...m, deliveredBy: nextDelivered, readBy: nextRead, status: nextStatus };
+          }
+          return m;
+        });
+        return changed ? { ...prev, [groupId]: nextList } : prev;
+      });
+    };
+
+    const handleGroupCallActive = (ev: Event) => {
+      const detail = (ev as CustomEvent<any>).detail;
+      if (!detail || !detail.groupId) return;
+      const gid = String(detail.groupId).trim();
+      setActiveGroupCalls((prev) => ({
+        ...prev,
+        [gid]: {
+          groupId: gid,
+          groupName: String(detail.groupName || 'Panggilan Grup'),
+          callType: detail.callType === 'video' ? 'video' : 'voice',
+          timestamp: Number(detail.timestamp || Date.now()),
+        },
+      }));
+    };
+
+    window.addEventListener('waau-group-receipt', handleGroupReceipt);
+    window.addEventListener('waau-group-call-active', handleGroupCallActive);
+
+    const expireTimer = setInterval(() => {
+      const now = Date.now();
+      setActiveGroupCalls((prev) => {
+        let changed = false;
+        const next: typeof prev = {};
+        for (const [gid, info] of Object.entries(prev)) {
+          if (now - info.timestamp < 5 * 60 * 1000) {
+            next[gid] = info;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 30000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(expireTimer);
+      window.removeEventListener('waau-group-receipt', handleGroupReceipt);
+      window.removeEventListener('waau-group-call-active', handleGroupCallActive);
+      supabaseSignaling.leavePresence();
+    };
+  }, [currentUserId]);
+
+  // Clean Back-button handling for modals, previews & chat room so pressing Back doesn't exit the app
+  useEffect(() => {
+    const hasOverlay = Boolean(
+      profilePreviewTarget ||
+        showSettings ||
+        showNewChat ||
+        showStarred ||
+        showLinkedDevices ||
+        showStatusModal ||
+        showLogoutConfirmFromHeader ||
+        activeChatId
+    );
+    if (!hasOverlay) return;
+    try {
+      window.history.pushState({ waauOverlay: true }, '');
+    } catch {}
+  }, [
+    profilePreviewTarget,
+    showSettings,
+    showNewChat,
+    showStarred,
+    showLinkedDevices,
+    showStatusModal,
+    showLogoutConfirmFromHeader,
+    activeChatId,
+  ]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (profilePreviewTarget) {
+        setProfilePreviewTarget(null);
+      } else if (showLogoutConfirmFromHeader) {
+        setShowLogoutConfirmFromHeader(false);
+      } else if (showSettings) {
+        setShowSettings(false);
+      } else if (showNewChat) {
+        setShowNewChat(false);
+      } else if (showStarred) {
+        setShowStarred(false);
+      } else if (showLinkedDevices) {
+        setShowLinkedDevices(false);
+      } else if (showStatusModal) {
+        setShowStatusModal(false);
+      } else if (activeChatId) {
+        setActiveChatId(null);
+        setOpenChatInfoInitially(false);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [
+    profilePreviewTarget,
+    showLogoutConfirmFromHeader,
+    showSettings,
+    showNewChat,
+    showStarred,
+    showLinkedDevices,
+    showStatusModal,
+    activeChatId,
+  ]);
+
+  const handleLogout = useCallback(() => {
+    try {
+      localStorage.removeItem('wau_user_profile');
+      localStorage.removeItem('whatsappau_profile');
+      localStorage.removeItem('waau_pending_call');
+    } catch {}
+    try {
+      soundManager.stopAllRingtones();
+      supabaseSignaling.leavePresence();
+      supabaseSignaling.disconnect();
+      p2pManager.disconnect();
+    } catch {}
+    setProfilePreviewTarget(null);
+    setShowSettings(false);
+    setShowNewChat(false);
+    setShowStarred(false);
+    setShowLinkedDevices(false);
+    setShowStatusModal(false);
+    setShowLogoutConfirmFromHeader(false);
+    setActiveChatId(null);
+    setActiveCall(null);
+    setIncomingCall(null);
+    setPresenceOnlinePeers({});
+    setCurrentUser(null);
+  }, []);
+
   const handleCompleteOnboarding = (profile: UserProfile): string | void => {
     try {
       const serialized = JSON.stringify(profile);
@@ -1954,7 +2262,8 @@ export default function App() {
     return { ok: true };
   };
 
-  const handleOpenChat = (chatId: string) => {
+  const handleOpenChat = (chatId: string, openInfo: boolean = false) => {
+    setOpenChatInfoInitially(openInfo);
     setActiveChatId(chatId);
     markChatAsRead(chatId);
     if (!chatId.startsWith('group-') && currentUser) {
@@ -2999,6 +3308,18 @@ export default function App() {
       duration: durationSec > 0 ? formatDurationMMSS(durationSec) : undefined,
     };
     setCalls((prev) => [record, ...prev]);
+    if (curActive.isGroup && curActive.groupId) {
+      const gid = curActive.groupId;
+      setActiveGroupCalls((prev) => ({
+        ...prev,
+        [gid]: {
+          groupId: gid,
+          groupName: curActive.peerName,
+          callType: curActive.type,
+          timestamp: Date.now(),
+        },
+      }));
+    }
     setActiveCall(null);
     setCallParticipants([]);
     setRemoteStreamsByNrp({});
@@ -3379,13 +3700,25 @@ export default function App() {
             messages={activeMessages}
             currentUser={currentUser}
             isPeerOnline={
-              onlinePeers[activeChat.id] ??
+              effectiveOnlinePeers[activeChat.id] ??
               mergedContacts.find((c) => c.id === activeChat.id)?.isOnline ??
               activeChat.isOnline ??
               false
             }
             isPeerTyping={typingPeers[activeChat.id] || false}
             darkMode={darkMode}
+            openInfoInitially={openChatInfoInitially}
+            activeGroupCall={activeChat.isGroup ? activeGroupCalls[activeChat.id] || null : null}
+            onJoinGroupCall={(gid, gName, cType) => {
+              void handleStartCall(gid, gName, cType);
+            }}
+            onDismissGroupCallBanner={() => {
+              setActiveGroupCalls((prev) => {
+                const copy = { ...prev };
+                delete copy[activeChat.id];
+                return copy;
+              });
+            }}
             forwardTargets={[
               ...chats.filter((c) => c.id !== activeChat.id),
               ...mergedContacts
@@ -3402,7 +3735,10 @@ export default function App() {
                   isOnline: ct.isOnline,
                 })),
             ]}
-            onBack={() => setActiveChatId(null)}
+            onBack={() => {
+              setActiveChatId(null);
+              setOpenChatInfoInitially(false);
+            }}
             onSendMessage={handleSendMessage}
             onRetryMessage={handleRetryMessage}
             onSendFile={handleSendAttachmentFile}
@@ -3417,6 +3753,14 @@ export default function App() {
                 ...prev,
                 [activeChatId]: prev[activeChatId].map((m) =>
                   m.id === msgId ? { ...m, isStarred: !m.isStarred } : m
+                ),
+              }));
+            }}
+            onTogglePinMessage={(msgId) => {
+              setMessagesMap((prev) => ({
+                ...prev,
+                [activeChatId]: (prev[activeChatId] || []).map((m) =>
+                  m.id === msgId ? { ...m, isPinned: !m.isPinned } : m
                 ),
               }));
             }}
@@ -3574,6 +3918,7 @@ export default function App() {
               onOpenStarred={() => setShowStarred(true)}
               onOpenSettings={() => setShowSettings(true)}
               onOpenStatus={() => setShowStatusModal(true)}
+              onLogout={() => setShowLogoutConfirmFromHeader(true)}
               hasUnreadStatus={hasUnreadStatus}
             />
 
@@ -3585,8 +3930,9 @@ export default function App() {
                   activeChatId={activeChatId}
                   externalSearchQuery={searchQuery}
                   typingPeers={typingPeers}
-                  onlinePeers={onlinePeers}
-                  onSelectChat={handleOpenChat}
+                  onlinePeers={effectiveOnlinePeers}
+                  onSelectChat={(cid) => handleOpenChat(cid, false)}
+                  onPreviewProfile={(target) => setProfilePreviewTarget(target)}
                   onOpenNewChat={() => {
                     setNewChatInitialMode('menu');
                     setShowNewChat(true);
@@ -3631,6 +3977,24 @@ export default function App() {
                   externalSearchQuery={searchQuery}
                   darkMode={darkMode}
                   onStartCall={handleStartCall}
+                  onPreviewProfile={(target) => setProfilePreviewTarget(target)}
+                  onOpenChat={(peerId, name) => {
+                    const existingContact = mergedContacts.find((c) => c.id === peerId);
+                    if (existingContact) {
+                      handleStartChat(existingContact);
+                    } else {
+                      handleStartChat({
+                        id: peerId,
+                        nrp: peerId,
+                        name: name || `Prajurit (${peerId})`,
+                        rank: 'Prajurit AU',
+                        unit: 'TNI AU',
+                        avatar: '',
+                        statusText: '',
+                        isOnline: Boolean(effectiveOnlinePeers[peerId]),
+                      });
+                    }
+                  }}
                   onOpenNewCall={() => {
                     setNewChatInitialMode('menu');
                     setShowNewChat(true);
@@ -3643,11 +4007,13 @@ export default function App() {
                 <ContactsTab
                   contacts={mergedContacts}
                   chats={chats}
-                  onlinePeers={onlinePeers}
+                  onlinePeers={effectiveOnlinePeers}
+                  registeredTokens={registeredTokens}
                   externalSearchQuery={searchQuery}
                   darkMode={darkMode}
                   onSelectContactChat={handleStartChat}
                   onStartCall={handleStartCall}
+                  onPreviewProfile={(target) => setProfilePreviewTarget(target)}
                   onOpenNewChatMode={(mode) => {
                     setNewChatInitialMode(mode);
                     setShowNewChat(true);
@@ -3662,6 +4028,14 @@ export default function App() {
                 setActiveTab(tab);
                 if (tab === 'contacts') {
                   void syncContactsRef.current(true);
+                  void supabaseSignaling.fetchDeviceTokensSummary().then((rows) => {
+                    if (rows.length === 0) return;
+                    const map: Record<string, number> = {};
+                    for (const r of rows) {
+                      if (r.nrp) map[r.nrp] = r.updated_at || 0;
+                    }
+                    setRegisteredTokens(map);
+                  });
                 }
               }}
               unreadChatsCount={unreadChatsCount}
@@ -3707,8 +4081,163 @@ export default function App() {
           onUpdatePrivacy={setPrivacySettings}
           onToggleDarkMode={() => setDarkMode(!darkMode)}
           onUpdateProfile={handleUpdateProfile}
+          onLogout={handleLogout}
           onClose={() => setShowSettings(false)}
         />
+      )}
+
+      {/* WhatsApp-style Profile Preview Popup */}
+      {profilePreviewTarget && (
+        <ProfilePreviewModal
+          target={profilePreviewTarget}
+          darkMode={darkMode}
+          onClose={() => setProfilePreviewTarget(null)}
+          onOpenChat={(target) => {
+            if (target.isGroup) {
+              handleOpenChat(target.id, false);
+            } else {
+              const existing = mergedContacts.find((c) => c.id === target.id);
+              if (existing) {
+                handleStartChat(existing);
+              } else {
+                handleStartChat({
+                  id: target.id,
+                  nrp: target.nrp || target.id,
+                  name: target.name,
+                  rank: target.rank || 'Prajurit AU',
+                  unit: target.unit || 'TNI AU',
+                  avatar: target.avatar || '',
+                  statusText: '',
+                  isOnline: Boolean(target.isOnline),
+                });
+              }
+            }
+          }}
+          onVoiceCall={(target) => {
+            void handleStartCall(target.id, target.name, 'voice');
+          }}
+          onVideoCall={(target) => {
+            void handleStartCall(target.id, target.name, 'video');
+          }}
+          onOpenInfo={(target) => {
+            if (target.isGroup) {
+              handleOpenChat(target.id, true);
+            } else {
+              const existingChat = chatsRef.current.find((c) => c.id === target.id);
+              if (!existingChat) {
+                setChats((prev) => [
+                  {
+                    id: target.id,
+                    isGroup: false,
+                    name: target.name,
+                    rank: target.rank || 'Prajurit AU',
+                    unit: target.unit || 'TNI AU',
+                    avatar: target.avatar || '',
+                    lastMessage: 'Obrolan P2P Terenkripsi',
+                    lastMessageTime: Date.now(),
+                    unreadCount: 0,
+                    isOnline: Boolean(target.isOnline),
+                  },
+                  ...prev,
+                ]);
+              }
+              handleOpenChat(target.id, true);
+            }
+          }}
+        />
+      )}
+
+      {/* Logout Confirmation from Header 3-dots menu */}
+      {showLogoutConfirmFromHeader && (
+        <div
+          onClick={() => setShowLogoutConfirmFromHeader(false)}
+          className="fixed inset-0 z-[110] bg-black/75 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-xs rounded-2xl p-5 shadow-2xl border ${
+              darkMode
+                ? 'bg-[#202C33] border-[#374248] text-[#E9EDEF]'
+                : 'bg-white border-gray-200 text-[#111B21]'
+            }`}
+          >
+            <h3 className="text-base font-bold text-red-400 mb-2">Keluar dari akun NRP ini?</h3>
+            <p className="text-xs text-gray-400 mb-5 leading-relaxed">
+              Sesi aktif untuk NRP{' '}
+              <span className="font-mono font-bold text-gray-200">{currentUser.id}</span> akan
+              ditutup dan Anda akan kembali ke halaman login NRP.
+            </p>
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowLogoutConfirmFromHeader(false)}
+                className="flex-1 py-2.5 rounded-xl bg-gray-600 hover:bg-gray-500 text-white text-xs font-bold cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-bold cursor-pointer"
+              >
+                Ya, Keluar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* In-App APK Update Checker Modal */}
+      {availableUpdate && (
+        <div
+          onClick={() => setAvailableUpdate(null)}
+          className="fixed inset-0 z-[115] bg-black/75 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-xs rounded-2xl p-5 shadow-2xl border ${
+              darkMode
+                ? 'bg-[#202C33] border-[#374248] text-[#E9EDEF]'
+                : 'bg-white border-gray-200 text-[#111B21]'
+            }`}
+          >
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-base font-bold text-[#00A884]">Pembaruan Tersedia</h3>
+              <button
+                type="button"
+                onClick={() => setAvailableUpdate(null)}
+                className="p-1 rounded-full hover:bg-white/10"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-gray-300 leading-relaxed mb-4">
+              Versi terbaru WhatsappAU{' '}
+              <span className="font-mono font-bold text-[#25D366]">
+                v{availableUpdate.latest_version}
+              </span>{' '}
+              sudah tersedia untuk diunduh dan dipasang.
+            </p>
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                onClick={() => setAvailableUpdate(null)}
+                className="flex-1 py-2.5 rounded-xl bg-gray-600 hover:bg-gray-500 text-white text-xs font-bold cursor-pointer"
+              >
+                Nanti
+              </button>
+              <a
+                href={availableUpdate.download_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex-1 py-2.5 rounded-xl bg-[#00A884] hover:bg-[#008f72] text-white text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Unduh Pembaruan</span>
+              </a>
+            </div>
+          </div>
+        </div>
       )}
 
       {showNewChat && (
@@ -3738,6 +4267,16 @@ export default function App() {
           darkMode={darkMode}
           onClose={() => setShowLinkedDevices(false)}
         />
+      )}
+
+      {onlineToast && (
+        <div
+          onClick={() => setOnlineToast(null)}
+          className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[110] px-4 py-2 rounded-full bg-[#182229]/95 text-[#E9EDEF] text-xs font-medium shadow-xl border border-[#25D366]/40 flex items-center gap-2 cursor-pointer"
+        >
+          <span className="w-2 h-2 rounded-full bg-[#25D366]" />
+          <span>{onlineToast}</span>
+        </div>
       )}
 
       {supabaseErrorToast && (

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useDeferredValue, useCallback } from 'react';
 import { UserProfile, Chat } from '../types';
+import { ProfilePreviewTarget } from './ProfilePreviewModal';
 import {
   Search,
   UserPlus,
@@ -10,29 +11,49 @@ import {
   MessageSquare,
   Lock,
   ChevronDown,
+  CheckCircle2,
 } from 'lucide-react';
 
 interface ContactsTabProps {
   contacts: UserProfile[];
   onlinePeers?: Record<string, boolean>;
+  registeredTokens?: Record<string, number>;
   externalSearchQuery?: string;
   darkMode: boolean;
   onSelectContactChat: (contact: UserProfile) => void;
   onStartCall: (peerId: string, name: string, type: 'voice' | 'video') => void;
   onOpenNewChatMode: (mode: 'add' | 'scan' | 'group') => void;
+  onPreviewProfile?: (target: ProfilePreviewTarget) => void;
   chats?: Chat[];
 }
 
 const PAGE_SIZE = 30;
+
+const formatLastActive = (ts?: number): string => {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return '';
+  const diffMs = Math.max(0, Date.now() - ts);
+  const diffMin = Math.floor(diffMs / 60000);
+  if (diffMin < 1) return 'Baru saja';
+  if (diffMin < 60) return `${diffMin} mnt lalu`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr} jam lalu`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay} hari lalu`;
+  const d = new Date(ts);
+  return d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short' });
+};
 
 interface ContactRowProps {
   contact: UserProfile;
   displayName: string;
   nrp: string;
   isOnline: boolean;
+  isRegistered: boolean;
+  lastActiveAt?: number;
   darkMode: boolean;
   onSelectChat: (contact: UserProfile) => void;
   onStartCall: (peerId: string, name: string, type: 'voice' | 'video') => void;
+  onPreviewProfile?: (target: ProfilePreviewTarget) => void;
   getInitial: (name: string) => string;
 }
 
@@ -42,11 +63,16 @@ const ContactRow = React.memo<ContactRowProps>(({
   displayName,
   nrp,
   isOnline,
+  isRegistered,
+  lastActiveAt,
   darkMode,
   onSelectChat,
   onStartCall,
+  onPreviewProfile,
   getInitial,
 }) => {
+  const lastActiveLabel = !isOnline && isRegistered ? formatLastActive(lastActiveAt) : '';
+
   return (
     <div
       onClick={() => onSelectChat(contact)}
@@ -55,7 +81,25 @@ const ContactRow = React.memo<ContactRowProps>(({
       }`}
     >
       <div className="flex items-center gap-3 min-w-0 flex-1">
-        <div className="relative flex-shrink-0">
+        <button
+          type="button"
+          onClick={(e) => {
+            if (!onPreviewProfile) return;
+            e.stopPropagation();
+            onPreviewProfile({
+              id: contact.id,
+              nrp,
+              name: displayName,
+              avatar: contact.avatar,
+              rank: contact.rank,
+              unit: contact.unit,
+              isOnline,
+              lastActiveLabel: lastActiveLabel ? `Aktif ${lastActiveLabel}` : isRegistered ? 'Teregistrasi' : undefined,
+            });
+          }}
+          className="relative flex-shrink-0 rounded-full focus:outline-none cursor-pointer"
+          title="Lihat profil"
+        >
           {contact.avatar ? (
             <img
               src={contact.avatar}
@@ -70,13 +114,13 @@ const ContactRow = React.memo<ContactRowProps>(({
           )}
           <span
             className={`absolute bottom-0 right-0 w-3.5 h-3.5 border-2 border-white dark:border-[#111B21] rounded-full ${
-              isOnline ? 'bg-[#25D366]' : 'bg-gray-500'
+              isOnline ? 'bg-[#25D366]' : isRegistered ? 'bg-sky-500' : 'bg-gray-500'
             }`}
           />
-        </div>
+        </button>
 
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0">
             <h4
               className={`text-[15px] font-semibold truncate ${
                 darkMode ? 'text-[#E9EDEF]' : 'text-[#111B21]'
@@ -84,23 +128,31 @@ const ContactRow = React.memo<ContactRowProps>(({
             >
               {displayName}
             </h4>
-            <span
-              className={`inline-flex items-center gap-1 text-[10px] font-semibold flex-shrink-0 ${
-                isOnline ? 'text-[#25D366]' : 'text-gray-400'
-              }`}
-            >
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  isOnline ? 'bg-[#25D366]' : 'bg-gray-500'
-                }`}
-              />
-              {isOnline ? 'Online' : 'Offline'}
-            </span>
+            {isOnline ? (
+              <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#25D366] flex-shrink-0">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#25D366]" />
+                Online
+              </span>
+            ) : isRegistered ? (
+              <span className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-400 border border-sky-500/25 flex-shrink-0">
+                <CheckCircle2 className="w-2.5 h-2.5" />
+                Teregistrasi
+              </span>
+            ) : null}
           </div>
           <div className="flex items-center gap-1.5 text-xs text-gray-400 mt-0.5 truncate">
             <span className="font-mono tabular-nums text-[#00A884]">NRP {nrp}</span>
-            <span aria-hidden="true">·</span>
-            <span className="truncate">{contact.unit || contact.rank || 'TNI AU'}</span>
+            {lastActiveLabel ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-sky-400/80 truncate">{lastActiveLabel}</span>
+              </>
+            ) : (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="truncate">{contact.unit || contact.rank || 'TNI AU'}</span>
+              </>
+            )}
           </div>
         </div>
       </div>
@@ -146,33 +198,68 @@ ContactRow.displayName = 'ContactRow';
 export const ContactsTab: React.FC<ContactsTabProps> = ({
   contacts,
   onlinePeers = {},
+  registeredTokens = {},
   externalSearchQuery = '',
   darkMode,
   onSelectContactChat,
   onStartCall,
   onOpenNewChatMode,
+  onPreviewProfile,
 }) => {
   // 1. Separate search input state (instant 60fps typing)
   const [searchInput, setSearchInput] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active'>('all');
   // Deferred search value using React 19 useDeferredValue
   const deferredSearch = useDeferredValue(searchInput);
 
-  // 2. Pre-index searchKey once per contacts array change
-  const indexedContacts = useMemo(() => {
-    return contacts.map((c) => {
+  // 2. Pre-index searchKey + online/registered metadata & sort (Online A-Z -> Registered newest -> Others A-Z)
+  const { sortedIndexedContacts, onlineCount, registeredCount } = useMemo(() => {
+    let online = 0;
+    let registered = 0;
+
+    const list = contacts.map((c) => {
       const nrp = (c.nrp || c.id || '').trim();
       const name = (c.name && c.name.trim()) || `Prajurit (${nrp})`;
       const unit = (c.unit || 'TNI AU').trim();
       const rank = (c.rank || '').trim();
       const searchKey = c.searchKey || `${name} ${nrp} ${unit} ${rank}`.toLowerCase();
+      const isOnline = Boolean(onlinePeers[nrp] ?? c.isOnline ?? false);
+      const tokenTs = registeredTokens[nrp];
+      const isRegistered = isOnline || tokenTs !== undefined;
+
+      if (isOnline) online++;
+      if (isRegistered) registered++;
+
       return {
         contact: c,
         searchKey,
         displayName: name,
         nrp,
+        isOnline,
+        isRegistered,
+        lastActiveAt: tokenTs,
       };
     });
-  }, [contacts]);
+
+    list.sort((a, b) => {
+      // 1. Online first (A-Z)
+      if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1;
+      if (a.isOnline && b.isOnline) {
+        return a.displayName.localeCompare(b.displayName, 'id', { sensitivity: 'base' });
+      }
+      // 2. Registered / pernah online from device_tokens (newest updated_at first)
+      if (a.isRegistered !== b.isRegistered) return a.isRegistered ? -1 : 1;
+      if (a.isRegistered && b.isRegistered) {
+        const diff = (b.lastActiveAt || 0) - (a.lastActiveAt || 0);
+        if (diff !== 0) return diff;
+      }
+      // 3. Remaining contacts (A-Z / NRP)
+      const cmp = a.displayName.localeCompare(b.displayName, 'id', { sensitivity: 'base' });
+      return cmp !== 0 ? cmp : a.nrp.localeCompare(b.nrp);
+    });
+
+    return { sortedIndexedContacts: list, onlineCount: online, registeredCount: registered };
+  }, [contacts, onlinePeers, registeredTokens]);
 
   // Combined effective query
   const effectiveQuery = useMemo(() => {
@@ -183,19 +270,23 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
   // 3. Paginated slice limit: starts at exactly 30 contacts
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
 
-  // Reset limit to 30 whenever search query changes
+  // Reset limit to 30 whenever search query or filter changes
   useEffect(() => {
     setVisibleLimit(PAGE_SIZE);
-  }, [effectiveQuery]);
+  }, [effectiveQuery, statusFilter]);
 
-  // Filter against pre-indexed searchKey
+  // Filter against status chip + pre-indexed searchKey
   const filteredItems = useMemo(() => {
+    const pool =
+      statusFilter === 'active'
+        ? sortedIndexedContacts.filter((item) => item.isOnline || item.isRegistered)
+        : sortedIndexedContacts;
     const q = effectiveQuery;
     if (!q) {
-      return indexedContacts;
+      return pool;
     }
-    return indexedContacts.filter((item) => item.searchKey.includes(q));
-  }, [indexedContacts, effectiveQuery]);
+    return pool.filter((item) => item.searchKey.includes(q));
+  }, [sortedIndexedContacts, effectiveQuery, statusFilter]);
 
   // CRITICAL: Always slice to visibleLimit (max 30 initially) both when searching and when empty!
   const visibleItems = useMemo(() => {
@@ -242,6 +333,52 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
               ✕
             </button>
           )}
+        </div>
+
+        {/* Summary Banner */}
+        <div
+          className={`mt-2 px-3 py-1.5 rounded-lg text-[11px] font-medium flex items-center justify-between gap-2 border ${
+            darkMode
+              ? 'bg-[#182229] border-[#2A3942] text-gray-300'
+              : 'bg-emerald-50 border-emerald-100 text-gray-700'
+          }`}
+        >
+          <span className="truncate tabular-nums">
+            <span className="text-[#25D366] font-semibold">● {onlineCount} Online</span>
+            {' • '}
+            <span className="text-sky-400 font-semibold">✓ {registeredCount} Teregistrasi</span>
+            {` dari ${contacts.length} kontak`}
+          </span>
+        </div>
+
+        {/* Filter Chips */}
+        <div className="flex items-center gap-2 mt-2">
+          <button
+            type="button"
+            onClick={() => setStatusFilter('all')}
+            className={`px-3 py-1 rounded-full text-xs font-medium cursor-pointer ${
+              statusFilter === 'all'
+                ? 'bg-[#005C4B] text-white dark:bg-[#00A884]'
+                : darkMode
+                ? 'bg-[#202C33] text-gray-300 hover:bg-[#2A3942]'
+                : 'bg-[#F0F2F5] text-gray-700 hover:bg-gray-200'
+            }`}
+          >
+            Semua
+          </button>
+          <button
+            type="button"
+            onClick={() => setStatusFilter('active')}
+            className={`px-3 py-1 rounded-full text-xs font-medium cursor-pointer ${
+              statusFilter === 'active'
+                ? 'bg-[#005C4B] text-white dark:bg-[#00A884]'
+                : darkMode
+                ? 'bg-[#202C33] text-gray-300 hover:bg-[#2A3942]'
+                : 'bg-[#F0F2F5] text-gray-700 hover:bg-gray-200'
+            }`}
+          >
+            Online &amp; Teregistrasi ({registeredCount})
+          </button>
         </div>
       </div>
 
@@ -337,17 +474,19 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
           <div className="divide-y divide-gray-100 dark:divide-[#222D34]">
             {visibleItems.map((item) => {
               const contactNrp = item.contact.nrp || item.contact.id || item.nrp;
-              const isOnline = onlinePeers[contactNrp] ?? item.contact.isOnline ?? false;
               return (
                 <ContactRow
                   key={contactNrp}
                   contact={item.contact}
                   displayName={item.displayName}
                   nrp={item.nrp}
-                  isOnline={isOnline}
+                  isOnline={item.isOnline}
+                  isRegistered={item.isRegistered}
+                  lastActiveAt={item.lastActiveAt}
                   darkMode={darkMode}
                   onSelectChat={onSelectContactChat}
                   onStartCall={onStartCall}
+                  onPreviewProfile={onPreviewProfile}
                   getInitial={getInitial}
                 />
               );

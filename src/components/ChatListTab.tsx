@@ -1,5 +1,6 @@
 import React, { useState, useRef } from 'react';
 import { Chat, UserProfile } from '../types';
+import { ProfilePreviewTarget } from './ProfilePreviewModal';
 import {
   Search,
   Pin,
@@ -36,6 +37,7 @@ interface ChatListTabProps {
   onFavoriteChat?: (chatId: string) => void;
   onMarkChatRead?: (chatId: string) => void;
   onDeleteChat?: (chatId: string) => void;
+  onPreviewProfile?: (target: ProfilePreviewTarget) => void;
   darkMode: boolean;
 }
 
@@ -54,6 +56,7 @@ export const ChatListTab: React.FC<ChatListTabProps> = ({
   onFavoriteChat,
   onMarkChatRead,
   onDeleteChat,
+  onPreviewProfile,
   darkMode,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
@@ -273,7 +276,24 @@ export const ChatListTab: React.FC<ChatListTabProps> = ({
                     : 'hover:bg-[#F5F6F6]'
                 }`}
               >
-                <div className="relative flex-shrink-0">
+                <div
+                  onClick={(e) => {
+                    if (!onPreviewProfile) return;
+                    e.stopPropagation();
+                    onPreviewProfile({
+                      id: chat.id,
+                      nrp: chat.isGroup ? undefined : chat.id,
+                      name: displayName,
+                      avatar: avatarSrc,
+                      unit: contactMatch?.unit || chat.unit,
+                      rank: contactMatch?.rank || chat.rank,
+                      isGroup: chat.isGroup,
+                      isOnline: !chat.isGroup && isOnline,
+                    });
+                  }}
+                  className="relative flex-shrink-0 cursor-pointer"
+                  title="Lihat profil"
+                >
                   {avatarSrc ? (
                     <img
                       src={avatarSrc}

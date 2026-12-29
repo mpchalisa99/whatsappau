@@ -43,6 +43,7 @@ import {
   File as FileGenericIcon,
   AlertCircle,
   RotateCcw,
+  Pin,
 } from 'lucide-react';
 import { getFileBlobFromLocalDb, getFileDataUrlFromLocalDb, blobToDataUrl } from '../utils/fileStorage';
 import { supabaseSignaling, GroupMemberRow } from '../utils/supabaseClient';
@@ -66,6 +67,7 @@ interface ChatRoomProps {
   onTypingChange?: (isTyping: boolean, mode?: 'typing' | 'recording') => void;
   onStartCall: (type: 'voice' | 'video') => void;
   onToggleStarMessage: (msgId: string) => void;
+  onTogglePinMessage?: (msgId: string) => void;
   onDeleteMessage: (msgId: string) => void;
   onDeleteMessageForEveryone?: (msgId: string) => void;
   onEditMessage?: (msgId: string, newText: string) => void;
@@ -76,6 +78,15 @@ interface ChatRoomProps {
   onDeleteContact: (contactId: string) => void;
   onRenameGroup?: (groupId: string, newName: string) => Promise<{ ok: boolean; error?: string }>;
   onEditContact?: (nrp: string, newName: string) => Promise<{ ok: boolean; error?: string }>;
+  activeGroupCall?: {
+    groupId: string;
+    groupName: string;
+    callType: 'voice' | 'video';
+    timestamp: number;
+  } | null;
+  onJoinGroupCall?: (groupId: string, groupName: string, callType: 'voice' | 'video') => void;
+  onDismissGroupCallBanner?: () => void;
+  openInfoInitially?: boolean;
 }
 
 const VoiceNotePlayer: React.FC<{
@@ -204,6 +215,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   onTypingChange,
   onStartCall,
   onToggleStarMessage,
+  onTogglePinMessage,
   onDeleteMessage,
   onDeleteMessageForEveryone,
   onEditMessage,
@@ -214,6 +226,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   onDeleteContact,
   onRenameGroup,
   onEditContact,
+  activeGroupCall = null,
+  onJoinGroupCall,
+  onDismissGroupCallBanner,
+  openInfoInitially = false,
 }) => {
   const [inputText, setInputText] = useState('');
   const [showAttachMenu, setShowAttachMenu] = useState(false);
@@ -225,7 +241,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [showRoomMenu, setShowRoomMenu] = useState(false);
-  const [showContactInfo, setShowContactInfo] = useState(false);
+  const [showContactInfo, setShowContactInfo] = useState(openInfoInitially);
+  const [showAvatarLightbox, setShowAvatarLightbox] = useState(false);
+  const [activePinnedIndex, setActivePinnedIndex] = useState(0);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [groupMembers, setGroupMembers] = useState<GroupMemberRow[]>([]);
   const [loadingGroupMembers, setLoadingGroupMembers] = useState(false);
@@ -233,6 +251,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [groupNameDraft, setGroupNameDraft] = useState(chat.name);
   const [savingGroupName, setSavingGroupName] = useState(false);
   const [groupNameError, setGroupNameError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (openInfoInitially) {
+      setShowContactInfo(true);
+    }
+  }, [openInfoInitially, chat.id]);
 
   useEffect(() => {
     setGroupNameDraft(chat.name);
@@ -1210,6 +1234,21 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 <Star className="w-[18px] h-[18px]" />
               </button>
             )}
+            {!selectedMessage.isDeleted && onTogglePinMessage && (
+              <button
+                type="button"
+                onClick={() => {
+                  onTogglePinMessage(selectedMessage.id);
+                  setSelectedMessage(null);
+                }}
+                className={`w-9 h-9 rounded-full flex items-center justify-center hover:bg-white/10 shrink-0 ${
+                  selectedMessage.isPinned ? 'text-[#25D366]' : ''
+                }`}
+                title={selectedMessage.isPinned ? 'Lepas Sematan' : 'Sematkan Pesan'}
+              >
+                <Pin className="w-[18px] h-[18px] rotate-45" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -1480,17 +1519,24 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               darkMode ? 'bg-[#202C33] text-white border border-[#374248]' : 'bg-white text-gray-900'
             }`}
           >
-            {chat.avatar ? (
-              <img
-                src={chat.avatar}
-                alt={chat.name}
-                className="w-20 h-20 rounded-full object-cover mx-auto border-4 border-[#00A884] shadow-lg mb-3 bg-black flex-shrink-0"
-              />
-            ) : (
-              <div className="w-20 h-20 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-3xl mx-auto mb-3 flex-shrink-0">
-                {getInitial(chat.name)}
-              </div>
-            )}
+            <button
+              type="button"
+              onClick={() => setShowAvatarLightbox(true)}
+              className="mx-auto mb-3 rounded-full focus:outline-none cursor-pointer group flex-shrink-0"
+              title="Lihat foto layar penuh"
+            >
+              {chat.avatar ? (
+                <img
+                  src={chat.avatar}
+                  alt={chat.name}
+                  className="w-20 h-20 rounded-full object-cover border-4 border-[#00A884] shadow-lg bg-black group-hover:opacity-90 transition-opacity"
+                />
+              ) : (
+                <div className="w-20 h-20 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-3xl group-hover:opacity-90 transition-opacity">
+                  {getInitial(chat.name)}
+                </div>
+              )}
+            </button>
             {((chat.isGroup && onRenameGroup) || (!chat.isGroup && onEditContact)) && isEditingGroupName ? (
               <div className="w-full space-y-2 flex-shrink-0">
                 <input
@@ -1672,6 +1718,50 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         </div>
       )}
 
+      {/* Fullscreen Avatar Lightbox (from Info Kontak / Info Grup) */}
+      {showAvatarLightbox && (
+        <div
+          onClick={() => setShowAvatarLightbox(false)}
+          className="fixed inset-0 z-[100] bg-black/95 flex flex-col justify-between p-4 text-white"
+        >
+          <div className="flex items-center justify-between pt-2">
+            <div className="min-w-0">
+              <p className="text-base font-bold truncate">{chat.name}</p>
+              <p className="text-xs text-gray-400 font-mono tabular-nums">
+                {chat.isGroup ? `${groupMemberCount} Anggota` : `NRP ${chat.id}`}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setShowAvatarLightbox(false);
+              }}
+              className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0"
+              title="Tutup"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+          <div
+            className="flex-1 flex items-center justify-center my-4 overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {chat.avatar ? (
+              <img
+                src={chat.avatar}
+                alt={chat.name}
+                className="max-h-full max-w-full object-contain rounded-xl shadow-2xl"
+              />
+            ) : (
+              <div className="w-56 h-56 rounded-full bg-[#00A884] text-white font-bold flex items-center justify-center text-7xl shadow-2xl">
+                {getInitial(chat.name)}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Disappearing Messages Modal */}
       {showDisappearingModal && onSetDisappearing && (
         <div
@@ -1808,58 +1898,113 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       )}
 
       {/* Message Info Modal */}
-      {infoMsg && (
-        <div
-          onClick={() => setInfoMsg(null)}
-          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
-        >
+      {infoMsg && (() => {
+        const readNrps = Array.from(new Set(infoMsg.readBy || []));
+        const deliveredNrps = Array.from(
+          new Set((infoMsg.deliveredBy || []).filter((n) => !readNrps.includes(n)))
+        );
+        const otherMembers = resolvedGroupMembers.filter((m) => m.nrp !== currentUser.id);
+        const lookupName = (nrp: string) => {
+          const found = resolvedGroupMembers.find((m) => m.nrp === nrp);
+          return found ? `${found.name} (${nrp})` : `NRP ${nrp}`;
+        };
+        const isGroupInfo = chat.isGroup && (infoMsg.senderId === 'ME' || infoMsg.senderId === currentUser.id);
+
+        return (
           <div
-            onClick={(e) => e.stopPropagation()}
-            className={`w-full max-w-xs rounded-2xl p-5 shadow-2xl ${
-              darkMode ? 'bg-[#202C33] text-white border border-[#374248]' : 'bg-white text-gray-900'
-            }`}
+            onClick={() => setInfoMsg(null)}
+            className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
           >
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="text-sm font-bold text-[#00A884]">Info Pesan</h3>
-              <button type="button" onClick={() => setInfoMsg(null)} className="p-1 rounded-full hover:bg-white/10">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="space-y-3 text-xs">
-              <div className="flex items-center justify-between py-2 border-b border-gray-700/40">
-                <span className="flex items-center gap-2 text-gray-300">
-                  <CheckCheck className="w-4 h-4 text-[#53BDEB]" />
-                  <span>Dibaca</span>
-                </span>
-                <span className="tabular-nums text-gray-400">
-                  {infoMsg.status === 'read' ? 'Sudah dibaca' : 'Belum'}
-                </span>
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className={`w-full max-w-xs rounded-2xl p-5 shadow-2xl max-h-[80vh] flex flex-col ${
+                darkMode ? 'bg-[#202C33] text-white border border-[#374248]' : 'bg-white text-gray-900'
+              }`}
+            >
+              <div className="flex items-center justify-between mb-3 flex-shrink-0">
+                <h3 className="text-sm font-bold text-[#00A884]">Info Pesan</h3>
+                <button type="button" onClick={() => setInfoMsg(null)} className="p-1 rounded-full hover:bg-white/10">
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-              <div className="flex items-center justify-between py-2 border-b border-gray-700/40">
-                <span className="flex items-center gap-2 text-gray-300">
-                  <CheckCheck className="w-4 h-4 text-gray-400" />
-                  <span>Tersampaikan</span>
-                </span>
-                <span className="tabular-nums text-gray-400">
-                  {infoMsg.status === 'delivered' || infoMsg.status === 'read' ? 'Sudah masuk perangkat' : 'Menunggu'}
-                </span>
-              </div>
-              <div className="flex items-center justify-between py-1">
-                <span className="text-gray-400">Waktu Kirim</span>
-                <span className="tabular-nums text-gray-300">
-                  {new Date(infoMsg.timestamp).toLocaleString([], {
-                    day: '2-digit',
-                    month: 'short',
-                    hour: '2-digit',
-                    minute: '2-digit',
-                    hour12: false,
-                  })}
-                </span>
+              <div className="space-y-3 text-xs overflow-y-auto">
+                {isGroupInfo ? (
+                  <>
+                    <div className="space-y-1.5 border-b border-gray-700/40 pb-2.5">
+                      <div className="flex items-center gap-2 font-semibold text-[#53BDEB]">
+                        <CheckCheck className="w-4 h-4" />
+                        <span>Membaca ({readNrps.length})</span>
+                      </div>
+                      {readNrps.length === 0 ? (
+                        <p className="text-[11px] text-gray-400 pl-6">Belum ada anggota yang membaca</p>
+                      ) : (
+                        <div className="pl-6 space-y-1">
+                          {readNrps.map((nrp) => (
+                            <p key={nrp} className="text-[11px] truncate">{lookupName(nrp)}</p>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5 border-b border-gray-700/40 pb-2.5">
+                      <div className="flex items-center gap-2 font-semibold text-gray-300">
+                        <CheckCheck className="w-4 h-4 text-gray-400" />
+                        <span>Menerima ({deliveredNrps.length})</span>
+                      </div>
+                      {deliveredNrps.length === 0 ? (
+                        <p className="text-[11px] text-gray-400 pl-6">
+                          {readNrps.length >= otherMembers.length && otherMembers.length > 0
+                            ? 'Semua anggota sudah membaca'
+                            : 'Menunggu konfirmasi perangkat'}
+                        </p>
+                      ) : (
+                        <div className="pl-6 space-y-1">
+                          {deliveredNrps.map((nrp) => (
+                            <p key={nrp} className="text-[11px] truncate">{lookupName(nrp)}</p>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between py-2 border-b border-gray-700/40">
+                      <span className="flex items-center gap-2 text-gray-300">
+                        <CheckCheck className="w-4 h-4 text-[#53BDEB]" />
+                        <span>Dibaca</span>
+                      </span>
+                      <span className="tabular-nums text-gray-400">
+                        {infoMsg.status === 'read' ? 'Sudah dibaca' : 'Belum'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between py-2 border-b border-gray-700/40">
+                      <span className="flex items-center gap-2 text-gray-300">
+                        <CheckCheck className="w-4 h-4 text-gray-400" />
+                        <span>Tersampaikan</span>
+                      </span>
+                      <span className="tabular-nums text-gray-400">
+                        {infoMsg.status === 'delivered' || infoMsg.status === 'read' ? 'Sudah masuk perangkat' : 'Menunggu'}
+                      </span>
+                    </div>
+                  </>
+                )}
+                <div className="flex items-center justify-between py-1">
+                  <span className="text-gray-400">Waktu Kirim</span>
+                  <span className="tabular-nums text-gray-300">
+                    {new Date(infoMsg.timestamp).toLocaleString([], {
+                      day: '2-digit',
+                      month: 'short',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      hour12: false,
+                    })}
+                  </span>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Forward Message Modal */}
       {forwardMsg && onForwardMessage && (
@@ -2015,24 +2160,137 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         </div>
       )}
 
-      {/* Messages Scroll Area */}
-      <div
-        onClick={() => {
-          if (selectedMessage && !longPressTriggeredRef.current) {
-            setSelectedMessage(null);
-          }
-          if (showAttachMenu) setShowAttachMenu(false);
-          if (showEmojiPicker) setShowEmojiPicker(false);
-        }}
-        className="flex-1 overflow-y-auto overflow-x-hidden px-3.5 py-4 space-y-2.5 relative"
-      >
-        {/* Encryption Banner */}
-        <div className="max-w-md mx-auto bg-[#FFF5C4] dark:bg-[#182229] text-[#333333] dark:text-[#FFD26D] text-[11px] px-4 py-2.5 rounded-xl shadow-xs text-center flex items-center justify-center gap-2 border border-[#FFE891] dark:border-[#2A3942]">
-          <Lock className="w-4 h-4 flex-shrink-0 text-[#008069] dark:text-[#00A884]" />
-          <span>
-            Pesan dan panggilan terenkripsi end-to-end dengan AES-256-GCM. Tidak seorang pun di luar chat ini yang dapat membaca atau mendengarkannya.
-          </span>
+      {/* Active Group Call Rejoin Banner */}
+      {chat.isGroup && activeGroupCall && onJoinGroupCall && (
+        <div className="px-3.5 py-2 bg-[#005C4B] border-b border-[#00A884]/40 text-white flex items-center justify-between gap-2 z-20 flex-shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="w-2 h-2 rounded-full bg-[#25D366] animate-pulse flex-shrink-0" />
+            <div className="min-w-0">
+              <p className="text-xs font-semibold truncate">
+                Panggilan grup {activeGroupCall.callType === 'video' ? 'video' : 'suara'} sedang berlangsung
+              </p>
+              <p className="text-[10px] text-emerald-100/80 truncate">{chat.name}</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 flex-shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                onJoinGroupCall(activeGroupCall.groupId, activeGroupCall.groupName, activeGroupCall.callType)
+              }
+              className="px-3 py-1.5 rounded-lg bg-[#25D366] hover:bg-[#1ebe5a] text-[#111B21] text-xs font-bold cursor-pointer"
+            >
+              Gabung
+            </button>
+            {onDismissGroupCallBanner && (
+              <button
+                type="button"
+                onClick={onDismissGroupCallBanner}
+                className="p-1 rounded-full hover:bg-white/15 text-emerald-100"
+                title="Tutup"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
+      )}
+
+      {/* Pinned Messages Banner */}
+      {(() => {
+        const pinnedMessages = messages.filter((m) => m.isPinned && !m.isDeleted);
+        if (pinnedMessages.length === 0) return null;
+        const safeIdx = activePinnedIndex % pinnedMessages.length;
+        const currentPinned = pinnedMessages[safeIdx];
+        return (
+          <div
+            onClick={() => {
+              scrollToMessageById(currentPinned.id);
+              if (pinnedMessages.length > 1) {
+                setActivePinnedIndex((i) => (i + 1) % pinnedMessages.length);
+              }
+            }}
+            className={`px-3.5 py-2 border-b flex items-center justify-between gap-2 z-20 flex-shrink-0 cursor-pointer ${
+              darkMode
+                ? 'bg-[#182229] border-[#2A3942] text-gray-200 hover:bg-[#202C33]'
+                : 'bg-white border-gray-200 text-gray-800 hover:bg-gray-50'
+            }`}
+          >
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <Pin className="w-3.5 h-3.5 text-[#00A884] rotate-45 flex-shrink-0" />
+              <div className="min-w-0 flex-1">
+                <span className="text-[10px] font-bold text-[#00A884] block">
+                  Pesan Disematkan{pinnedMessages.length > 1 ? ` (${safeIdx + 1}/${pinnedMessages.length})` : ''}
+                </span>
+                <p className="text-xs truncate opacity-90">
+                  {currentPinned.type === 'image'
+                    ? 'Foto'
+                    : currentPinned.type === 'document'
+                    ? currentPinned.fileName || 'Dokumen'
+                    : currentPinned.type === 'voice'
+                    ? 'Pesan suara'
+                    : currentPinned.text}
+                </p>
+              </div>
+            </div>
+            {onTogglePinMessage && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onTogglePinMessage(currentPinned.id);
+                }}
+                className="p-1.5 rounded-full hover:bg-white/10 text-gray-400 hover:text-white flex-shrink-0"
+                title="Lepas sematan"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* Messages Wrapper with Fixed -30deg Anti-Leak Watermark */}
+      <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+        {/* Watermark Anti-Bocor Layer (-30 deg, opacity 0.07, non-interactive) */}
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 overflow-hidden pointer-events-none select-none z-0 flex flex-col justify-between"
+        >
+          <div className="absolute -inset-32 -rotate-[30deg] flex flex-col justify-around gap-10 opacity-[0.07] pointer-events-none select-none">
+            {Array.from({ length: 14 }).map((_, rowIdx) => (
+              <div
+                key={rowIdx}
+                className={`flex items-center justify-around gap-10 whitespace-nowrap font-mono text-[11px] font-bold tracking-widest ${
+                  darkMode ? 'text-[#E9EDEF]' : 'text-[#111B21]'
+                }`}
+              >
+                {Array.from({ length: 4 }).map((__, colIdx) => (
+                  <span key={colIdx}>DISKOMLEKAU • {currentUser.id}</span>
+                ))}
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Messages Scroll Area */}
+        <div
+          onClick={() => {
+            if (selectedMessage && !longPressTriggeredRef.current) {
+              setSelectedMessage(null);
+            }
+            if (showAttachMenu) setShowAttachMenu(false);
+            if (showEmojiPicker) setShowEmojiPicker(false);
+          }}
+          className="flex-1 overflow-y-auto overflow-x-hidden px-3.5 py-4 space-y-2.5 relative z-10"
+        >
+          {/* Encryption Banner */}
+          <div className="max-w-md mx-auto bg-[#FFF5C4] dark:bg-[#182229] text-[#333333] dark:text-[#FFD26D] text-[11px] px-4 py-2.5 rounded-xl shadow-xs text-center flex items-center justify-center gap-2 border border-[#FFE891] dark:border-[#2A3942]">
+            <Lock className="w-4 h-4 flex-shrink-0 text-[#008069] dark:text-[#00A884]" />
+            <span>
+              Pesan dan panggilan terenkripsi end-to-end dengan AES-256-GCM. Tidak seorang pun di luar chat ini yang dapat membaca atau mendengarkannya.
+            </span>
+          </div>
 
         {messages.map((msg) => {
           const isMe = msg.senderId === 'ME' || msg.senderId === currentUser.id;
@@ -2412,6 +2670,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 {/* Timestamp, Edited, Starred & Status Checkmarks */}
                 <div className="flex items-center justify-end gap-1 mt-1 text-[10px] text-gray-300/80 tabular-nums">
                   {msg.isEdited && !msg.isDeleted && <span className="italic mr-0.5">Diedit</span>}
+                  {msg.isPinned && !msg.isDeleted && <Pin className="w-3 h-3 text-[#00A884] rotate-45" />}
                   {msg.isStarred && <Star className="w-3 h-3 text-amber-400 fill-amber-400" />}
                   <span>
                     {new Date(
@@ -2537,6 +2796,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         )}
 
         <div ref={messagesEndRef} />
+        </div>
       </div>
 
       {/* Editing Banner */}

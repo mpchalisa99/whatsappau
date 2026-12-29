@@ -58,6 +58,9 @@ export interface Message {
   isEdited?: boolean;
   isDeleted?: boolean;
   isForwarded?: boolean;
+  isPinned?: boolean;
+  deliveredBy?: string[];
+  readBy?: string[];
   expiresAt?: number;
   groupId?: string;
   group_id?: string;

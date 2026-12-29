@@ -14,6 +14,7 @@ import {
   Pencil,
   Eye,
   Bell,
+  LogOut,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 
@@ -34,6 +35,7 @@ interface SettingsModalProps {
   onUpdatePrivacy?: (next: PrivacySettings) => void;
   onToggleDarkMode: () => void;
   onUpdateProfile: (updated: UserProfile) => void;
+  onLogout?: () => void;
   onClose: () => void;
 }
 
@@ -69,10 +71,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onUpdatePrivacy,
   onToggleDarkMode,
   onUpdateProfile,
+  onLogout,
   onClose,
 }) => {
   const [copied, setCopied] = useState(false);
   const [showPhotoModal, setShowPhotoModal] = useState(false);
+  const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
   const [photoStatus, setPhotoStatus] = useState<string>('');
   const [editingBio, setEditingBio] = useState(false);
   const [draftName, setDraftName] = useState(currentUser.name);
@@ -561,9 +565,60 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <p className="text-xs text-gray-400">Komando Pertahanan Udara Nasional</p>
               </div>
             </div>
+
+            {onLogout && (
+              <button
+                type="button"
+                onClick={() => setShowLogoutConfirm(true)}
+                className="w-full flex items-center justify-center gap-2.5 p-3.5 rounded-xl bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-400 text-sm font-semibold cursor-pointer mt-2"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Keluar / Logout</span>
+              </button>
+            )}
           </div>
         </div>
       </div>
+
+      {/* Sub-Modal: Konfirmasi Keluar */}
+      {showLogoutConfirm && onLogout && (
+        <div
+          onClick={() => setShowLogoutConfirm(false)}
+          className="fixed inset-0 z-[70] bg-black/75 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-xs rounded-2xl p-5 shadow-2xl border ${
+              darkMode ? 'bg-[#202C33] border-[#374248] text-white' : 'bg-white border-gray-200 text-gray-900'
+            }`}
+          >
+            <h3 className="text-base font-bold text-red-400 mb-2">Keluar dari akun NRP ini?</h3>
+            <p className="text-xs text-gray-400 mb-5 leading-relaxed">
+              Sesi aktif untuk NRP <span className="font-mono font-bold text-gray-200">{currentUser.id}</span> akan ditutup dan Anda akan kembali ke halaman login NRP.
+            </p>
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowLogoutConfirm(false)}
+                className="flex-1 py-2.5 rounded-xl bg-gray-600 hover:bg-gray-500 text-white text-xs font-bold cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowLogoutConfirm(false);
+                  onClose();
+                  onLogout();
+                }}
+                className="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-bold cursor-pointer"
+              >
+                Ya, Keluar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Sub-Modal: Ganti Foto Profil */}
       {showPhotoModal && (
