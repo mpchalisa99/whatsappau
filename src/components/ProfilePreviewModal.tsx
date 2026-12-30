@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { MessageSquare, Phone, Video, Info, X } from 'lucide-react';
 
 export interface ProfilePreviewTarget {
@@ -34,6 +34,19 @@ export const ProfilePreviewModal: React.FC<ProfilePreviewModalProps> = ({
 }) => {
   const [showLightbox, setShowLightbox] = useState(false);
   const initial = (target.name || 'P').trim().charAt(0).toUpperCase();
+
+  useEffect(() => {
+    if (!showLightbox) return;
+    try {
+      window.history.pushState({ waauLightbox: true }, '');
+    } catch {}
+    const onPopState = (e: PopStateEvent) => {
+      e.stopImmediatePropagation();
+      setShowLightbox(false);
+    };
+    window.addEventListener('popstate', onPopState, true);
+    return () => window.removeEventListener('popstate', onPopState, true);
+  }, [showLightbox]);
 
   if (showLightbox) {
     return (

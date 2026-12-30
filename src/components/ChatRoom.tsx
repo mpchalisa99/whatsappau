@@ -251,6 +251,76 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [groupNameDraft, setGroupNameDraft] = useState(chat.name);
   const [savingGroupName, setSavingGroupName] = useState(false);
   const [groupNameError, setGroupNameError] = useState<string | null>(null);
+  const [shareToast, setShareToast] = useState<string | null>(null);
+  const [backupPhone, setBackupPhone] = useState<string>('');
+  const [isEditingBackupPhone, setIsEditingBackupPhone] = useState(false);
+  const [backupPhoneDraft, setBackupPhoneDraft] = useState('');
+
+  const showTempShareToast = (msg: string) => {
+    setShareToast(msg);
+    setTimeout(() => {
+      setShareToast((cur) => (cur === msg ? null : cur));
+    }, 3000);
+  };
+
+  useEffect(() => {
+    if (chat.isGroup) {
+      setBackupPhone('');
+      setBackupPhoneDraft('');
+      setIsEditingBackupPhone(false);
+      return;
+    }
+    try {
+      const raw = localStorage.getItem('waau_contact_phones');
+      const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+      const stored = String(map[chat.id] || chat.phone || '').trim();
+      setBackupPhone(stored);
+      setBackupPhoneDraft(stored);
+    } catch {
+      const fallback = String(chat.phone || '').trim();
+      setBackupPhone(fallback);
+      setBackupPhoneDraft(fallback);
+    }
+    setIsEditingBackupPhone(false);
+  }, [chat.id, chat.isGroup, chat.phone, showContactInfo]);
+
+  const handleSaveBackupPhone = () => {
+    const cleaned = backupPhoneDraft.replace(/[^\d+]/g, '').slice(0, 20);
+    setBackupPhone(cleaned);
+    setBackupPhoneDraft(cleaned);
+    setIsEditingBackupPhone(false);
+    try {
+      const raw = localStorage.getItem('waau_contact_phones');
+      const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+      if (cleaned) {
+        map[chat.id] = cleaned;
+      } else {
+        delete map[chat.id];
+      }
+      localStorage.setItem('waau_contact_phones', JSON.stringify(map));
+    } catch {}
+    showTempShareToast(cleaned ? 'Nomor telepon cadangan disimpan' : 'Nomor telepon cadangan dihapus');
+  };
+
+  const normalizeWaDigits = (raw: string): string => {
+    let digits = String(raw || '').replace(/\D/g, '');
+    if (!digits) return '';
+    if (digits.startsWith('0')) {
+      digits = '62' + digits.slice(1);
+    } else if (digits.startsWith('8')) {
+      digits = '62' + digits;
+    }
+    return digits.length >= 8 ? digits : '';
+  };
+
+  const normalizeTelHref = (raw: string): string => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    const hasPlus = trimmed.startsWith('+');
+    const digits = trimmed.replace(/\D/g, '');
+    if (digits.length < 6) return '';
+    return hasPlus ? `+${digits}` : digits;
+  };
 
   useEffect(() => {
     if (openInfoInitially) {
@@ -389,6 +459,78 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [forwardMsg, setForwardMsg] = useState<Message | null>(null);
   const [infoMsg, setInfoMsg] = useState<Message | null>(null);
   const [showDisappearingModal, setShowDisappearingModal] = useState(false);
+
+  // Clean Back-button handling for inner modals/lightboxes inside ChatRoom
+  const hasInnerOverlay = Boolean(
+    showAvatarLightbox ||
+      previewImageMsg ||
+      deleteDialogMsg ||
+      infoMsg ||
+      forwardMsg ||
+      showDisappearingModal ||
+      showContactInfo ||
+      selectedMessage
+  );
+
+  useEffect(() => {
+    if (!hasInnerOverlay) return;
+    try {
+      window.history.pushState({ waauChatInnerOverlay: true }, '');
+    } catch {}
+  }, [
+    showAvatarLightbox,
+    previewImageMsg,
+    deleteDialogMsg,
+    infoMsg,
+    forwardMsg,
+    showDisappearingModal,
+    showContactInfo,
+    selectedMessage,
+    hasInnerOverlay,
+  ]);
+
+  useEffect(() => {
+    if (!hasInnerOverlay) return;
+    const onPopState = (e: PopStateEvent) => {
+      if (showAvatarLightbox) {
+        e.stopImmediatePropagation();
+        setShowAvatarLightbox(false);
+      } else if (previewImageMsg) {
+        e.stopImmediatePropagation();
+        setPreviewImageMsg(null);
+      } else if (deleteDialogMsg) {
+        e.stopImmediatePropagation();
+        setDeleteDialogMsg(null);
+      } else if (infoMsg) {
+        e.stopImmediatePropagation();
+        setInfoMsg(null);
+      } else if (forwardMsg) {
+        e.stopImmediatePropagation();
+        setForwardMsg(null);
+      } else if (showDisappearingModal) {
+        e.stopImmediatePropagation();
+        setShowDisappearingModal(false);
+      } else if (showContactInfo) {
+        e.stopImmediatePropagation();
+        setShowContactInfo(false);
+      } else if (selectedMessage) {
+        e.stopImmediatePropagation();
+        setSelectedMessage(null);
+      }
+    };
+    window.addEventListener('popstate', onPopState, true);
+    return () => window.removeEventListener('popstate', onPopState, true);
+  }, [
+    hasInnerOverlay,
+    showAvatarLightbox,
+    previewImageMsg,
+    deleteDialogMsg,
+    infoMsg,
+    forwardMsg,
+    showDisappearingModal,
+    showContactInfo,
+    selectedMessage,
+  ]);
 
   // Hidden File Inputs
   const galleryInputRef = useRef<HTMLInputElement>(null);
@@ -1103,6 +1245,124 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     await handleDownloadFile(dataUrl, name, type, fileId);
   };
 
+  // Share any decrypted message (text, image, document, voice, location, contact) to WA, Telegram, Email, SMS
+  const handleShareMessage = async (msg: Message) => {
+    if (msg.isDeleted) return;
+
+    const buildShareText = (): string => {
+      if (msg.type === 'location' && msg.location) {
+        return `${msg.location.address || 'Lokasi'}\nhttps://maps.google.com/?q=${msg.location.lat},${msg.location.lng}`;
+      }
+      if (msg.type === 'contact' && msg.contact) {
+        return `${msg.contact.name}${msg.contact.unit ? ` (${msg.contact.unit})` : ''}\nTelp: ${msg.contact.phone}`;
+      }
+      if (msg.type === 'document') {
+        const fname = msg.fileName || 'Dokumen';
+        return msg.text && msg.text.trim() !== fname.trim() ? `${fname}\n${msg.text}` : fname;
+      }
+      return msg.text || '';
+    };
+
+    const shareText = buildShareText();
+    const hasFile =
+      (msg.type === 'image' || msg.type === 'document' || msg.type === 'voice') &&
+      Boolean(msg.mediaUrl || msg.fileId);
+
+    const capShare = (window as any).Capacitor?.Plugins?.Share;
+
+    // 1. File messages: try native AndroidBridge or Web Share API with files
+    if (hasFile) {
+      const name =
+        msg.fileName ||
+        (msg.type === 'image'
+          ? `foto_${msg.id}.jpg`
+          : msg.type === 'voice'
+          ? `suara_${msg.id}.ogg`
+          : `file_${msg.id}`);
+      const type = inferMimeType(
+        name,
+        msg.mimeType || (msg.type === 'image' ? 'image/jpeg' : msg.type === 'voice' ? 'audio/ogg' : undefined)
+      );
+      const bridge = (window as any).AndroidBridge;
+
+      if (bridge && typeof bridge.shareFileFromBase64 === 'function') {
+        try {
+          const base64Data = await resolveBase64Payload(msg.mediaUrl, msg.fileId);
+          if (base64Data.length > 1500000 && sendLargePayloadToBridge(bridge, 'share', base64Data, name, type)) {
+            return;
+          }
+          bridge.shareFileFromBase64(base64Data, name, type);
+          return;
+        } catch (err) {
+          console.warn('AndroidBridge shareFileFromBase64 fallback:', err);
+        }
+      }
+
+      if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+        try {
+          const resolvedUrl = await resolvePlayableOrDownloadUrl(msg.mediaUrl, msg.fileId);
+          if (resolvedUrl) {
+            const resp = await fetch(resolvedUrl);
+            const blob = await resp.blob();
+            const file = new File([blob], name, { type });
+            if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+              const payload: ShareData = { title: name, files: [file] };
+              if (shareText && msg.type !== 'document' && shareText !== name) {
+                payload.text = shareText;
+              }
+              await navigator.share(payload);
+              return;
+            }
+          }
+        } catch (err: any) {
+          if (err?.name === 'AbortError') return;
+          console.warn('Web Share API file share fallback:', err);
+        }
+      }
+    }
+
+    // 2. Text / fallback via Capacitor Share plugin (if running in Capacitor APK)
+    if (shareText && capShare && typeof capShare.share === 'function') {
+      try {
+        await capShare.share({
+          title: 'WhatsappAU',
+          text: shareText,
+          dialogTitle: 'Bagikan ke Aplikasi Lain',
+        });
+        return;
+      } catch (err: any) {
+        if (err?.message && /cancel/i.test(String(err.message))) return;
+      }
+    }
+
+    // 3. Text / fallback via Web Share API
+    if (shareText && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ title: 'WhatsappAU', text: shareText });
+        return;
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return;
+      }
+    }
+
+    // 4. Safe fallback: copy text to clipboard (or download file if only file exists)
+    if (shareText && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(shareText);
+        showTempShareToast('Teks disalin — siap ditempel di WA / Telegram');
+        return;
+      } catch {}
+    }
+
+    if (hasFile) {
+      await handleDownloadFile(msg.mediaUrl, msg.fileName, msg.mimeType, msg.fileId);
+      showTempShareToast('File diunduh — siap dibagikan');
+      return;
+    }
+
+    showTempShareToast('Perangkat tidak mendukung fitur berbagi langsung');
+  };
+
   const reactionEmojis = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🫡'];
   const pickerEmojis = ['👍', '❤️', '😂', '🫡', '🙏', '🔥', '✈️', '🎯', '✅', '🛡️', '💪', '👌'];
   const getInitial = (name: string) => (name || 'P').trim().charAt(0).toUpperCase();
@@ -1172,7 +1432,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             </span>
           </div>
 
-          <div className="flex items-center gap-0.5 shrink-0">
+          <div className="flex items-center gap-0.5 overflow-x-auto no-scrollbar min-w-0 justify-end">
             {!selectedMessage.isDeleted && (
               <button
                 type="button"
@@ -1204,6 +1464,20 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 title="Teruskan"
               >
                 <Forward className="w-[18px] h-[18px]" />
+              </button>
+            )}
+            {!selectedMessage.isDeleted && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = selectedMessage;
+                  setSelectedMessage(null);
+                  void handleShareMessage(target);
+                }}
+                className="w-9 h-9 rounded-full flex items-center justify-center hover:bg-white/10 text-[#25D366] shrink-0"
+                title="Bagikan ke Aplikasi Lain"
+              >
+                <Share2 className="w-[17px] h-[17px]" />
               </button>
             )}
             {selectedMessage.type === 'text' && !selectedMessage.isDeleted && (
@@ -1515,7 +1789,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className={`w-full max-w-sm rounded-2xl p-6 text-center shadow-2xl max-h-[85dvh] flex flex-col ${
+            className={`w-full max-w-sm rounded-2xl p-6 text-center shadow-2xl max-h-[85dvh] overflow-y-auto flex flex-col ${
               darkMode ? 'bg-[#202C33] text-white border border-[#374248]' : 'bg-white text-gray-900'
             }`}
           >
@@ -1663,12 +1937,127 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   </div>
                 </div>
               </>
-            ) : (
-              <>
-                <p className="text-xs text-[#00A884] font-semibold mt-1 tabular-nums">NRP: {chat.id}</p>
-                <p className="text-xs text-gray-400 mt-0.5">{chat.unit || 'Satuan TNI AU'}</p>
-              </>
-            )}
+            ) : (() => {
+              const waDigits = normalizeWaDigits(backupPhone);
+              const telHref = normalizeTelHref(backupPhone);
+              const hasValidWa = Boolean(waDigits);
+              const hasValidTel = Boolean(telHref);
+              return (
+                <>
+                  <p className="text-xs text-[#00A884] font-semibold mt-1 tabular-nums">NRP: {chat.id}</p>
+                  <p className="text-xs text-gray-400 mt-0.5">{chat.unit || 'Satuan TNI AU'}</p>
+
+                  {/* Backup Deep-Link Shortcuts (WA & Cellular Phone) */}
+                  <div
+                    className={`mt-4 p-3 rounded-xl border text-left space-y-2.5 flex-shrink-0 ${
+                      darkMode ? 'bg-[#111B21]/70 border-[#374248]' : 'bg-gray-50 border-gray-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
+                        Kontak Cadangan
+                      </span>
+                      {!isEditingBackupPhone && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setBackupPhoneDraft(backupPhone);
+                            setIsEditingBackupPhone(true);
+                          }}
+                          className="text-[11px] font-semibold text-[#00A884] hover:underline cursor-pointer"
+                        >
+                          {backupPhone ? 'Ubah Nomor' : '+ Tambah Nomor'}
+                        </button>
+                      )}
+                    </div>
+
+                    {isEditingBackupPhone ? (
+                      <div className="space-y-2">
+                        <input
+                          type="tel"
+                          inputMode="tel"
+                          value={backupPhoneDraft}
+                          onChange={(e) => setBackupPhoneDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') handleSaveBackupPhone();
+                          }}
+                          placeholder="Contoh: 081234567890"
+                          className={`w-full px-3 py-2 rounded-lg border text-xs font-mono focus:outline-none focus:ring-2 focus:ring-[#00A884] ${
+                            darkMode
+                              ? 'bg-[#202C33] border-[#374248] text-white placeholder-gray-500'
+                              : 'bg-white border-gray-300 text-gray-900 placeholder-gray-400'
+                          }`}
+                        />
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setIsEditingBackupPhone(false)}
+                            className="flex-1 py-1.5 rounded-lg bg-gray-600 text-white text-[11px] font-semibold cursor-pointer"
+                          >
+                            Batal
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleSaveBackupPhone}
+                            className="flex-1 py-1.5 rounded-lg bg-[#00A884] text-white text-[11px] font-bold cursor-pointer"
+                          >
+                            Simpan
+                          </button>
+                        </div>
+                      </div>
+                    ) : backupPhone ? (
+                      <p className="text-xs font-mono text-gray-300 tabular-nums">{backupPhone}</p>
+                    ) : (
+                      <p className="text-[11px] text-gray-400">
+                        Nomor telepon belum tersedia. Simpan nomor lokal untuk mengaktifkan pintasan WA &amp; telepon seluler.
+                      </p>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-2">
+                      {hasValidWa ? (
+                        <a
+                          href={`https://wa.me/${waDigits}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="py-2 px-2.5 rounded-xl bg-[#25D366]/15 hover:bg-[#25D366]/25 border border-[#25D366]/35 text-[#25D366] text-[11px] font-semibold flex items-center justify-center gap-1.5"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">Kirim via WA</span>
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled
+                          className="py-2 px-2.5 rounded-xl bg-gray-500/10 border border-gray-500/20 text-gray-500 text-[11px] font-semibold flex items-center justify-center gap-1.5 opacity-60 cursor-not-allowed"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">Kirim via WA</span>
+                        </button>
+                      )}
+
+                      {hasValidTel ? (
+                        <a
+                          href={`tel:${telHref}`}
+                          className="py-2 px-2.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-400 text-[11px] font-semibold flex items-center justify-center gap-1.5"
+                        >
+                          <Phone className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">Telepon Seluler</span>
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled
+                          className="py-2 px-2.5 rounded-xl bg-gray-500/10 border border-gray-500/20 text-gray-500 text-[11px] font-semibold flex items-center justify-center gap-1.5 opacity-60 cursor-not-allowed"
+                        >
+                          <Phone className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">Telepon Seluler</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
 
             {onSetDisappearing && (
               <button
@@ -2141,22 +2530,48 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         </div>
       )}
 
-      {/* Quick Emoji Reaction Strip when a message is selected via long-press */}
+      {/* Quick Emoji Reaction & Native Share Strip when a message is selected via long-press */}
       {selectedMessage && !selectedMessage.isDeleted && (
-        <div className="flex items-center justify-center gap-2 py-2 px-4 bg-[#182229] border-b border-[#222D34] z-20">
-          {reactionEmojis.map((emo) => (
+        <div className="flex flex-col bg-[#182229] border-b border-[#222D34] z-20 flex-shrink-0">
+          <div className="flex items-center justify-center gap-2 py-2 px-4">
+            {reactionEmojis.map((emo) => (
+              <button
+                key={emo}
+                type="button"
+                onClick={() => {
+                  onAddReaction(selectedMessage.id, emo);
+                  setSelectedMessage(null);
+                }}
+                className="text-xl w-9 h-9 rounded-full hover:bg-white/10 active:scale-125 transition-transform flex items-center justify-center"
+              >
+                {emo}
+              </button>
+            ))}
+          </div>
+          <div className="px-4 pb-2 flex items-center justify-center gap-2">
             <button
-              key={emo}
               type="button"
               onClick={() => {
-                onAddReaction(selectedMessage.id, emo);
+                const target = selectedMessage;
                 setSelectedMessage(null);
+                void handleShareMessage(target);
               }}
-              className="text-xl w-9 h-9 rounded-full hover:bg-white/10 active:scale-125 transition-transform flex items-center justify-center"
+              className="px-3 py-1 rounded-full bg-[#00A884]/20 hover:bg-[#00A884]/30 border border-[#00A884]/40 text-[#25D366] text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer"
             >
-              {emo}
+              <Share2 className="w-3.5 h-3.5" />
+              <span>Bagikan ke Aplikasi Lain (WA / Telegram)</span>
             </button>
-          ))}
+          </div>
+        </div>
+      )}
+
+      {/* Share / Backup Phone Toast */}
+      {shareToast && (
+        <div
+          onClick={() => setShareToast(null)}
+          className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[120] max-w-[90vw] px-4 py-2 rounded-full bg-[#182229]/95 text-[#E9EDEF] text-xs font-medium shadow-xl border border-[#00A884]/50 text-center cursor-pointer"
+        >
+          {shareToast}
         </div>
       )}
 

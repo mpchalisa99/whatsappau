@@ -8,6 +8,7 @@ export interface UserProfile {
   statusText: string;
   isOnline: boolean;
   lastSeen?: string;
+  phone?: string;
   searchKey?: string;
 }
 
@@ -97,6 +98,7 @@ export interface Chat {
   disappearingSeconds?: number; // 0 = off, 86400 = 24h, 604800 = 7d
   isOnline?: boolean;
   participants?: UserProfile[];
+  phone?: string;
   draft?: string;
 }
 
